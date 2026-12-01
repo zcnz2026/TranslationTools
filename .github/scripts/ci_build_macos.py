@@ -155,6 +155,7 @@ def main() -> None:
 
     add_scripts_arg = f"{skill_scripts_dir}{os.pathsep}skill_scripts"
     add_resources_arg = f"{skill_resources_dir}{os.pathsep}resources"
+    target_macho_arch = "arm64" if arch == "arm64" else "x86_64"
     pyi_cmd = [
         sys.executable,
         "-m",
@@ -163,6 +164,8 @@ def main() -> None:
         "--clean",
         "--noupx",
         "--windowed",
+        "--target-arch",
+        target_macho_arch,
         "--name",
         "ScatteredRevisionTool",
         "--osx-bundle-identifier",
@@ -242,23 +245,39 @@ def main() -> None:
     _patch_info_plist(final_app / "Contents" / "Info.plist")
     subprocess.run(["/usr/bin/xattr", "-cr", str(final_app)], check=False)
     subprocess.check_call(["/usr/bin/codesign", "--force", "--deep", "--sign", "-", str(final_app)])
+    subprocess.check_call(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(final_app)])
 
     built_bin = final_app / "Contents" / "MacOS" / "ScatteredRevisionTool"
     if not built_bin.is_file():
         raise RuntimeError(f"Expected Mach-O executable missing inside .app: {built_bin}")
 
-    print("[3.5/5] Verifying frozen macOS .app self-test (bundled config.json & modules)...", flush=True)
-    self_test_log = work_root / "self_test_error.log"
-    env_st = dict(env)
-    env_st["SCATTERED_SELF_TEST_LOG"] = str(self_test_log)
-    try:
-        subprocess.run([str(built_bin), "--self-test"], env=env_st, check=True, timeout=60)
-    except Exception:
-        if self_test_log.is_file():
-            print("=== Frozen macOS .app self-test traceback ===", flush=True)
-            print(self_test_log.read_text(encoding="utf-8", errors="replace"), flush=True)
-        raise
-    print("      Frozen macOS .app self-test passed!", flush=True)
+    lipo_archs = subprocess.check_output(["/usr/bin/lipo", "-archs", str(built_bin)], text=True).strip().split()
+    print(f"      Verified Mach-O architectures of {built_bin.name}: {lipo_archs}", flush=True)
+    if target_macho_arch not in lipo_archs:
+        raise RuntimeError(f"Expected target arch {target_macho_arch!r} in Mach-O {lipo_archs!r}")
+
+    host_arch = _detect_default_arch()
+    if host_arch == arch:
+        print("[3.5/5] Verifying frozen macOS .app self-test (bundled config.json & modules)...", flush=True)
+        self_test_log = work_root / "self_test_error.log"
+        env_st = dict(env)
+        env_st["SCATTERED_SELF_TEST_LOG"] = str(self_test_log)
+        try:
+            subprocess.run([str(built_bin), "--self-test"], env=env_st, check=True, timeout=60)
+        except Exception:
+            if self_test_log.is_file():
+                print("=== Frozen macOS .app self-test traceback ===", flush=True)
+                print(self_test_log.read_text(encoding="utf-8", errors="replace"), flush=True)
+            raise
+        print("      Frozen macOS .app self-test passed!", flush=True)
+    else:
+        print(f"[3.5/5] Cross-built {arch} on {host_arch}: verifying bundled resources & source self-test...", flush=True)
+        bundled_res_cfg = final_app / "Contents" / "Frameworks" / "resources" / "config.json"
+        bundled_res_alt = final_app / "Contents" / "Resources" / "resources" / "config.json"
+        if not (bundled_res_cfg.is_file() or bundled_res_alt.is_file()):
+            raise FileNotFoundError("Bundled resources/config.json missing inside cross-built .app!")
+        subprocess.run([sys.executable, str(tool_dir / "app_gui.py"), "--self-test"], env=env, check=True, timeout=60)
+        print("      Cross-built bundle integrity & self-test passed!", flush=True)
 
     print(f"[4/5] Packaging macOS {arch} portable ZIP with ditto (preserving symlinks & UTF-8 names)...", flush=True)
     art_dir = repo_root / "artifact_out"
