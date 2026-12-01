@@ -780,6 +780,7 @@ def run_step2_pipeline(
     date_str: str = "",
     highlight_colors: bool = True,
     highlight_mode: Optional[str] = None,
+    split_up_rv: bool = False,
 ) -> dict:
     _, use_hl, highlight_col1 = resolve_highlight_mode(highlight_mode, highlight_colors)
     highlight_colors = use_hl
@@ -964,7 +965,28 @@ def run_step2_pipeline(
                                 recalc_p.unlink()
                             final_p.rename(recalc_p)
                             final_p = recalc_p
-                saved_files.append(str(final_p))
+                if idx == 0 and split_up_rv and highlight_colors and callable(getattr(step2_render_final, "split_translator_docx_into_up_and_rv", None)):
+                    split_items = step2_render_final.split_translator_docx_into_up_and_rv(
+                        translator_docx_path=final_p,
+                        lang_code=clean_lang,
+                        doc_label=target_label,
+                        date_yyyymmdd=date_yyyymmdd,
+                        keep_first_title_row=False,
+                        balance_columns=bool(balance_columns),
+                    )
+                    if split_items:
+                        for sp_it in split_items:
+                            sp_p = Path(sp_it["path"])
+                            saved_files.append(str(sp_p))
+                            if log_fn:
+                                tag_cn = "纯黄改点版" if sp_it["bucket"] == "up" else "含青重译版"
+                                log_fn(f"  📄 已拆分输出 {tag_cn}：{sp_p.name}（共 {sp_it['rows']} 段）")
+                        u_w = sum(int(x["up_words"]) for x in split_items)
+                        r_w = sum(int(x["rv_words"]) for x in split_items)
+                    else:
+                        saved_files.append(str(final_p))
+                else:
+                    saved_files.append(str(final_p))
                 if idx == 0 or (idx == 1 and up_words is None):
                     up_words, rv_words = u_w, r_w
     else:
@@ -1029,7 +1051,28 @@ def run_step2_pipeline(
                             recalc_p.unlink()
                         final_p.rename(recalc_p)
                         final_p = recalc_p
-            saved_files.append(str(final_p))
+            if split_up_rv and highlight_colors and callable(getattr(step2_render_final, "split_translator_docx_into_up_and_rv", None)):
+                split_items = step2_render_final.split_translator_docx_into_up_and_rv(
+                    translator_docx_path=final_p,
+                    lang_code=clean_lang,
+                    doc_label=base_label,
+                    date_yyyymmdd=date_yyyymmdd,
+                    keep_first_title_row=False,
+                    balance_columns=bool(balance_columns),
+                )
+                if split_items:
+                    for sp_it in split_items:
+                        sp_p = Path(sp_it["path"])
+                        saved_files.append(str(sp_p))
+                        if log_fn:
+                            tag_cn = "纯黄改点版" if sp_it["bucket"] == "up" else "含青重译版"
+                            log_fn(f"  📄 已拆分输出 {tag_cn}：{sp_p.name}（共 {sp_it['rows']} 段）")
+                    u_w = sum(int(x["up_words"]) for x in split_items)
+                    r_w = sum(int(x["rv_words"]) for x in split_items)
+                else:
+                    saved_files.append(str(final_p))
+            else:
+                saved_files.append(str(final_p))
             up_words, rv_words = u_w, r_w
 
     if (up_words is None or rv_words is None) and saved_files:
@@ -1176,6 +1219,7 @@ def _run_single_oneclick_pipeline(
     yellow_gap_words: int = 3,
     export_raw_trilingual: bool = True,
     skip_index_warmup: bool = False,
+    split_up_rv: bool = False,
 ) -> dict:
     """Execute one-click Scattered Revision pipeline for a single resolved `inp_p` `.docx` file."""
     out_d.mkdir(parents=True, exist_ok=True)
@@ -1294,6 +1338,7 @@ def _run_single_oneclick_pipeline(
             date_str=eff_date,
             highlight_colors=bool(highlight_colors),
             highlight_mode=eff_hl_mode,
+            split_up_rv=bool(split_up_rv),
         )
         wdir2_str = str(r2.get("workdir") or "")
     finally:
@@ -1388,6 +1433,7 @@ def run_oneclick_pipeline(
     highlight_mode: Optional[str] = None,
     yellow_gap_words: int = 3,
     export_raw_trilingual: bool = True,
+    split_up_rv: bool = False,
 ) -> dict:
     """
     One-click end-to-end Scattered Revision pipeline supporting BOTH:
@@ -1406,8 +1452,8 @@ def run_oneclick_pipeline(
     out_d.mkdir(parents=True, exist_ok=True)
     eff_date = (date_str or date_mmdd or "").strip() or datetime.now().strftime("%Y%m%d")
 
-    # Single-file fast path: 100% identical flat output behavior
-    if len(input_files) == 1:
+    # Single-file fast path: flat output unless split_up_rv+dual_outputs requests `给译者版/` folder organization
+    if len(input_files) == 1 and not (split_up_rv and dual_outputs):
         res_single = _run_single_oneclick_pipeline(
             inp_p=input_files[0],
             lib_p=lib_p,
@@ -1433,6 +1479,7 @@ def run_oneclick_pipeline(
             yellow_gap_words=yellow_gap_words,
             export_raw_trilingual=export_raw_trilingual,
             skip_index_warmup=False,
+            split_up_rv=bool(split_up_rv),
         )
         res_single["processed_docs_count"] = 1
         res_single["failed_docs"] = []
@@ -1525,6 +1572,7 @@ def run_oneclick_pipeline(
                 yellow_gap_words=yellow_gap_words,
                 export_raw_trilingual=export_raw_trilingual,
                 skip_index_warmup=True,
+                split_up_rv=bool(split_up_rv),
             )
 
             orig_tag = clean_doc_label(cur_inp.stem)[:32]

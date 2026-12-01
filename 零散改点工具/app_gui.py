@@ -125,11 +125,21 @@ except ImportError:
 IngestTabPanel = getattr(_ingest_ui_mod, "IngestTabPanel", None)
 
 try:
+    import sermon_checker as _sermon_mod
+except ImportError:
+    _sermon_mod = None
+
+run_sermon_god_words_pipeline = getattr(_sermon_mod, "run_sermon_god_words_pipeline", None)
+parse_sermon_titles_file = getattr(_sermon_mod, "parse_sermon_titles_file", None)
+parse_sermon_titles_multiline = getattr(_sermon_mod, "parse_sermon_titles_multiline", None)
+load_bilingual_library_index = getattr(_sermon_mod, "load_bilingual_library_index", None)
+
+try:
     import updater as _updater_mod
 except ImportError:
     _updater_mod = None
 
-RAW_APP_VERSION = "1.9.9"
+RAW_APP_VERSION = "2.0.0"
 APP_VERSION = f"v{RAW_APP_VERSION}"
 check_for_updates = getattr(_updater_mod, "check_for_updates", None)
 download_and_apply_update = getattr(_updater_mod, "download_and_apply_update", None)
@@ -2034,13 +2044,14 @@ class ScatteredRevisionApp:
         "ingest": "改点入库与通读定稿",
         "wc": "英文字数统计",
         "fel": "分part稿整理/合并",
+        "sermon": "讲道稿排查神话",
         "settings": "系统设置",
     }
 
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title(
-            f"多语种整理工作台 {APP_VERSION}  (零散改点 · 全篇对比 · 改点查重 · 改点入库/通读 · 英文字数统计 · 分part稿整理/合并 · 系统设置)"
+            f"多语种整理工作台 {APP_VERSION}  (零散改点 · 全篇对比 · 改点查重 · 改点入库 · 字数统计 · 分part合并 · 讲道稿排查神话)"
         )
 
         self.log_queue: queue.Queue = queue.Queue()
@@ -2188,6 +2199,7 @@ class ScatteredRevisionApp:
         self.sc1_keyword_var = tk.StringVar(value="")
         self.doc_name_var = tk.StringVar(value="")
         self.dual_outputs_var = tk.BooleanVar(value=True)
+        self.sc1_split_up_rv_var = tk.BooleanVar(value=False)
         self.sc1_balance_cols_var = tk.BooleanVar(value=True)
         self.sc1_hl_base_var = tk.StringVar(value="mark_colors")
         self.sc1_col1_underline_var = tk.BooleanVar(value=True)
@@ -2211,6 +2223,7 @@ class ScatteredRevisionApp:
         self.fa_lang_var = tk.StringVar(value=AUTO_COMBO_LABEL)
         self.fa_date_var = tk.StringVar(value=datetime.now().strftime("%Y%m%d"))
         self.fa_balance_cols_var = tk.BooleanVar(value=True)
+        self.fa_split_up_rv_var = tk.BooleanVar(value=False)
         self.fa_hl_base_var = tk.StringVar(value="mark_colors")
         self.fa_col1_underline_var = tk.BooleanVar(value=True)
         self.fa_highlight_mode_var = tk.StringVar(value="all_three")
@@ -2268,6 +2281,20 @@ class ScatteredRevisionApp:
         self.fel_progress_var = tk.DoubleVar(value=0.0)
         self.fel_stage_var = tk.StringVar(value="状态：就绪（拖入分篇文件夹或含多 Part 表格的 .docx 稿件后点击执行）")
         self.fel_pct_timer_var = tk.StringVar(value="0%")
+
+        # Tab 7: Sermon God's-Words Checker (讲道稿排查神话) — all task inputs start empty on fresh launch
+        self.sm_direct_files: list[str] = []
+        self.sm_search_dir_var = tk.StringVar(value="")
+        self.sm_lib_dir_var = tk.StringVar(value="")
+        self.sm_output_dir_var = tk.StringVar(value="")
+        self.sm_output_mode_var = tk.StringVar(value="merged")
+        self.sm_date_var = tk.StringVar(value=datetime.now().strftime("%Y%m%d"))
+        self.sm_summary_var = tk.StringVar(value="当前共输入 0 个讲道稿篇名  ｜  直接选入 0 份讲道稿文档")
+        self.sm_progress_var = tk.DoubleVar(value=0.0)
+        self.sm_stage_var = tk.StringVar(value="状态：就绪（输入讲道稿篇目并指定文件夹，或直接拖入讲道稿与中英总库后开始排查）")
+        self.sm_pct_timer_var = tk.StringVar(value="0%")
+        self.btn_sm_run = None
+        self.btn_sm_refresh_lib = None
 
         self.api_key_var.trace_add("write", self._on_key_entry_changed)
 
@@ -2525,6 +2552,7 @@ class ScatteredRevisionApp:
                 # intentionally NOT restored on fresh launch so every session starts clean (`都清空`).
                 # Only general non-path workflow toggles default cleanly:
                 self.dual_outputs_var.set(bool(cfg.get("dual_outputs", True)))
+                self.sc1_split_up_rv_var.set(bool(cfg.get("sc1_split_up_rv", False)))
                 self.sc1_balance_cols_var.set(bool(cfg.get("sc1_balance_cols", True)))
                 self.sc1_hl_base_var.set("mark_colors")
                 self.sc1_col1_underline_var.set(True)
@@ -2534,6 +2562,7 @@ class ScatteredRevisionApp:
 
                 self.fa_use_titles_var.set(bool(cfg.get("fa_use_titles", True)))
                 self.fa_balance_cols_var.set(bool(cfg.get("fa_balance_cols", True)))
+                self.fa_split_up_rv_var.set(bool(cfg.get("fa_split_up_rv", False)))
                 self.fa_hl_base_var.set("mark_colors")
                 self.fa_col1_underline_var.set(True)
                 self._sync_fa_hl_mode_vars()
@@ -2610,11 +2639,13 @@ class ScatteredRevisionApp:
             "favorite_langs": list(self.favorite_langs),
             "recent_langs": list(self.recent_langs),
             "dual_outputs": self.dual_outputs_var.get(),
+            "sc1_split_up_rv": self.sc1_split_up_rv_var.get(),
             "sc1_balance_cols": self.sc1_balance_cols_var.get(),
             "sc1_export_raw": self.sc1_export_raw_var.get(),
             "sc1_enable_ai": self.sc1_enable_ai_var.get(),
             "fa_use_titles": self.fa_use_titles_var.get(),
             "fa_balance_cols": self.fa_balance_cols_var.get(),
+            "fa_split_up_rv": self.fa_split_up_rv_var.get(),
             "fa_enable_ai": self.fa_enable_ai_var.get(),
             "dd_export_deduped": self.dd_export_deduped_var.get(),
             "dd_balance_cols": self.dd_balance_cols_var.get(),
@@ -2756,6 +2787,7 @@ class ScatteredRevisionApp:
         self._create_sidebar_group_header("字数与分篇定稿", first=False)
         self.nav_btn_wc = self._create_sidebar_tab(key="wc", title="英文字数统计")
         self.nav_btn_fel = self._create_sidebar_tab(key="fel", title="分part稿整理/合并")
+        self.nav_btn_sermon = self._create_sidebar_tab(key="sermon", title="讲道稿排查神话")
 
         self._create_sidebar_group_header("全局配置", first=False)
         self.nav_btn_settings = self._create_sidebar_tab(key="settings", title="系统设置")
@@ -2863,9 +2895,10 @@ class ScatteredRevisionApp:
         self.tab_ingest = ttk.Frame(self.content_area)
         self.tab_wc = ttk.Frame(self.content_area)
         self.tab_fel = ttk.Frame(self.content_area)
+        self.tab_sermon = ttk.Frame(self.content_area)
         self.tab_settings = ttk.Frame(self.content_area)
 
-        for tf in (self.tab_main, self.tab_fa, self.tab_dd, self.tab_ingest, self.tab_wc, self.tab_fel, self.tab_settings):
+        for tf in (self.tab_main, self.tab_fa, self.tab_dd, self.tab_ingest, self.tab_wc, self.tab_fel, self.tab_sermon, self.tab_settings):
             tf.grid(row=2, column=0, sticky=tk.NSEW)
 
         self._build_tab1_pipeline(self.tab_main)
@@ -2874,6 +2907,7 @@ class ScatteredRevisionApp:
         self.ingest_panel = IngestTabPanel(self, self.tab_ingest) if IngestTabPanel is not None else None
         self._build_tab4_word_counter(self.tab_wc)
         self._build_tab5_part_merge(self.tab_fel)
+        self._build_tab7_sermon_checker(self.tab_sermon)
         self._build_tab6_settings(self.tab_settings)
 
         self._switch_tab("main")
@@ -3021,6 +3055,21 @@ class ScatteredRevisionApp:
             self.fel_stage_var.set("状态：就绪（上次任务记录已自动清空，请拖入新一批文稿）")
             if getattr(self, "fel_log_text", None) is not None:
                 self._clear_log_widget(self.fel_log_text)
+        elif tab_key == "sermon":
+            self.sm_direct_files.clear()
+            if getattr(self, "sm_titles_text", None) is not None:
+                self.sm_titles_text.delete("1.0", tk.END)
+            self.sm_search_dir_var.set("")
+            self.sm_lib_dir_var.set("")
+            self.sm_output_dir_var.set("")
+            self.sm_output_mode_var.set("merged")
+            self.sm_date_var.set(today_str)
+            self._sm_update_summary()
+            self.sm_progress_var.set(0.0)
+            self.sm_pct_timer_var.set("0%")
+            self.sm_stage_var.set("状态：就绪（上次任务记录已自动清空，请设定讲道稿与中英总库后开始排查）")
+            if getattr(self, "sm_log_text", None) is not None:
+                self._clear_log_widget(self.sm_log_text)
 
     def _consume_tab_autoclear(self, tab_key: str) -> bool:
         """If `tab_key` completed a previous run, reset all its fields cleanly before accepting new inputs."""
@@ -3047,6 +3096,7 @@ class ScatteredRevisionApp:
             "ingest": self.tab_ingest,
             "wc": self.tab_wc,
             "fel": self.tab_fel,
+            "sermon": self.tab_sermon,
             "settings": self.tab_settings,
         }
         for k, frame in tab_map.items():
@@ -3264,6 +3314,13 @@ class ScatteredRevisionApp:
             opt_row1,
             text="同时输出完整留底版与无改点版",
             variable=self.dual_outputs_var,
+            command=self._save_settings,
+        ).pack(side=tk.LEFT, padx=(0, 12))
+
+        ttk.Checkbutton(
+            opt_row1,
+            text="分开输出改点(UP)与重译(RV)文档",
+            variable=self.sc1_split_up_rv_var,
             command=self._save_settings,
         ).pack(side=tk.LEFT)
 
@@ -3560,6 +3617,13 @@ class ScatteredRevisionApp:
             opt_row1,
             text="三语列宽自动拉齐",
             variable=self.fa_balance_cols_var,
+            command=self._save_settings,
+        ).pack(side=tk.LEFT, padx=(0, 12))
+
+        ttk.Checkbutton(
+            opt_row1,
+            text="分开输出改点(UP)与重译(RV)文档",
+            variable=self.fa_split_up_rv_var,
             command=self._save_settings,
         ).pack(side=tk.LEFT)
 
@@ -4497,6 +4561,193 @@ class ScatteredRevisionApp:
         self.settings_key_editor.bind("<KeyRelease>", self._on_settings_key_editor_modified)
         self.settings_key_editor.bind("<<Paste>>", lambda _e: self.root.after(20, self._on_settings_key_editor_modified))
 
+    # ---------------- Tab 7: 讲道稿排查神话 ----------------
+
+    def _build_tab7_sermon_checker(self, parent: ttk.Frame):
+        _pw, upper, lower = _make_vertical_paned(
+            parent, upper_weight=2, lower_weight=1, min_top=290, min_bottom=140
+        )
+
+        # 1. Sermon Titles & Direct Files Input Frame
+        src_frame = ttk.LabelFrame(
+            upper,
+            text=" 1. 待排查讲道稿来源（输入篇目名单去指定文件夹自动搜索，或直接拖入/选择中英讲道稿 .docx 与文件夹） ",
+            padding=8,
+        )
+        src_frame.pack(side=tk.TOP, fill=tk.BOTH, expand=True, pady=(0, 6))
+
+        drop_zone = self._make_interactive_drop_zone(
+            src_frame,
+            "直接拖入中英讲道稿 .docx、讲道稿文件夹或中英神话总库文件夹即可载入（点击也可选择讲道稿文件）",
+            self._sm_add_files,
+        )
+        drop_zone.pack(fill=tk.X, pady=(0, 6))
+
+        btn_bar = ttk.Frame(src_frame)
+        btn_bar.pack(fill=tk.X, pady=(0, 4))
+        ttk.Button(
+            btn_bar,
+            text="导入篇目名单 (.docx / .txt)...",
+            style="Action.TButton",
+            command=self._sm_import_titles_file,
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(
+            btn_bar,
+            text="直接选择讲道稿 (.docx)...",
+            style="Action.TButton",
+            command=self._sm_add_files,
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(
+            btn_bar,
+            text="选择讲道稿文件夹...",
+            style="Action.TButton",
+            command=self._sm_add_folder,
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(btn_bar, text="清空", command=self._sm_clear_all).pack(side=tk.LEFT, padx=(0, 12))
+        ttk.Label(
+            btn_bar,
+            textvariable=self.sm_summary_var,
+            font=(UI_FONT_FAMILY, _ui_pt(9), "bold"),
+            foreground="#1d4ed8",
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        ed_wrap = ttk.Frame(src_frame)
+        ed_wrap.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+        self.sm_titles_text = tk.Text(
+            ed_wrap,
+            height=4,
+            wrap=tk.WORD,
+            font=(UI_FONT_FAMILY, _ui_pt(9)),
+            bg="#ffffff",
+            fg="#0f172a",
+            relief=tk.SOLID,
+            borderwidth=1,
+            padx=8,
+            pady=5,
+            undo=True,
+        )
+        sm_tvsb = ttk.Scrollbar(ed_wrap, orient=tk.VERTICAL, command=self.sm_titles_text.yview)
+        self.sm_titles_text.configure(yscrollcommand=sm_tvsb.set)
+        self.sm_titles_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sm_tvsb.pack(side=tk.RIGHT, fill=tk.Y)
+        self.sm_titles_text.bind("<KeyRelease>", lambda _e: self._sm_update_summary())
+        self.sm_titles_text.bind("<<Paste>>", lambda _e: self.root.after(20, self._sm_update_summary))
+
+        # 2. Directories & Output Mode Frame
+        cfg_frame = ttk.LabelFrame(
+            upper,
+            text=" 2. 讲道稿搜索目录、中英神话总库与输出方式（对照中英总库定位蓝色加粗神话，浅蓝油漆桶标出使用部分并跨篇去重） ",
+            padding=8,
+        )
+        cfg_frame.pack(side=tk.TOP, fill=tk.X, pady=(0, 6))
+        cfg_frame.columnconfigure(1, weight=1)
+
+        self.lbl_sm_search_dir = ttk.Label(cfg_frame, text="讲道稿所在文件夹：")
+        self.lbl_sm_search_dir.grid(row=0, column=0, sticky=tk.W, pady=2)
+        self.ent_sm_search_dir = ttk.Entry(cfg_frame, textvariable=self.sm_search_dir_var)
+        self.ent_sm_search_dir.grid(row=0, column=1, columnspan=2, sticky=tk.EW, pady=2, padx=(4, 6))
+        ttk.Button(cfg_frame, text="浏览...", command=self._sm_browse_search_dir).grid(row=0, column=3, sticky=tk.EW, pady=2)
+
+        self.lbl_sm_lib_dir = ttk.Label(cfg_frame, text="中英神话总库目录：")
+        self.lbl_sm_lib_dir.grid(row=1, column=0, sticky=tk.W, pady=2)
+        self.ent_sm_lib_dir = ttk.Entry(cfg_frame, textvariable=self.sm_lib_dir_var)
+        self.ent_sm_lib_dir.grid(row=1, column=1, sticky=tk.EW, pady=2, padx=(4, 6))
+        ttk.Button(cfg_frame, text="浏览...", command=self._sm_browse_lib_dir).grid(row=1, column=2, sticky=tk.EW, pady=2, padx=(0, 4))
+        self.btn_sm_refresh_lib = ttk.Button(cfg_frame, text="刷新总库", command=self._sm_refresh_lib_index)
+        self.btn_sm_refresh_lib.grid(row=1, column=3, sticky=tk.EW, pady=2)
+
+        self.lbl_sm_output_dir = ttk.Label(cfg_frame, text="输出保存目录：")
+        self.lbl_sm_output_dir.grid(row=2, column=0, sticky=tk.W, pady=2)
+        self.ent_sm_output_dir = ttk.Entry(cfg_frame, textvariable=self.sm_output_dir_var)
+        self.ent_sm_output_dir.grid(row=2, column=1, sticky=tk.EW, pady=2, padx=(4, 6))
+        ttk.Button(cfg_frame, text="浏览...", command=self._sm_browse_output_dir).grid(row=2, column=2, sticky=tk.EW, pady=2, padx=(0, 4))
+        ttk.Button(cfg_frame, text="打开目录", command=self._sm_open_output_dir).grid(row=2, column=3, sticky=tk.EW, pady=2)
+
+        opt_row = ttk.Frame(cfg_frame)
+        opt_row.grid(row=3, column=0, columnspan=4, sticky=tk.EW, pady=(4, 0))
+        ttk.Label(opt_row, text="输出方式：").pack(side=tk.LEFT)
+        ttk.Radiobutton(
+            opt_row,
+            text="汇总为一个总文档（推荐）",
+            value="merged",
+            variable=self.sm_output_mode_var,
+        ).pack(side=tk.LEFT, padx=(4, 10))
+        ttk.Radiobutton(
+            opt_row,
+            text="按讲道稿分别单独输出",
+            value="per_sermon",
+            variable=self.sm_output_mode_var,
+        ).pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Radiobutton(
+            opt_row,
+            text="同时输出汇总与单篇文档",
+            value="both",
+            variable=self.sm_output_mode_var,
+        ).pack(side=tk.LEFT, padx=(0, 16))
+        ttk.Label(opt_row, text="后缀日期：").pack(side=tk.LEFT)
+        ttk.Entry(opt_row, textvariable=self.sm_date_var, width=10).pack(side=tk.LEFT, padx=(4, 0))
+
+        # 3. Action & Progress Bar
+        run_frame = ttk.Frame(upper)
+        run_frame.pack(side=tk.TOP, fill=tk.X, pady=(2, 2))
+        self.btn_sm_run = _make_primary_btn(
+            run_frame,
+            text="▶ 开始排查讲道稿神话并导出",
+            padx=18,
+            pady=6,
+            command=self._on_run_sermon_checker,
+        )
+        self.btn_sm_run.pack(side=tk.LEFT, padx=(0, 12))
+
+        prog_right = ttk.Frame(run_frame)
+        prog_right.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        status_top = ttk.Frame(prog_right)
+        status_top.pack(fill=tk.X)
+        self.sm_stage_lbl = ttk.Label(
+            status_top,
+            textvariable=self.sm_stage_var,
+            font=(UI_FONT_FAMILY, _ui_pt(9), "bold"),
+            foreground="#334155",
+        )
+        self.sm_stage_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        ttk.Label(
+            status_top,
+            textvariable=self.sm_pct_timer_var,
+            font=(MONO_FONT_FAMILY, _ui_pt(9), "bold"),
+            foreground="#1d4ed8",
+        ).pack(side=tk.RIGHT)
+        ttk.Progressbar(
+            prog_right,
+            variable=self.sm_progress_var,
+            maximum=100.0,
+            mode="determinate",
+        ).pack(fill=tk.X, pady=(3, 0))
+
+        # 4. Log Pane
+        log_frame = ttk.LabelFrame(lower, text=" 3. 讲道稿排查与神话去重合并实时日志 ", padding=6)
+        log_frame.pack(fill=tk.BOTH, expand=True, pady=(2, 0))
+        log_top = ttk.Frame(log_frame)
+        log_top.pack(fill=tk.X, pady=(0, 4))
+        ttk.Button(
+            log_top,
+            text="清空日志",
+            style="Compact.TButton",
+            command=lambda: self._clear_log_widget(self.sm_log_text),
+        ).pack(side=tk.RIGHT)
+        ttk.Label(
+            log_top,
+            text="讲道稿检索定位、蓝色加粗神话识别、中英总库段落匹配、同段多句合并标色与重复报告详情：",
+            foreground="#475569",
+        ).pack(side=tk.LEFT)
+        log_body = ttk.Frame(log_frame)
+        log_body.pack(fill=tk.BOTH, expand=True)
+        self.sm_log_text = self._create_styled_log_text(log_body, height=5)
+        self.sm_log_text.insert(
+            tk.END,
+            "提示：可在上方粘贴需要排查的讲道稿文章名字并指定「讲道稿所在文件夹」，也可直接将中英讲道稿 .docx 拖入窗口；相同段落或同一段不同句子会自动去重合并标记浅蓝油漆桶底色并生成 Word 报告。\n",
+            "dim",
+        )
+
     @staticmethod
     def _create_styled_log_text(parent: tk.Misc, height: int = 8) -> tk.Text:
         tw = tk.Text(
@@ -4636,6 +4887,7 @@ class ScatteredRevisionApp:
             self.ingest_panel.register_dnd_targets(self.dnd)
         self.dnd.register_target(self.nav_btn_wc, lambda ps: (self._switch_tab("wc"), self._wc_ingest_paths(ps)))
         self.dnd.register_target(self.nav_btn_fel, lambda ps: (self._switch_tab("fel"), self._fel_ingest_paths(ps)))
+        self.dnd.register_target(self.nav_btn_sermon, lambda ps: (self._switch_tab("sermon"), self._handle_sermon_drop(ps)))
 
         # Tab 1 specific input rows
         for w in (self.lbl_input_docx, self.ent_input_docx):
@@ -4674,6 +4926,19 @@ class ScatteredRevisionApp:
         for w in (self.lbl_fel_output_dir, self.ent_fel_output_dir):
             self.dnd.register_target(w, self._on_drop_fel_output_dir)
 
+        # Tab 7 (Sermon Checker) specific targets
+        if getattr(self, "sm_titles_text", None) is not None:
+            self.dnd.register_target(self.sm_titles_text, self._on_drop_sm_titles_file)
+        for w in (getattr(self, "lbl_sm_search_dir", None), getattr(self, "ent_sm_search_dir", None)):
+            if w is not None:
+                self.dnd.register_target(w, self._on_drop_sm_search_dir)
+        for w in (getattr(self, "lbl_sm_lib_dir", None), getattr(self, "ent_sm_lib_dir", None)):
+            if w is not None:
+                self.dnd.register_target(w, self._on_drop_sm_lib_dir)
+        for w in (getattr(self, "lbl_sm_output_dir", None), getattr(self, "ent_sm_output_dir", None)):
+            if w is not None:
+                self.dnd.register_target(w, self._on_drop_sm_output_dir)
+
         self.dnd.install()
 
     def _on_drop_fallback(self, paths: list[Path]):
@@ -4688,6 +4953,8 @@ class ScatteredRevisionApp:
             self._wc_ingest_paths(paths)
         elif self.active_tab_key == "fel":
             self._fel_ingest_paths(paths)
+        elif self.active_tab_key == "sermon":
+            self._handle_sermon_drop(paths)
         elif self.active_tab_key == "settings":
             return
         else:
@@ -5345,6 +5612,7 @@ class ScatteredRevisionApp:
             self._record_recent_lang_and_refresh(lang_code, save=True)
         dt_str = self.fa_date_var.get().strip()
         balance_cols = bool(self.fa_balance_cols_var.get())
+        split_up_rv = bool(self.fa_split_up_rv_var.get())
         pool = ApiKeyPool(keys, rotation_mode=rot_mode) if effective_ai else ""
 
         init_stage = (
@@ -5442,6 +5710,7 @@ class ScatteredRevisionApp:
                     highlight_colors=highlight_colors,
                     highlight_mode=highlight_mode,
                     yellow_gap_words=yellow_gap_words,
+                    split_up_rv=split_up_rv,
                     log_fn=lambda m: self._log(m, target_tab="fa"),
                     progress_fn=self._progress,
                 )
@@ -6458,15 +6727,22 @@ class ScatteredRevisionApp:
             pass
 
         try:
+            import sermon_checker as _sm_mod
+            if hasattr(_sm_mod, "_LIB_INDEX_CACHE") and isinstance(_sm_mod._LIB_INDEX_CACHE, dict):
+                _sm_mod._LIB_INDEX_CACHE.clear()
+        except Exception:
+            pass
+
+        try:
             cleanup_stale_ephemeral_workdirs(max_age_seconds=0)
             cleared_items.append("临时工作目录")
         except Exception:
             pass
 
-        # Clear inspect cache & reset all 6 task tabs completely to prevent cross-document mixing
+        # Clear inspect cache & reset all 7 task tabs completely to prevent cross-document mixing
         self._fel_inspect_cache.clear()
-        had_files = len(self.fel_files) + len(self.dd_files) + len(self.wc_files)
-        for tk_reset in ("main", "fa", "dd", "ingest", "wc", "fel"):
+        had_files = len(self.fel_files) + len(self.dd_files) + len(self.wc_files) + len(self.sm_direct_files)
+        for tk_reset in ("main", "fa", "dd", "ingest", "wc", "fel", "sermon"):
             self._reset_tab_state(tk_reset)
         cleared_items.append(f"全部板块输入路径与文档列表 ({had_files} 份)")
 
@@ -6554,6 +6830,7 @@ class ScatteredRevisionApp:
             "fa": (self.fa_progress_var, self.fa_stage_var, self.fa_stage_lbl, self.fa_pct_timer_var),
             "dd": (self.dd_progress_var, self.dd_stage_var, self.dd_stage_lbl, self.dd_pct_timer_var),
             "fel": (self.fel_progress_var, self.fel_stage_var, self.fel_stage_lbl, self.fel_pct_timer_var),
+            "sermon": (self.sm_progress_var, self.sm_stage_var, self.sm_stage_lbl, self.sm_pct_timer_var),
         }
         return mapping.get(tab_key, mapping["main"])
 
@@ -6582,6 +6859,7 @@ class ScatteredRevisionApp:
             "fa": getattr(self, "fa_log_text", None),
             "dd": getattr(self, "dd_log_text", None),
             "fel": getattr(self, "fel_log_text", None),
+            "sermon": getattr(self, "sm_log_text", None),
         }
         chosen = tab_log_map.get(target_tab or "main") or getattr(self, "log_text", None)
         widgets = [w for w in [chosen] if w is not None]
@@ -6729,6 +7007,8 @@ class ScatteredRevisionApp:
             self.btn_dd_run,
             self.btn_fel_run,
             self.fel_pool_btn,
+            self.btn_sm_run,
+            self.btn_sm_refresh_lib,
             self.btn_settings_test,
             self.btn_settings_test_all,
         ):
@@ -6890,6 +7170,7 @@ class ScatteredRevisionApp:
         sc_kw = self.sc1_keyword_var.get().strip()
         doc_name = self.doc_name_var.get().strip() if naming_mode == "keep" else ""
         dual = self.dual_outputs_var.get()
+        split_up_rv = bool(self.sc1_split_up_rv_var.get())
         balance_cols = bool(self.sc1_balance_cols_var.get())
 
         auto_no_key_local = False
@@ -6953,6 +7234,7 @@ class ScatteredRevisionApp:
                     highlight_mode=highlight_mode,
                     yellow_gap_words=yellow_gap_words,
                     export_raw_trilingual=export_raw_trilingual,
+                    split_up_rv=split_up_rv,
                     log_fn=lambda m: self._log(m, target_tab="main"),
                     progress_fn=self._progress,
                 )
@@ -7059,6 +7341,322 @@ class ScatteredRevisionApp:
 
     _on_run_all = _on_run_oneclick
 
+    # ---- Tab 7 (讲道稿排查神话) Methods & Runner ----
+
+    def _sm_get_titles_list(self) -> list[str]:
+        if getattr(self, "sm_titles_text", None) is None:
+            return []
+        raw = self.sm_titles_text.get("1.0", tk.END)
+        if callable(parse_sermon_titles_multiline):
+            return parse_sermon_titles_multiline(raw)
+        return _fallback_parse_titles_multiline(raw)
+
+    def _sm_update_summary(self):
+        titles = self._sm_get_titles_list()
+        f_cnt = len(self.sm_direct_files)
+        self.sm_summary_var.set(f"当前共输入 {len(titles)} 个讲道稿篇名  ｜  直接选入 {f_cnt} 份讲道稿文档")
+
+    def _sm_append_titles(self, new_titles: list[str], source_label: str = ""):
+        self._consume_tab_autoclear("sermon")
+        existing = self._sm_get_titles_list()
+        seen = set(existing)
+        merged = list(existing)
+        added = 0
+        for t in new_titles:
+            if t not in seen:
+                seen.add(t)
+                merged.append(t)
+                added += 1
+        self.sm_titles_text.delete("1.0", tk.END)
+        if merged:
+            self.sm_titles_text.insert("1.0", "\n".join(merged) + "\n")
+        self._sm_update_summary()
+        if source_label:
+            self._append_log(f"📥 已从《{source_label}》导入 {added} 个讲道稿篇名（当前共 {len(merged)} 个）。", target_tab="sermon")
+
+    def _sm_import_titles_file(self):
+        p = filedialog.askopenfilename(
+            title="选择包含讲道稿篇目名单的 .docx 或 .txt 文档",
+            filetypes=[("标题清单文档", "*.docx *.txt"), ("Word 文档", "*.docx"), ("文本文档", "*.txt")],
+        )
+        if not p:
+            return
+        try:
+            titles = parse_sermon_titles_file(p) if callable(parse_sermon_titles_file) else _fallback_parse_titles_file(p)
+            self._sm_append_titles(titles, source_label=Path(p).name)
+            if not self.sm_output_dir_var.get().strip():
+                self.sm_output_dir_var.set(str(Path(p).resolve().parent / "讲道稿排查神话输出"))
+        except Exception as ex:
+            messagebox.showerror("导入失败", _format_exception_concise(ex))
+
+    def _sm_add_files(self):
+        ps = filedialog.askopenfilenames(
+            title="选择待排查的中英讲道稿 Word 文档（可多选）",
+            filetypes=[("Word 文档", "*.docx")],
+        )
+        if not ps:
+            return
+        self._consume_tab_autoclear("sermon")
+        seen = {os.path.normcase(str(Path(x).resolve())) for x in self.sm_direct_files}
+        added = 0
+        for raw_p in ps:
+            rp = Path(raw_p).resolve()
+            nk = os.path.normcase(str(rp))
+            if nk not in seen:
+                seen.add(nk)
+                self.sm_direct_files.append(str(rp))
+                added += 1
+        self._sm_update_summary()
+        if not self.sm_output_dir_var.get().strip():
+            self.sm_output_dir_var.set(str(Path(ps[0]).resolve().parent / "讲道稿排查神话输出"))
+        self._append_log(f"📥 已直接添加 {added} 份讲道稿文档（当前共 {len(self.sm_direct_files)} 份）。", target_tab="sermon")
+
+    def _sm_add_folder(self):
+        d = filedialog.askdirectory(title="选择包含待排查讲道稿的文件夹")
+        if not d:
+            return
+        self._consume_tab_autoclear("sermon")
+        dp = Path(d).resolve()
+        self.sm_search_dir_var.set(str(dp))
+        if not self.sm_output_dir_var.get().strip():
+            self.sm_output_dir_var.set(str(dp.parent / f"{dp.name}_排查神话输出"))
+        self._append_log(f"📥 已设定【讲道稿所在文件夹】：{dp}", target_tab="sermon")
+        self.sm_stage_var.set(f"📥 已设定讲道稿文件夹：{dp.name}")
+
+    def _sm_clear_all(self):
+        self.sm_direct_files.clear()
+        if getattr(self, "sm_titles_text", None) is not None:
+            self.sm_titles_text.delete("1.0", tk.END)
+        self._sm_update_summary()
+        self.sm_stage_var.set("状态：已清空讲道稿篇目名单与直接选入列表")
+
+    def _sm_browse_search_dir(self):
+        d = filedialog.askdirectory(title="选择待搜索的讲道稿所在文件夹")
+        if d:
+            self._consume_tab_autoclear("sermon")
+            dp = Path(d).resolve()
+            self.sm_search_dir_var.set(str(dp))
+            if not self.sm_output_dir_var.get().strip():
+                self.sm_output_dir_var.set(str(dp.parent / "讲道稿排查神话输出"))
+
+    def _sm_browse_lib_dir(self):
+        d = filedialog.askdirectory(title="选择中英两列《七卷书》神话总库目录")
+        if d:
+            self._consume_tab_autoclear("sermon")
+            self.sm_lib_dir_var.set(str(Path(d).resolve()))
+            self._sm_warm_lib_async(d)
+
+    def _sm_warm_lib_async(self, lib_dir: str, force_rebuild: bool = False):
+        if not callable(load_bilingual_library_index):
+            return
+        raw = (lib_dir or "").strip()
+        if not raw or not Path(raw).is_dir():
+            if force_rebuild:
+                messagebox.showwarning("提示", "请先选择真实存在的【中英神话总库目录】。")
+            return
+        if force_rebuild and _sermon_mod is not None and hasattr(_sermon_mod, "_LIB_INDEX_CACHE"):
+            _sermon_mod._LIB_INDEX_CACHE.clear()
+
+        def _bg():
+            try:
+                load_bilingual_library_index(raw, log_fn=lambda m: self._log(m, target_tab="sermon"))
+            except Exception as ex:
+                self._log(f"⚠️ 预热中英总库索引异常：{_format_exception_concise(ex)}", target_tab="sermon")
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _sm_refresh_lib_index(self):
+        self._sm_warm_lib_async(self.sm_lib_dir_var.get().strip(), force_rebuild=True)
+
+    def _sm_browse_output_dir(self):
+        d = filedialog.askdirectory(title="选择讲道稿排查神话输出保存目录")
+        if d:
+            self._consume_tab_autoclear("sermon")
+            self.sm_output_dir_var.set(str(Path(d).resolve()))
+
+    def _sm_open_output_dir(self):
+        d = self.sm_output_dir_var.get().strip()
+        p = Path(d).resolve() if d else None
+        if p and p.exists() and p.is_dir():
+            open_path_in_os(p)
+        else:
+            messagebox.showinfo("提示", "请先选择真实存在的输出保存目录。")
+
+    def _on_drop_sm_titles_file(self, paths: list[Path]):
+        picked = [
+            p.resolve()
+            for p in paths
+            if p.exists() and p.is_file() and p.suffix.lower() in (".docx", ".txt") and not p.name.startswith("~$")
+        ]
+        if not picked:
+            return
+        all_t: list[str] = []
+        for pf in picked:
+            t_sub = parse_sermon_titles_file(pf) if callable(parse_sermon_titles_file) else _fallback_parse_titles_file(pf)
+            all_t.extend(t_sub)
+        self._sm_append_titles(all_t, source_label=picked[0].name)
+
+    def _on_drop_sm_search_dir(self, paths: list[Path]):
+        p = paths[0].resolve()
+        target = p if p.is_dir() else p.parent
+        if target.is_dir():
+            self._consume_tab_autoclear("sermon")
+            self.sm_search_dir_var.set(str(target))
+            self._append_log(f"📥 已设定【讲道稿所在文件夹】：{target}", target_tab="sermon")
+
+    def _on_drop_sm_lib_dir(self, paths: list[Path]):
+        p = paths[0].resolve()
+        target = p if p.is_dir() else p.parent
+        if target.is_dir():
+            self._consume_tab_autoclear("sermon")
+            self.sm_lib_dir_var.set(str(target))
+            self._append_log(f"📥 已设定【中英神话总库目录】：{target}", target_tab="sermon")
+            self._sm_warm_lib_async(str(target))
+
+    def _on_drop_sm_output_dir(self, paths: list[Path]):
+        p = paths[0].resolve()
+        target = p if p.is_dir() else p.parent
+        if target.is_dir():
+            self._consume_tab_autoclear("sermon")
+            self.sm_output_dir_var.set(str(target))
+            self._append_log(f"📥 已设定【输出保存目录】：{target}", target_tab="sermon")
+
+    def _handle_sermon_drop(self, paths: list[Path]):
+        self._consume_tab_autoclear("sermon")
+        docx_files: list[Path] = []
+        dirs: list[Path] = []
+        for p in paths:
+            try:
+                rp = p.resolve()
+                if rp.is_dir():
+                    dirs.append(rp)
+                elif rp.is_file() and rp.suffix.lower() == ".docx" and not rp.name.startswith("~$"):
+                    docx_files.append(rp)
+            except Exception:
+                continue
+
+        if docx_files:
+            seen = {os.path.normcase(str(Path(x).resolve())) for x in self.sm_direct_files}
+            added = 0
+            for df in docx_files:
+                nk = os.path.normcase(str(df))
+                if nk not in seen:
+                    seen.add(nk)
+                    self.sm_direct_files.append(str(df))
+                    added += 1
+            self._sm_update_summary()
+            if not self.sm_output_dir_var.get().strip():
+                self.sm_output_dir_var.set(str(docx_files[0].parent / "讲道稿排查神话输出"))
+            self._append_log(f"📥 已拖入 {added} 份讲道稿文档（当前共 {len(self.sm_direct_files)} 份）。", target_tab="sermon")
+
+        for d in dirs:
+            if any(k in d.name for k in ("总库", "七卷", "中英底稿", "神话库")):
+                self.sm_lib_dir_var.set(str(d))
+                self._append_log(f"📥 已识别并设定【中英神话总库目录】：{d}", target_tab="sermon")
+                self._sm_warm_lib_async(str(d))
+            elif not self.sm_search_dir_var.get().strip():
+                self.sm_search_dir_var.set(str(d))
+                if not self.sm_output_dir_var.get().strip():
+                    self.sm_output_dir_var.set(str(d.parent / f"{d.name}_排查神话输出"))
+                self._append_log(f"📥 已设定【讲道稿所在文件夹】：{d}", target_tab="sermon")
+            elif not self.sm_lib_dir_var.get().strip():
+                self.sm_lib_dir_var.set(str(d))
+                self._append_log(f"📥 已设定【中英神话总库目录】：{d}", target_tab="sermon")
+                self._sm_warm_lib_async(str(d))
+            else:
+                self.sm_output_dir_var.set(str(d))
+                self._append_log(f"📥 已设定【输出保存目录】：{d}", target_tab="sermon")
+
+    def _on_run_sermon_checker(self):
+        if not callable(run_sermon_god_words_pipeline):
+            messagebox.showerror("组件未就绪", "未找到 sermon_checker.run_sermon_god_words_pipeline 模块。")
+            return
+        titles = self._sm_get_titles_list()
+        search_dir = self.sm_search_dir_var.get().strip()
+        direct_files = list(self.sm_direct_files)
+        lib_dir = self.sm_lib_dir_var.get().strip()
+        out_dir = self.sm_output_dir_var.get().strip()
+        out_mode = self.sm_output_mode_var.get() or "merged"
+        dt_str = self.sm_date_var.get().strip()
+
+        if not titles and not direct_files and not search_dir:
+            messagebox.showwarning("提示", "请先粘贴【讲道稿篇目名单】并选择【讲道稿所在文件夹】，或直接拖入/选择讲道稿文档。")
+            return
+        if titles and not search_dir and not direct_files:
+            messagebox.showwarning("提示", "已输入讲道稿篇目名单，请选择【讲道稿所在文件夹】以便自动搜索文档。")
+            return
+        if not lib_dir or not Path(lib_dir).exists():
+            messagebox.showwarning("提示", "请选择真实存在的【中英神话总库目录】（两列中英 Word 总库）。")
+            return
+        if not out_dir:
+            base_ref = Path(search_dir) if search_dir else (Path(direct_files[0]).parent if direct_files else Path(lib_dir).parent)
+            out_dir = str(base_ref / "讲道稿排查神话输出")
+            self.sm_output_dir_var.set(out_dir)
+
+        mode_label_map = {
+            "merged": "汇总为一个总文档",
+            "per_sermon": "按讲道稿分别单独输出",
+            "both": "同时输出汇总与单篇文档",
+        }
+        self._set_running(True, final_stage="正在启动讲道稿排查神话...", tab_key="sermon")
+        self._log("=" * 64, target_tab="sermon")
+        self._log(
+            f"⚡ 启动【讲道稿排查神话】 ｜ 篇目名单：{len(titles)} 个 ｜ 直接选入：{len(direct_files)} 份 ｜ 模式：{mode_label_map.get(out_mode, out_mode)}",
+            target_tab="sermon",
+        )
+
+        def worker():
+            try:
+                res = run_sermon_god_words_pipeline(
+                    bilingual_lib_dir=lib_dir,
+                    output_dir=out_dir,
+                    titles_list=titles,
+                    sermon_search_dir=search_dir,
+                    direct_sermon_paths=direct_files,
+                    output_mode=out_mode,
+                    date_str=dt_str,
+                    log_fn=lambda m: self._log(m, target_tab="sermon"),
+                    progress_fn=self._progress,
+                )
+                saved = list(res.get("saved_files") or [])
+                s_cnt = int(res.get("sermon_count") or 0)
+                q_cnt = int(res.get("total_quotes_found") or 0)
+                u_cnt = int(res.get("unique_paras_extracted") or 0)
+                d_cnt = int(res.get("duplicate_paras_count") or 0)
+                unm_q = int(res.get("unmatched_quotes_count") or 0)
+                unm_t = list(res.get("unmatched_titles") or [])
+
+                files_str = "\n".join(saved[:14]) + (f"\n...（其余 {len(saved) - 14} 份见输出目录）" if len(saved) > 14 else "")
+                summary = (
+                    f"排查完成！共排查 {s_cnt} 篇讲道稿，识别蓝色加粗神话 {q_cnt} 处，"
+                    f"去重摘取总库唯一段落 {u_cnt} 段（其中跨篇/同段重复合并 {d_cnt} 段）"
+                )
+                extra = []
+                if unm_t:
+                    extra.append(f"⚠️ 未找到篇目的讲道稿：{len(unm_t)} 篇（已列入报告）")
+                if unm_q:
+                    extra.append(f"⚠️ 未在总库匹配到的片段：{unm_q} 处（已列入报告供核对）")
+                extra_txt = ("\n\n" + "\n".join(extra)) if extra else ""
+
+                self._log(f"🎉 {summary}", target_tab="sermon")
+                self.log_queue.put(("done", (True, summary, "sermon")))
+                self.log_queue.put(
+                    (
+                        "popup_info",
+                        (
+                            "讲道稿排查神话完成",
+                            f"{summary}\n\n已生成文件：\n{files_str}{extra_txt}",
+                        ),
+                    )
+                )
+            except Exception as ex:
+                err_msg = _format_exception_concise(ex)
+                self._log(f"❌ 排查出错：{err_msg}", target_tab="sermon")
+                self.log_queue.put(("done", (False, f"排查出错：{err_msg}", "sermon")))
+                self.log_queue.put(("popup_error", ("排查出错", err_msg)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def _on_close(self):
         self._closing = True
         self._save_settings()
@@ -7093,8 +7691,8 @@ def _run_frozen_self_test() -> int:
     from ai_client import format_friendly_api_error as _ai_friendly_err
     from ai_client import local_align_col3_spans
 
-    if RAW_APP_VERSION != "1.9.9":
-        raise RuntimeError(f"RAW_APP_VERSION expected '1.9.9', got {RAW_APP_VERSION!r}")
+    if RAW_APP_VERSION != "2.0.0":
+        raise RuntimeError(f"RAW_APP_VERSION expected '2.0.0', got {RAW_APP_VERSION!r}")
 
     is_frozen = bool(getattr(sys, "frozen", False))
     if is_frozen and hasattr(sys, "_MEIPASS"):
@@ -7263,7 +7861,7 @@ def _run_frozen_self_test() -> int:
             raise RuntimeError("pipeline.resolve_sc1_input_docx_list missing in self-test")
 
         upd_ver = str(getattr(_upd_test, "APP_VERSION", "")).lstrip("vV")
-        expected_vers = ("1.9.9",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9")
+        expected_vers = ("2.0.0",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0")
         if upd_ver not in expected_vers:
             raise RuntimeError(f"updater.APP_VERSION mismatch: {getattr(_upd_test, 'APP_VERSION', None)!r}")
         _ft_test_bytes = docx_xml_utils.synthesize_font_table_xml(_test_doc)
@@ -7272,6 +7870,11 @@ def _run_frozen_self_test() -> int:
         _doc_ns_bytes = docx_xml_utils.serialize_document_xml_with_standard_ns(_test_doc)
         if b'xmlns:r=' not in _doc_ns_bytes or b'standalone="yes"' not in _doc_ns_bytes:
             raise RuntimeError("docx_xml_utils.serialize_document_xml_with_standard_ns self-test failed")
+        import sermon_checker as _sm_test
+        if not callable(getattr(_sm_test, "run_sermon_god_words_pipeline", None)):
+            raise RuntimeError("sermon_checker.run_sermon_god_words_pipeline missing in self-test")
+        if not callable(getattr(step2_render_final, "split_translator_docx_into_up_and_rv", None)):
+            raise RuntimeError("step2_render_final.split_translator_docx_into_up_and_rv missing in self-test")
         _ = _fap_test._resolve_master_cache_path(Path.cwd())
         plat_fn = getattr(_upd_test, "get_platform_zip_asset_name", None)
         if not callable(plat_fn):

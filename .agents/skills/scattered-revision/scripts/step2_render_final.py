@@ -23,6 +23,7 @@ from docx_xml_utils import (
     insert_rpr_child_ordered,
     is_two_row_chapter_header,
     load_config,
+    load_docx_comments_xml,
     load_docx_xml,
     make_run,
     safe_join_output_file,
@@ -395,6 +396,234 @@ def _fallback_col1_span_range(
     while s_out < e_out and col1_text[s_out].isspace():
         s_out += 1
     return (s_out, e_out) if e_out > s_out else None
+
+
+def row_change_bucket(tr: ET.Element, up_color: str = "yellow", rv_color: str = "cyan") -> str | None:
+    """
+    Classify a table row for split UP / RV translator outputs:
+      - Returns None if the row is skipped or has no substantive changes/highlights.
+      - Returns 'rv' if ANY highlight in the diff column is cyan/RV (including mixed yellow + cyan rows:
+        '只要有青色出现的，都放到一起').
+      - Returns 'up' if the row has substantive changes / yellow highlight and NO cyan/RV highlight
+        ('纯黄色的段落放到一个文档').
+    """
+    active_hl_vals = {up_color, rv_color} | RV_HIGHLIGHT_VALS
+    if not row_has_col2_changes(tr, active_hl_vals):
+        return None
+    tcs = tr.findall("w:tc", NS)
+    if len(tcs) < 2:
+        return None
+    tc_diff = tcs[0] if len(tcs) == 2 else tcs[1]
+    rv_set = {rv_color} | RV_HIGHLIGHT_VALS
+    for hl in tc_diff.findall(".//w:rPr/w:highlight", NS):
+        if hl.attrib.get(f"{W}val") in rv_set:
+            return "rv"
+    return "up"
+
+
+def _neutralize_header_row_for_other_bucket(tr: ET.Element) -> None:
+    """If a preserved table header row (Row 0) belonged to the other bucket, strip its highlights & accept revisions so its words aren't counted."""
+    for tc in tr.findall("w:tc", NS):
+        accept_all_revisions_in_cell(tc)
+        strip_all_highlights_in_cell(tc)
+
+
+def filter_body_by_change_bucket(
+    body: ET.Element,
+    target_bucket: str,
+    up_color: str = "yellow",
+    rv_color: str = "cyan",
+    keep_first_title_row: bool = False,
+) -> int:
+    """
+    Filter `body` in-place to retain ONLY rows matching `target_bucket` ('up' or 'rv').
+    Preserves Row 0 (+ two-row chapter header) when `keep_first_title_row=True` and the table has >= 1 matching row.
+    Removes tables with 0 matching rows along with their preceding title paragraph(s).
+    Returns total number of matching changed rows kept across `body`.
+    """
+    active_hl_vals = {up_color, rv_color} | RV_HIGHLIGHT_VALS
+    children = list(body)
+    n = len(children)
+    to_remove = set()
+    kept_matching_rows = 0
+
+    def _is_blank_p(el: ET.Element) -> bool:
+        if el.tag.split("}")[-1] != "p":
+            return False
+        return "".join(t.text or "" for t in el.findall(".//w:t", NS)).strip() == ""
+
+    def _is_title_p(el: ET.Element) -> bool:
+        if el.tag.split("}")[-1] != "p":
+            return False
+        ptxt = "".join(t.text or "" for t in el.findall(".//w:t", NS)).strip()
+        return bool(ptxt) and not _is_top_instruction_paragraph_text(ptxt)
+
+    for idx, ch in enumerate(children):
+        if ch.tag.split("}")[-1] != "tbl":
+            continue
+        rem_trs = ch.findall("w:tr", NS)
+        if not rem_trs:
+            should_remove = True
+        else:
+            header_idxs = set()
+            if keep_first_title_row and len(rem_trs) >= 1:
+                header_idxs.add(0)
+                if is_two_row_chapter_header(rem_trs):
+                    header_idxs.add(1)
+                    if len(rem_trs) >= 3 and _is_blank_row(rem_trs[2], active_hl_vals):
+                        header_idxs.add(2)
+                elif len(rem_trs) >= 2 and _is_blank_row(rem_trs[1], active_hl_vals):
+                    header_idxs.add(1)
+
+            match_idxs = {
+                i
+                for i, tr in enumerate(rem_trs)
+                if row_change_bucket(tr, up_color=up_color, rv_color=rv_color) == target_bucket
+            }
+            if not match_idxs:
+                should_remove = True
+            else:
+                kept_matching_rows += len(match_idxs)
+                keep_idxs = match_idxs | header_idxs
+                for i, tr in enumerate(rem_trs):
+                    if i not in keep_idxs:
+                        ch.remove(tr)
+                    elif i in header_idxs and i not in match_idxs:
+                        if row_change_bucket(tr, up_color=up_color, rv_color=rv_color) is not None:
+                            _neutralize_header_row_for_other_bucket(tr)
+                should_remove = len(ch.findall("w:tr", NS)) == 0
+
+        if should_remove:
+            to_remove.add(idx)
+            b_idx = idx - 1
+            tmp_blanks = []
+            while b_idx >= 0 and _is_blank_p(children[b_idx]):
+                tmp_blanks.append(b_idx)
+                b_idx -= 1
+            if b_idx >= 0 and _is_title_p(children[b_idx]):
+                for bi in tmp_blanks:
+                    to_remove.add(bi)
+                while b_idx >= 0 and _is_title_p(children[b_idx]):
+                    to_remove.add(b_idx)
+                    b_idx -= 1
+            f_idx = idx + 1
+            while f_idx < n and _is_blank_p(children[f_idx]):
+                to_remove.add(f_idx)
+                f_idx += 1
+
+    if to_remove:
+        for idx in sorted(to_remove, reverse=True):
+            body.remove(children[idx])
+
+    rem_children = list(body)
+    if rem_children and rem_children[-1].tag.split("}")[-1] == "sectPr":
+        while len(rem_children) >= 3 and _is_blank_p(rem_children[-2]) and _is_blank_p(rem_children[-3]):
+            body.remove(rem_children[-2])
+            rem_children = list(body)
+
+    non_sect = [c for c in list(body) if c.tag.split("}")[-1] != "sectPr"]
+    if not non_sect:
+        body.insert(0, ET.Element(f"{W}p"))
+
+    return kept_matching_rows
+
+
+def split_translator_docx_into_up_and_rv(
+    translator_docx_path: Path,
+    lang_code: str,
+    doc_label: str,
+    date_yyyymmdd: str,
+    keep_first_title_row: bool = False,
+    balance_columns: bool = True,
+) -> list[dict]:
+    """
+    Split a rendered translator `.docx` in-place into up to two side-by-side documents in the same directory:
+      1. Pure-yellow UP document (`bucket='up'`): rows with yellow UP changes and NO cyan RV highlight.
+      2. Cyan/RV document (`bucket='rv'`): all rows containing any cyan RV highlight (including mixed yellow+cyan rows).
+    If only one bucket is non-empty, only that single document is produced (no empty document is created).
+    Removes the original combined `translator_docx_path` if replaced by distinct split file(s).
+    Returns list of dicts: `[{'bucket': 'up'|'rv', 'path': Path, 'up_words': int, 'rv_words': int, 'rows': int}, ...]`.
+    """
+    import copy
+    import os
+
+    src_p = Path(translator_docx_path).resolve()
+    if not src_p.is_file():
+        return []
+
+    cfg = load_config()
+    col2_up = cfg.get("col2_up_highlight", "yellow")
+    col2_rv = cfg.get("col2_rv_highlight", "cyan")
+
+    orig_root, _, ns_pairs = load_docx_xml(src_p)
+    orig_cmts = load_docx_comments_xml(src_p)
+    out_dir = src_p.parent
+
+    clean_lang = sanitize_filename_part((lang_code or "XX").strip().upper(), fallback="XX", max_len=16)
+    clean_label = sanitize_filename_part((doc_label or "Document").strip(), fallback="Document", max_len=140)
+    clean_date = sanitize_filename_part(
+        (date_yyyymmdd or "").strip() or datetime.now().strftime("%Y%m%d"),
+        fallback=datetime.now().strftime("%Y%m%d"),
+        max_len=16,
+    )
+
+    outputs: list[dict] = []
+    written_norms: set[str] = set()
+
+    for bucket in ("up", "rv"):
+        b_root = copy.deepcopy(orig_root)
+        b_body = b_root.find("w:body", NS)
+        if b_body is None:
+            continue
+        remove_skipped_rows_in_body(b_body)
+        kept_rows = filter_body_by_change_bucket(
+            b_body,
+            target_bucket=bucket,
+            up_color=col2_up,
+            rv_color=col2_rv,
+            keep_first_title_row=keep_first_title_row,
+        )
+        if kept_rows <= 0:
+            continue
+
+        u_w, r_w = compute_col2_up_rv_words(b_root, up_color=col2_up, rv_color=col2_rv)
+        if balance_columns:
+            balance_trilingual_table_widths(b_root)
+        update_top_highlight_instruction_lines(b_root, has_up=(u_w > 0), has_rv=(r_w > 0))
+
+        count_tag = format_up_rv_count_tag(u_w, r_w)
+        if count_tag:
+            fname = f"{clean_lang}_{clean_label}_{count_tag}_{clean_date}.docx"
+        else:
+            suffix_fb = "UP" if bucket == "up" else "RV"
+            fname = f"{clean_lang}_{clean_label}_{suffix_fb}_{clean_date}.docx"
+
+        dst_p = safe_join_output_file(out_dir, fname)
+        dst_norm = os.path.normcase(str(dst_p.resolve()))
+        if dst_norm in written_norms:
+            stem_base = dst_p.stem
+            dst_p = safe_join_output_file(out_dir, f"{stem_base}_{bucket.upper()}.docx")
+            dst_norm = os.path.normcase(str(dst_p.resolve()))
+
+        b_cmts = copy.deepcopy(orig_cmts) if orig_cmts is not None else None
+        save_docx_xml(src_p, dst_p, b_root, ns_pairs, comments_root=b_cmts)
+        written_norms.add(dst_norm)
+        outputs.append({
+            "bucket": bucket,
+            "path": dst_p,
+            "up_words": int(u_w),
+            "rv_words": int(r_w),
+            "rows": int(kept_rows),
+        })
+
+    src_norm = os.path.normcase(str(src_p))
+    if outputs and src_norm not in written_norms:
+        try:
+            src_p.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    return outputs
 
 
 def compute_final_col2_word_counts(root: ET.Element, up_color: str, rv_color: str):

@@ -1712,6 +1712,7 @@ def run_full_article_pipeline(
     highlight_mode: Optional[str] = None,
     yellow_gap_words: int = 3,
     cn_en_master_dir: Union[str, Path] = "",
+    split_up_rv: bool = False,
 ) -> dict:
     """
     Process full articles independently (`输出结果一篇一篇独立导出`) with v1.8 upgrades:
@@ -2161,11 +2162,35 @@ def run_full_article_pipeline(
                         trans_path.rename(recalc_p)
                         trans_path = recalc_p
 
-            saved_files.append(str(trans_path))
+            split_trans_paths: List[Path] = []
+            if split_up_rv and highlight_colors and callable(getattr(step2_render_final, "split_translator_docx_into_up_and_rv", None)):
+                split_items = step2_render_final.split_translator_docx_into_up_and_rv(
+                    translator_docx_path=trans_path,
+                    lang_code=det_lang,
+                    doc_label=doc_label,
+                    date_yyyymmdd=final_date,
+                    keep_first_title_row=True,
+                    balance_columns=bool(balance_columns),
+                )
+                if split_items:
+                    for sp_it in split_items:
+                        sp_p = Path(sp_it["path"])
+                        split_trans_paths.append(sp_p)
+                        saved_files.append(str(sp_p))
+                    trans_up = sum(int(x["up_words"]) for x in split_items)
+                    trans_rv = sum(int(x["rv_words"]) for x in split_items)
+                    kept_chg_rows = sum(int(x["rows"]) for x in split_items)
+
+            if not split_trans_paths:
+                saved_files.append(str(trans_path))
 
             if log_fn:
                 log_fn(f"  ✅ 《{cn_disp}》导出完成：")
-                log_fn(f"     - 给译者版：{trans_path.name}（保留改点行 {kept_chg_rows} 段）")
+                if split_trans_paths:
+                    for sp_p in split_trans_paths:
+                        log_fn(f"     - 给译者版（分开输出）：{sp_p.name}")
+                else:
+                    log_fn(f"     - 给译者版：{trans_path.name}（保留改点行 {kept_chg_rows} 段）")
                 log_fn(f"     - 完整留底版：{full_final_path.name}")
 
             article_results.append({
@@ -2174,7 +2199,7 @@ def run_full_article_pipeline(
                 "lang_code": det_lang,
                 "has_changes": True,
                 "full_path": str(full_final_path),
-                "translator_path": str(trans_path),
+                "translator_path": "; ".join(str(x) for x in split_trans_paths) if split_trans_paths else str(trans_path),
                 "master_backup_path": str(master_backup_path),
                 "foreign_raw_path": str(foreign_raw_path),
                 "up_words": int(trans_up),
