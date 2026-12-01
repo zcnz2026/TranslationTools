@@ -52,7 +52,7 @@ jobs:
   build-macos:
     name: Build macOS (${{ matrix.arch }}) App Bundle
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 45
     permissions:
       contents: read
     strategy:
@@ -60,7 +60,7 @@ jobs:
       matrix:
         include:
           - arch: arm64
-            runner: macos-15
+            runner: macos-14
           - arch: x64
             runner: macos-15-intel
     steps:
