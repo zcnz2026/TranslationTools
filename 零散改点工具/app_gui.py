@@ -129,7 +129,7 @@ try:
 except ImportError:
     _updater_mod = None
 
-RAW_APP_VERSION = "1.9.8"
+RAW_APP_VERSION = "1.9.9"
 APP_VERSION = f"v{RAW_APP_VERSION}"
 check_for_updates = getattr(_updater_mod, "check_for_updates", None)
 download_and_apply_update = getattr(_updater_mod, "download_and_apply_update", None)
@@ -2249,6 +2249,7 @@ class ScatteredRevisionApp:
         )
 
         # Tab 5: Part Manuscript Formatting & Merging (分part稿整理/合并)
+        self._tab_needs_autoclear: set[str] = set()
         self._fel_batch_completed = False
         self._fel_output_was_auto = False
         self._dd_batch_completed = False
@@ -2936,7 +2937,107 @@ class ScatteredRevisionApp:
         item.bind("<Leave>", _on_leave)
         return item
 
+    def _reset_tab_state(self, tab_key: str):
+        """Completely clear all previous-run traces (files, paths, output dirs, language, prefix, logs) for `tab_key`."""
+        today_str = datetime.now().strftime("%Y%m%d")
+        self._tab_needs_autoclear.discard(tab_key)
+
+        if tab_key == "main":
+            self.input_docx_var.set("")
+            self.library_dir_var.set("")
+            self.output_dir_var.set("")
+            self.sc1_sync_master_var.set(False)
+            self.sc1_master_path_var.set("")
+            self.sc1_enable_dedup_var.set(False)
+            self.sc1_dedup_dir_var.set("")
+            self.lang_var.set(AUTO_COMBO_LABEL)
+            self.sc1_naming_mode_var.set("scattered")
+            self.sc1_keyword_var.set("")
+            self.doc_name_var.set("")
+            self.progress_var.set(0.0)
+            self.pct_timer_var.set("0%")
+            self.stage_var.set("状态：就绪（上次任务记录已自动清空，请选择新文档与目录）")
+            if getattr(self, "log_text", None) is not None:
+                self._clear_log_widget(self.log_text)
+        elif tab_key == "fa":
+            if getattr(self, "fa_titles_text", None) is not None:
+                self.fa_titles_text.configure(state=tk.NORMAL)
+                self.fa_titles_text.delete("1.0", tk.END)
+                if not self.fa_use_titles_var.get():
+                    self.fa_titles_text.configure(state=tk.DISABLED)
+            self.fa_master_dir_var.set("")
+            self.fa_library_dir_var.set("")
+            self.fa_output_dir_var.set("")
+            self.fa_enable_dedup_var.set(False)
+            self.fa_dedup_dir_var.set("")
+            self.fa_lang_var.set(AUTO_COMBO_LABEL)
+            self.fa_date_var.set(today_str)
+            self._fa_update_title_count()
+            self.fa_progress_var.set(0.0)
+            self.fa_pct_timer_var.set("0%")
+            self.fa_stage_var.set("状态：就绪（上次任务记录已自动清空，请设定新篇目与目录）")
+            if getattr(self, "fa_log_text", None) is not None:
+                self._clear_log_widget(self.fa_log_text)
+        elif tab_key == "dd":
+            self.dd_files.clear()
+            self._dd_batch_completed = False
+            self.dd_pkg_dir_var.set("")
+            self.dd_out_dir_var.set("")
+            self.dd_date_var.set(today_str)
+            if hasattr(self, "dd_tree"):
+                self._dd_refresh_tree()
+            self.dd_progress_var.set(0.0)
+            self.dd_pct_timer_var.set("0%")
+            self.dd_stage_var.set("状态：就绪（上次任务记录已自动清空，请拖入待查重文档）")
+            if getattr(self, "dd_log_text", None) is not None:
+                self._clear_log_widget(self.dd_log_text)
+        elif tab_key == "ingest":
+            if getattr(self, "ingest_panel", None) is not None:
+                self.ingest_panel.reset_subtab(None)
+        elif tab_key == "wc":
+            self.wc_files.clear()
+            self._wc_batch_completed = False
+            self.wc_lang_var.set(AUTO_COMBO_LABEL)
+            self.wc_date_var.set(today_str)
+            self.wc_naming_mode_var.set("keep")
+            self.wc_keyword_var.set("")
+            self.wc_save_mode_var.set("inplace")
+            self.wc_copy_dir_var.set("")
+            if hasattr(self, "wc_tree"):
+                self._wc_refresh_previews()
+        elif tab_key == "fel":
+            self.fel_files.clear()
+            self._fel_inspect_cache.clear()
+            self._fel_batch_completed = False
+            self._fel_output_was_auto = False
+            self.fel_output_dir_var.set("")
+            self.fel_lang_var.set(AUTO_COMBO_LABEL)
+            self.fel_tri_prefix_var.set("")
+            self.fel_date_var.set(today_str)
+            if hasattr(self, "fel_tree"):
+                self._fel_refresh_previews()
+            self.fel_progress_var.set(0.0)
+            self.fel_pct_timer_var.set("0%")
+            self.fel_stage_var.set("状态：就绪（上次任务记录已自动清空，请拖入新一批文稿）")
+            if getattr(self, "fel_log_text", None) is not None:
+                self._clear_log_widget(self.fel_log_text)
+
+    def _consume_tab_autoclear(self, tab_key: str) -> bool:
+        """If `tab_key` completed a previous run, reset all its fields cleanly before accepting new inputs."""
+        if not self.is_running and tab_key in self._tab_needs_autoclear:
+            self._reset_tab_state(tab_key)
+            return True
+        return False
+
     def _switch_tab(self, key: str):
+        prev_key = self.active_tab_key
+        if not self.is_running:
+            if prev_key != key and prev_key in self._tab_needs_autoclear:
+                self._reset_tab_state(prev_key)
+            if key in self._tab_needs_autoclear:
+                self._reset_tab_state(key)
+            if (prev_key == "ingest" or key == "ingest") and getattr(self, "ingest_panel", None) is not None:
+                self.ingest_panel.on_parent_tab_switched()
         self.active_tab_key = key
         self.active_section_title_var.set(self._SECTION_TITLES.get(key, "多语种整理工作台"))
         tab_map = {
@@ -4654,6 +4755,7 @@ class ScatteredRevisionApp:
             filetypes=[("Word 文档", "*.docx")],
         )
         if p:
+            self._consume_tab_autoclear("main")
             self.sc1_master_path_var.set(p)
             self.sc1_sync_master_var.set(True)
             self._save_settings()
@@ -4662,6 +4764,7 @@ class ScatteredRevisionApp:
     def _browse_sc1_master_dir(self):
         d = filedialog.askdirectory(title="选择包含最新中英底稿的文件夹")
         if d:
+            self._consume_tab_autoclear("main")
             self.sc1_master_path_var.set(d)
             self.sc1_sync_master_var.set(True)
             self._save_settings()
@@ -4674,6 +4777,7 @@ class ScatteredRevisionApp:
             except Exception:
                 continue
             if rp.is_dir() or (rp.is_file() and rp.suffix.lower() == ".docx" and not rp.name.startswith("~$")):
+                self._consume_tab_autoclear("main")
                 self.sc1_master_path_var.set(str(rp))
                 self.sc1_sync_master_var.set(True)
                 self._save_settings()
@@ -4710,6 +4814,7 @@ class ScatteredRevisionApp:
             self._append_log(f"📥 已设定【未入库改点包目录】：{target_dir}", target_tab="main")
 
     def _on_drop_input_docx(self, paths: list[Path]):
+        self._consume_tab_autoclear("main")
         if len(paths) == 1 and paths[0].resolve().is_dir():
             d_resolved = paths[0].resolve()
             docxs = resolve_sc1_input_docx_list(d_resolved) if callable(resolve_sc1_input_docx_list) else self._extract_docx_from_paths([d_resolved])
@@ -4756,6 +4861,7 @@ class ScatteredRevisionApp:
         target_dir = p if p.is_dir() else p.parent
         if not target_dir.is_dir():
             return
+        self._consume_tab_autoclear("main")
         self.library_dir_var.set(str(target_dir))
         self._save_settings()
         self._append_log(f"📥 已拖入【对应语种总库目录】：{target_dir}", target_tab="main")
@@ -4767,12 +4873,14 @@ class ScatteredRevisionApp:
         target_dir = p if p.is_dir() else p.parent
         if not target_dir.is_dir():
             return
+        self._consume_tab_autoclear("main")
         self.output_dir_var.set(str(target_dir))
         self._save_settings()
         self._append_log(f"📥 已拖入【输出保存目录】：{target_dir}", target_tab="main")
         self.stage_var.set(f"📥 已设定输出目录：{target_dir.name}")
 
     def _handle_tab1_drop(self, paths: list[Path]):
+        self._consume_tab_autoclear("main")
         docx_files: list[Path] = []
         dirs: list[Path] = []
         for p in paths:
@@ -5009,6 +5117,7 @@ class ScatteredRevisionApp:
         if not new_titles:
             messagebox.showinfo("提示", "未在所选文件中识别到非空标题行。")
             return
+        self._consume_tab_autoclear("fa")
         if not self.fa_use_titles_var.get():
             self.fa_use_titles_var.set(True)
             self._apply_fa_mode_ui()
@@ -5054,12 +5163,14 @@ class ScatteredRevisionApp:
     def _fa_browse_master_dir(self):
         d = filedialog.askdirectory(title="选择最新中英底稿目录（支持单篇或合集大文档目录）")
         if d:
+            self._consume_tab_autoclear("fa")
             self.fa_master_dir_var.set(d)
             self._save_settings()
 
     def _fa_browse_library_dir(self):
         d = filedialog.askdirectory(title="选择外文三语总库目录")
         if d:
+            self._consume_tab_autoclear("fa")
             self.fa_library_dir_var.set(d)
             self._save_settings()
             self._warm_library_index_async(d, target_tab="fa")
@@ -5067,6 +5178,7 @@ class ScatteredRevisionApp:
     def _fa_browse_output_dir(self):
         d = filedialog.askdirectory(title="选择全篇对比输出保存目录")
         if d:
+            self._consume_tab_autoclear("fa")
             self.fa_output_dir_var.set(d)
             self._save_settings()
 
@@ -5103,6 +5215,7 @@ class ScatteredRevisionApp:
         p = paths[0].resolve()
         target = p if p.is_dir() else p.parent
         if target.is_dir():
+            self._consume_tab_autoclear("fa")
             self.fa_master_dir_var.set(str(target))
             self._save_settings()
             self._append_log(f"📥 已设定【最新中英底稿目录】：{target}", target_tab="fa")
@@ -5111,6 +5224,7 @@ class ScatteredRevisionApp:
         p = paths[0].resolve()
         target = p if p.is_dir() else p.parent
         if target.is_dir():
+            self._consume_tab_autoclear("fa")
             self.fa_library_dir_var.set(str(target))
             self._save_settings()
             self._append_log(f"📥 已设定【外文三语总库目录】：{target}", target_tab="fa")
@@ -5120,6 +5234,7 @@ class ScatteredRevisionApp:
         p = paths[0].resolve()
         target = p if p.is_dir() else p.parent
         if target.is_dir():
+            self._consume_tab_autoclear("fa")
             self.fa_output_dir_var.set(str(target))
             self._save_settings()
             self._append_log(f"📥 已设定【输出保存目录】：{target}", target_tab="fa")
@@ -5128,12 +5243,14 @@ class ScatteredRevisionApp:
         p = paths[0].resolve()
         target = p if p.is_dir() else p.parent
         if target.is_dir():
+            self._consume_tab_autoclear("fa")
             self.fa_dedup_dir_var.set(str(target))
             self.fa_enable_dedup_var.set(True)
             self._save_settings()
             self._append_log(f"📥 已设定【未入库改点包目录】：{target}", target_tab="fa")
 
     def _handle_tab2_drop(self, paths: list[Path]):
+        self._consume_tab_autoclear("fa")
         title_files: list[Path] = []
         dirs: list[Path] = []
         for p in paths:
@@ -5415,10 +5532,9 @@ class ScatteredRevisionApp:
             for p in self._extract_docx_from_paths(paths)
             if not p.name.startswith("查重结果")
         ]
-        if found and self._dd_batch_completed:
-            self.dd_files.clear()
-            self._dd_batch_completed = False
-            self._append_log("🧹 已自动清空上一轮已完成查重列表，载入新文档。", target_tab="dd")
+        if found and (self._dd_batch_completed or "dd" in self._tab_needs_autoclear):
+            self._reset_tab_state("dd")
+            self._append_log("🧹 已自动清空上一轮已完成查重记录，载入新文档。", target_tab="dd")
         if not found:
             messagebox.showinfo("提示", "所选项目中未找到待查重的有效 .docx 文档。")
             return
@@ -5615,21 +5731,26 @@ class ScatteredRevisionApp:
     # ---------------- Tab 5: Part Manuscript Formatting & Merging Methods ----------------
 
     def _fel_ingest_paths(self, paths: list[Path]):
-        found_docx = self._extract_docx_from_paths(paths)
+        has_dir = any(p.is_dir() for p in paths)
+        raw_docx = self._extract_docx_from_paths(paths)
+        if has_dir:
+            # When dragging/selecting a folder, exclude already-generated `*-三语稿-*.docx` merged/cleaned outputs
+            found_docx = [
+                p for p in raw_docx
+                if not re.search(r"[\s\-—–_]三语稿(?:[\s\-—–_]*20\d{6})?$", p.stem)
+            ]
+            if not found_docx:
+                found_docx = raw_docx
+        else:
+            found_docx = raw_docx
         if not found_docx:
             messagebox.showinfo("提示", "拖入或选择的项目中未找到任何有效的 .docx 文档。")
             return
 
-        # Anti-mixing (`防串稿`): if the previous batch already finished running, auto-clear it before loading new files!
-        if self._fel_batch_completed and self.fel_files:
-            self.fel_files.clear()
-            self._fel_inspect_cache.clear()
-            if self._get_fel_lang_code() == "AUTO":
-                self.fel_tri_prefix_var.set("")
-            if self._fel_output_was_auto:
-                self.fel_output_dir_var.set("")
-            self._fel_batch_completed = False
-            self._append_log("🧹 已自动清空上一轮已完成的分part列表，载入新一批文稿（防串稿）。", target_tab="fel")
+        # Anti-mixing (`防串稿`): if the previous batch already finished running, reset ALL tab traces before loading new files!
+        if self._fel_batch_completed or "fel" in self._tab_needs_autoclear:
+            self._reset_tab_state("fel")
+            self._append_log("🧹 已自动清空上一轮已完成的分part记录与输出设置，载入新一批文稿。", target_tab="fel")
 
         existing_norm = {os.path.normcase(str(Path(x).resolve())) for x in self.fel_files}
         for rp in found_docx:
@@ -5711,8 +5832,11 @@ class ScatteredRevisionApp:
         self.fel_files.clear()
         self._fel_inspect_cache.clear()
         self._fel_batch_completed = False
-        if self._get_fel_lang_code() == "AUTO":
-            self.fel_tri_prefix_var.set("")
+        self._fel_output_was_auto = False
+        self._tab_needs_autoclear.discard("fel")
+        self.fel_output_dir_var.set("")
+        self.fel_lang_var.set(AUTO_COMBO_LABEL)
+        self.fel_tri_prefix_var.set("")
         self._fel_refresh_previews()
 
     def _fel_browse_output(self):
@@ -5760,6 +5884,19 @@ class ScatteredRevisionApp:
         first_base_title = ""
         total_rows = 0
 
+        # Count unnumbered files sharing identical base_title so unique full-section files (like Section I.)
+        # keep `part_num=None` instead of getting a fake sequential `-01`/`-06` suffix!
+        none_title_counts: dict[str, int] = {}
+        for fp_str in self.fel_files:
+            try:
+                inf_pre = self._fel_inspect_cached(fp_str)
+                if inf_pre["part_num"] is None:
+                    tk_norm = str(inf_pre["base_title"] or "").strip().lower()
+                    none_title_counts[tk_norm] = none_title_counts.get(tk_norm, 0) + 1
+            except Exception:
+                pass
+        none_title_seq: dict[str, int] = {}
+
         for idx, fp_str in enumerate(self.fel_files):
             p = Path(fp_str)
             try:
@@ -5769,8 +5906,12 @@ class ScatteredRevisionApp:
                     first_base_title = base_title
                 pnum = info["part_num"]
                 if pnum is None and total_files > 1:
-                    pnum = idx + 1
-                part_disp = f"-{pnum:02d}" if pnum is not None else "单篇/多表"
+                    tk_norm = str(base_title or "").strip().lower()
+                    if none_title_counts.get(tk_norm, 0) > 1:
+                        seq_i = none_title_seq.get(tk_norm, 0) + 1
+                        none_title_seq[tk_norm] = seq_i
+                        pnum = seq_i
+                part_disp = f"-{pnum:02d}" if pnum is not None else "单篇/整节"
                 total_rows += info["row_count"]
                 single_preview = build_fellowship_output_name(pfx, base_title, dt, part_num=pnum)
                 if mode == "merged_only":
@@ -5929,9 +6070,8 @@ class ScatteredRevisionApp:
         if not found_docx:
             messagebox.showinfo("提示", "拖入或选择的项目中未找到任何有效的 .docx 文档。")
             return
-        if self._wc_batch_completed and self.wc_files:
-            self.wc_files.clear()
-            self._wc_batch_completed = False
+        if self._wc_batch_completed or "wc" in self._tab_needs_autoclear:
+            self._reset_tab_state("wc")
         existing_norm = {os.path.normcase(str(Path(x).resolve())) for x in self.wc_files}
         for rp in found_docx:
             key = os.path.normcase(str(rp))
@@ -6112,6 +6252,7 @@ class ScatteredRevisionApp:
                 )
 
         self._wc_batch_completed = True
+        self._tab_needs_autoclear.add("wc")
         self._save_settings()
         self.wc_summary_var.set(
             f"处理完成：成功 {ok_cnt}/{len(self.wc_files)} 份  |  合计：RV {sum_rv} words, UP {sum_up} words"
@@ -6322,17 +6463,12 @@ class ScatteredRevisionApp:
         except Exception:
             pass
 
-        # Clear inspect cache & residual completed document lists across tabs to prevent cross-document mixing
+        # Clear inspect cache & reset all 6 task tabs completely to prevent cross-document mixing
         self._fel_inspect_cache.clear()
         had_files = len(self.fel_files) + len(self.dd_files) + len(self.wc_files)
-        self._fel_clear_all()
-        self.dd_files.clear()
-        self._dd_batch_completed = False
-        if hasattr(self, "dd_tree"):
-            self._dd_refresh_tree()
-        self._wc_clear_all()
-        self._wc_batch_completed = False
-        cleared_items.append(f"各板块文档预览/列表缓存 ({had_files} 份)")
+        for tk_reset in ("main", "fa", "dd", "ingest", "wc", "fel"):
+            self._reset_tab_state(tk_reset)
+        cleared_items.append(f"全部板块输入路径与文档列表 ({had_files} 份)")
 
         msg = "🧹 已一键清理：" + "、".join(cleared_items) + "。"
         self._append_log(msg, target_tab=self.active_tab_key)
@@ -6348,6 +6484,7 @@ class ScatteredRevisionApp:
             filetypes=[("Word 文档", "*.docx")],
         )
         if ps:
+            self._consume_tab_autoclear("main")
             if len(ps) == 1:
                 self.input_docx_var.set(ps[0])
                 if not self.output_dir_var.get().strip():
@@ -6363,6 +6500,7 @@ class ScatteredRevisionApp:
     def _browse_input_dir(self):
         d = filedialog.askdirectory(title="选择包含待整理 .docx 文档的文件夹")
         if d:
+            self._consume_tab_autoclear("main")
             d_p = Path(d).resolve()
             cnt = len(resolve_sc1_input_docx_list(d_p)) if callable(resolve_sc1_input_docx_list) else len(self._extract_docx_from_paths([d_p]))
             self.input_docx_var.set(str(d_p))
@@ -6375,6 +6513,7 @@ class ScatteredRevisionApp:
     def _browse_library(self):
         d = filedialog.askdirectory(title="选择对应语种《七卷书》总库文件夹")
         if d:
+            self._consume_tab_autoclear("main")
             self.library_dir_var.set(d)
             self._save_settings()
             self._warm_library_index_async(d, target_tab="main")
@@ -6382,6 +6521,7 @@ class ScatteredRevisionApp:
     def _browse_output(self):
         d = filedialog.askdirectory(title="选择输出保存文件夹")
         if d:
+            self._consume_tab_autoclear("main")
             self.output_dir_var.set(d)
             self._save_settings()
 
@@ -6570,6 +6710,7 @@ class ScatteredRevisionApp:
         if running:
             self._running_tab_key = tab_key
         elif ok:
+            self._tab_needs_autoclear.add(tab_key)
             if tab_key == "fel":
                 self._fel_batch_completed = True
             elif tab_key == "dd":
@@ -6952,8 +7093,8 @@ def _run_frozen_self_test() -> int:
     from ai_client import format_friendly_api_error as _ai_friendly_err
     from ai_client import local_align_col3_spans
 
-    if RAW_APP_VERSION != "1.9.8":
-        raise RuntimeError(f"RAW_APP_VERSION expected '1.9.8', got {RAW_APP_VERSION!r}")
+    if RAW_APP_VERSION != "1.9.9":
+        raise RuntimeError(f"RAW_APP_VERSION expected '1.9.9', got {RAW_APP_VERSION!r}")
 
     is_frozen = bool(getattr(sys, "frozen", False))
     if is_frozen and hasattr(sys, "_MEIPASS"):
@@ -7122,9 +7263,15 @@ def _run_frozen_self_test() -> int:
             raise RuntimeError("pipeline.resolve_sc1_input_docx_list missing in self-test")
 
         upd_ver = str(getattr(_upd_test, "APP_VERSION", "")).lstrip("vV")
-        expected_vers = ("1.9.8",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8")
+        expected_vers = ("1.9.9",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9")
         if upd_ver not in expected_vers:
             raise RuntimeError(f"updater.APP_VERSION mismatch: {getattr(_upd_test, 'APP_VERSION', None)!r}")
+        _ft_test_bytes = docx_xml_utils.synthesize_font_table_xml(_test_doc)
+        if b"<w:fonts" not in _ft_test_bytes or b"Myanmar Text" not in _ft_test_bytes:
+            raise RuntimeError("docx_xml_utils.synthesize_font_table_xml self-test failed")
+        _doc_ns_bytes = docx_xml_utils.serialize_document_xml_with_standard_ns(_test_doc)
+        if b'xmlns:r=' not in _doc_ns_bytes or b'standalone="yes"' not in _doc_ns_bytes:
+            raise RuntimeError("docx_xml_utils.serialize_document_xml_with_standard_ns self-test failed")
         _ = _fap_test._resolve_master_cache_path(Path.cwd())
         plat_fn = getattr(_upd_test, "get_platform_zip_asset_name", None)
         if not callable(plat_fn):

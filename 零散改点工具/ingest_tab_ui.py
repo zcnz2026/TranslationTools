@@ -405,6 +405,8 @@ class IngestTabPanel:
         self.parent = parent
         self._running = False
         self._last_out_dir = ""
+        self._subtab_needs_autoclear: set[int] = set()
+        self._last_sub_idx: int = 0
 
         cfg = getattr(app, "settings", {}) or {}
         self.oauth = GoogleOAuthManager.from_dpapi_token(str(cfg.get("ing_google_oauth_dpapi", "")))
@@ -487,6 +489,7 @@ class IngestTabPanel:
         tab_3b = ttk.Frame(self.sub_nb, padding=8)
         self.sub_nb.add(tab_3a, text="  3A. 改点返稿入库（发稿 + 回稿）  ")
         self.sub_nb.add(tab_3b, text="  3B. 通读定稿入库（Google Sheets / Excel）  ")
+        self.sub_nb.bind("<<NotebookTabChanged>>", self._on_subtab_switched)
 
         self._build_3a_tab(tab_3a)
         self._build_3b_tab(tab_3b)
@@ -695,7 +698,56 @@ class IngestTabPanel:
         else:
             self._handle_3b_smart_drop(paths)
 
+    def reset_subtab(self, sub_idx: Optional[int] = None):
+        """Clear previous task traces for 3A (`0`), 3B (`1`), or both (`None`)."""
+        targets = (0, 1) if sub_idx is None else (sub_idx,)
+        if 0 in targets:
+            self.sent_path_var.set("")
+            self.ret_path_var.set("")
+            self.lib_dir_var.set("")
+            self.out_dir_var.set("")
+            if hasattr(self, "a3_proofread_txt"):
+                self.a3_proofread_txt.delete("1.0", tk.END)
+            self._subtab_needs_autoclear.discard(0)
+        if 1 in targets:
+            self.pr_lib_dir_var.set("")
+            self.pr_out_dir_var.set("")
+            if hasattr(self, "b3_links_txt"):
+                self.b3_links_txt.delete("1.0", tk.END)
+            self._subtab_needs_autoclear.discard(1)
+        self.progress_var.set(0.0)
+        self.stage_var.set("状态：就绪（上次任务记录已自动清空，绝不改动原总库）")
+        if hasattr(self, "log_box"):
+            self.log_box.configure(state=tk.NORMAL)
+            self.log_box.delete("1.0", tk.END)
+            self.log_box.configure(state=tk.DISABLED)
+
+    def on_parent_tab_switched(self):
+        """Auto-clear completed 3A/3B sub-tabs when leaving or re-opening the Ingest workbench tab."""
+        if self._running or not self._subtab_needs_autoclear:
+            return
+        for s_idx in list(self._subtab_needs_autoclear):
+            self.reset_subtab(s_idx)
+
+    def _consume_autoclear_for_subtab(self, sub_idx: int):
+        if not self._running and sub_idx in self._subtab_needs_autoclear:
+            self.reset_subtab(sub_idx)
+
+    def _on_subtab_switched(self, _event=None):
+        try:
+            cur = int(self.sub_nb.index(self.sub_nb.select()))
+        except Exception:
+            return
+        prev = self._last_sub_idx
+        self._last_sub_idx = cur
+        if not self._running:
+            if prev != cur and prev in self._subtab_needs_autoclear:
+                self.reset_subtab(prev)
+            if cur in self._subtab_needs_autoclear:
+                self.reset_subtab(cur)
+
     def _drop_file_or_dir_into_var(self, paths: Sequence[Path], var: tk.StringVar, label: str):
+        self._consume_autoclear_for_subtab(0)
         for p in paths:
             if p.is_dir() or (p.is_file() and p.suffix.lower() == ".docx"):
                 var.set(str(p.resolve()))
@@ -705,6 +757,8 @@ class IngestTabPanel:
         messagebox.showwarning("提示", f"请将 .docx 文档或文件夹拖入「{label}」栏位。")
 
     def _drop_dir_into_var(self, paths: Sequence[Path], var: tk.StringVar, label: str):
+        sub_i = 1 if var in (self.pr_lib_dir_var, self.pr_out_dir_var) else 0
+        self._consume_autoclear_for_subtab(sub_i)
         for p in paths:
             target = p.resolve() if p.is_dir() else p.resolve().parent
             if target.is_dir():
@@ -714,6 +768,7 @@ class IngestTabPanel:
                 return
 
     def _drop_into_3a_proofread(self, paths: Sequence[Path]):
+        self._consume_autoclear_for_subtab(0)
         added = 0
         for p in paths:
             if p.is_file() and p.suffix.lower() in (".xlsx", ".csv"):
@@ -728,6 +783,7 @@ class IngestTabPanel:
             self._append_log(f"📥 已拖入 {added} 个通读表格文件至 3A 通读表栏位。")
 
     def _drop_into_3b_links(self, paths: Sequence[Path]):
+        self._consume_autoclear_for_subtab(1)
         added = 0
         for p in paths:
             rp = p.resolve()
@@ -748,6 +804,7 @@ class IngestTabPanel:
             self._append_log(f"📥 已载入 {added} 项通读表格内容至 3B 列表。")
 
     def _handle_3a_smart_drop(self, paths: Sequence[Path]):
+        self._consume_autoclear_for_subtab(0)
         sheets = [p for p in paths if p.is_file() and p.suffix.lower() in (".xlsx", ".csv")]
         if sheets:
             self._drop_into_3a_proofread(sheets)
@@ -788,6 +845,7 @@ class IngestTabPanel:
         self._save_app_settings()
 
     def _handle_3b_smart_drop(self, paths: Sequence[Path]):
+        self._consume_autoclear_for_subtab(1)
         for p in paths:
             rp = p.resolve()
             if rp.is_file() and rp.suffix.lower() in (".xlsx", ".csv", ".txt"):
@@ -810,22 +868,29 @@ class IngestTabPanel:
     def _pick_file(self, var: tk.StringVar, filetypes):
         p = filedialog.askopenfilename(filetypes=filetypes)
         if p:
+            self._consume_autoclear_for_subtab(0)
             var.set(p)
             self._save_app_settings()
 
     def _pick_dir(self, var: tk.StringVar):
         p = filedialog.askdirectory()
         if p:
+            sub_i = 1 if var in (self.pr_lib_dir_var, self.pr_out_dir_var) else 0
+            self._consume_autoclear_for_subtab(sub_i)
             var.set(p)
             self._save_app_settings()
 
     def _add_3a_xlsx(self):
         paths = filedialog.askopenfilenames(filetypes=[("Excel / CSV", "*.xlsx *.csv")])
+        if paths:
+            self._consume_autoclear_for_subtab(0)
         for p in paths:
             self.a3_proofread_txt.insert(tk.END, f"{p}\n")
 
     def _add_3b_local_sheet(self):
         paths = filedialog.askopenfilenames(filetypes=[("Excel / CSV", "*.xlsx *.csv")])
+        if paths:
+            self._consume_autoclear_for_subtab(1)
         for p in paths:
             stem = Path(p).stem
             self.b3_links_txt.insert(tk.END, f"{stem}\t{p}\n")
@@ -939,6 +1004,7 @@ class IngestTabPanel:
                     else f"入库完成！已更新 {res['updated_chapters']} 篇（{res['updated_rows']} 段），原总库未作任何改动。\n"
                          f"总库不一致：{res['mismatches_count']} 处 | 回稿异常：{res['anomalies_count']} 处{pr_extra}"
                 )
+                self.parent.after(0, lambda: self._subtab_needs_autoclear.add(0))
                 self.parent.after(0, lambda: messagebox.showinfo("改点入库完成", summary))
             except Exception as ex:
                 self._append_log(f"❌ 执行失败：{ex}")
@@ -999,6 +1065,7 @@ class IngestTabPanel:
                     f"质检提醒：{res['qa_alerts_count']} 条 | 替换提醒：{res['replace_alerts_count']} 条\n"
                     f"全篇合并核对差异修订稿：{len(res['verify_revision_files'])} 份"
                 )
+                self.parent.after(0, lambda: self._subtab_needs_autoclear.add(1))
                 self.parent.after(0, lambda: messagebox.showinfo("通读定稿入库完成", msg))
             except Exception as ex:
                 self._append_log(f"❌ 执行失败：{ex}")

@@ -340,27 +340,84 @@ def sanitize_filename_part(s: str) -> str:
 # ---------------- Part Number, Noise Cleaning & Script Detection ----------------
 
 _TITLE_PART_WORD_RE = re.compile(r"[\s\-—–_]*(?:[Pp]art|[Pp]t\.?)\s*0*(\d{1,3})\s*$")
-_FILE_PART_WORD_RE = re.compile(r"(?:[Pp]art|[Pp]t\.?)\s*0*(\d{1,3})(?!\d)")
-_FILE_DASH_NUM_RE = re.compile(r"[\-—–_]0*(\d{1,2})(?=[\-—–_\s(.]|$)")
+_FILE_PART_WORD_RE = re.compile(
+    r"(?:(?:[Pp]art|[Pp]t\.?)\s*0*(\d{1,3})|第\s*0*(\d{1,3})\s*(?:部分|分篇)|分篇\s*0*(\d{1,3}))(?!\d)"
+)
+_WORD_COUNT_PAREN_RE = re.compile(
+    r"[\s_]*\((?:\d+(?:st|nd|rd|th)\s+)?(?:UP|RV|PR|TD|\d+\s*words)[^)]*\)",
+    re.IGNORECASE,
+)
+_LEADING_BATCH_NOISE_RE = re.compile(
+    r"^(?:[\[(（][^\]）)]*[\])）]\s*)*(?:Final\s+|Clean(?:ed)?\s+|\(\s*clean\s*\)\s*|\d+\s*(?:\(\s*clean\s*\)\s*)?)+(?=[A-Z]{2,4}[_\-\s]+)",
+    re.IGNORECASE,
+)
+_ROMAN_TOKEN_RE = re.compile(r"^M{0,3}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})$")
+_ROMAN_VALS = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100, "D": 500, "M": 1000}
+_EN_NUMBER_WORDS: Dict[str, int] = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+    "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15,
+    "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19, "twenty": 20,
+    "thirty": 30, "forty": 40, "fifty": 50,
+    "first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5,
+    "sixth": 6, "seventh": 7, "eighth": 8, "ninth": 9, "tenth": 10,
+}
+_CN_DIGITS = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+
+
+def _roman_to_int(tok: str) -> Optional[int]:
+    s = (tok or "").strip()
+    if not s or not _ROMAN_TOKEN_RE.match(s):
+        return None
+    total = 0
+    prev = 0
+    for ch in reversed(s):
+        v = _ROMAN_VALS[ch]
+        if v < prev:
+            total -= v
+        else:
+            total += v
+            prev = v
+    return total if 1 <= total <= 200 else None
+
+
+def _cn_numeral_to_int(s: str) -> Optional[int]:
+    if not s:
+        return None
+    total = 0
+    cur = 0
+    for ch in s:
+        if ch in _CN_DIGITS:
+            cur = _CN_DIGITS[ch]
+        elif ch == "十":
+            total += (cur if cur > 0 else 1) * 10
+            cur = 0
+        elif ch == "百":
+            total += (cur if cur > 0 else 1) * 100
+            cur = 0
+        else:
+            return None
+    total += cur
+    return total if total > 0 else None
+
+
+def _strip_filename_trailing_noise(stem: str) -> str:
+    s = re.sub(r"\s+", " ", (stem or "").strip())
+    s = re.sub(r"[\s\-—–_]*三语稿(?:[\s\-—–_]*20\d{6})?\s*$", "", s).strip()
+    s = re.sub(r"[\s\-—–_]*[Cc]leaned\s+[Ff]ile\s*$", "", s).strip()
+    s = _WORD_COUNT_PAREN_RE.sub("", s).strip()
+    s = re.sub(r"[\s\-—–_]*20\d{6}\s*(?:片段)?\s*$", "", s).strip()
+    s = re.sub(r"[\s\-—–_]*片段\s*$", "", s).strip()
+    return s.strip(" _-—–")
 
 
 def clean_title_noise(raw: str, is_filename_stem: bool = False) -> str:
     """Clean 'Cleaned File', word-count tags, trailing date/片段 noise, and Part markers from a title."""
-    s = re.sub(r"\s+", " ", (raw or "").strip())
+    s = _strip_filename_trailing_noise(raw or "")
     if not s:
         return ""
-    # Strip trailing '-三语稿-20261115'
-    s = re.sub(r"[\s\-—–_]*三语稿(?:[\s\-—–_]*20\d{6})?\s*$", "", s).strip()
-    # Strip '- Cleaned File' / '_Cleaned file'
-    s = re.sub(r"[\s\-—–_]*[Cc]leaned\s+[Ff]ile\s*$", "", s).strip()
-    # Strip word count parentheticals e.g. '_(RV 4038 words, Bible)' or '(3304 words)'
-    s = re.sub(r"[\s_]*\((?:UP|RV|\d+\s*words)[^)]*\)", "", s, flags=re.I).strip()
-    # Strip trailing '_20260714片段' / '20261102' / '片段'
-    s = re.sub(r"[\s\-—–_]*20\d{6}\s*片段\s*$", "", s).strip()
-    s = re.sub(r"[\s_]+20\d{6}\s*$", "", s).strip()
-    s = re.sub(r"[\s\-—–_]*片段\s*$", "", s).strip()
     if is_filename_stem:
-        # Strip leading index + lang code from stems like '71 HI_38_...' or '中英斯_22_...'
+        s = _LEADING_BATCH_NOISE_RE.sub("", s).strip()
         s = re.sub(r"^中英[^\s_\-]{1,4}[_\-\s]+", "", s).strip()
         s = re.sub(r"^\d+\s+(?=[A-Z]{2,3}[_\-])", "", s).strip()
         s = re.sub(r"^[A-Z]{2,3}[_\-]+", "", s).strip()
@@ -368,23 +425,45 @@ def clean_title_noise(raw: str, is_filename_stem: bool = False) -> str:
     return s.strip(" _-—–")
 
 
-def extract_part_num_from_filename(filename: str) -> Optional[int]:
-    stem = Path(filename).stem
-    m = _FILE_PART_WORD_RE.search(stem)
+def _split_stem_section_and_part(filename_or_stem: str) -> Tuple[str, Optional[int]]:
+    """
+    Split a filename into `(normalized_section_prefix, part_number_or_None)`.
+    Strictly distinguishes true `Part N` / trailing `-01` part suffixes from mid-filename
+    article/chapter numbers such as `Final AM_35_Item Thirteen_I. ...`!
+    """
+    raw_stem = Path(filename_or_stem).stem if filename_or_stem.lower().endswith(".docx") else filename_or_stem
+    s = _strip_filename_trailing_noise(raw_stem)
+    s = _LEADING_BATCH_NOISE_RE.sub("", s).strip()
+
+    m = _FILE_PART_WORD_RE.search(s)
     if m:
-        return int(m.group(1))
-    stem_no_noise = re.sub(r"[\s\-—–_]*[Cc]leaned\s+[Ff]ile", "", stem)
-    stem_no_noise = re.sub(r"\((?:UP|RV|\d+\s*words)[^)]*\)", "", stem_no_noise, flags=re.I)
-    stem_no_date = re.sub(r"20\d{6}(?:片段)?", "", stem_no_noise)
-    m2 = re.search(r"日[\s\-—–_]*0*(\d{1,2})(?=[\-—–_\s]|$)", stem_no_date)
-    if m2:
-        return int(m2.group(1))
-    matches = list(_FILE_DASH_NUM_RE.finditer(stem_no_date))
-    if matches:
-        for cand in reversed(matches):
-            if cand.start() > 3:
-                return int(cand.group(1))
-    return None
+        pnum = int(next(g for g in m.groups() if g is not None))
+        sec = s[: m.start()].strip(" _-—–")
+        return sec, pnum
+
+    m_date_part = re.search(r"^(.*?日)[\s\-—–_]*0*(\d{1,2})\s*$", s)
+    if m_date_part:
+        return m_date_part.group(1).strip(" _-—–"), int(m_date_part.group(2))
+
+    # Only accept a bare `-01` / `_02` at the VERY END of the cleaned stem when preceded by a real title
+    # (never `[LANG]_35` or `2026-11` or `(1-2)`).
+    m_end = re.match(r"^(.*?)(?:[\s]*[\-—–_]\s*0*(\d{1,2}))\s*$", s)
+    if m_end:
+        prefix = m_end.group(1).strip()
+        if (
+            len(prefix) >= 4
+            and not re.match(r"^[A-Za-z]{2,4}$", prefix)
+            and not re.search(r"(?:19|20)\d{2}$", prefix)
+            and not re.search(r"选段\s*\d+$", prefix)
+        ):
+            return prefix.strip(" _-—–"), int(m_end.group(2))
+
+    return s, None
+
+
+def extract_part_num_from_filename(filename: str) -> Optional[int]:
+    _, pnum = _split_stem_section_and_part(filename)
+    return pnum
 
 
 def parse_title_and_part(raw_title: str, fallback_filename: str = "") -> Tuple[str, Optional[int]]:
@@ -399,21 +478,85 @@ def parse_title_and_part(raw_title: str, fallback_filename: str = "") -> Tuple[s
     m2 = re.search(r"(.*?)(?:[\s]*[\-—–_]\s*0*(\d{1,2}))\s*$", t)
     if m2:
         prefix = m2.group(1).strip()
-        if not re.search(r"20\d{2}[\-—–_]\d{1,2}$", prefix):
+        if (
+            len(prefix) >= 4
+            and not re.match(r"^[A-Za-z]{2,4}$", prefix)
+            and not re.search(r"20\d{2}[\-—–_]\d{1,2}$", prefix)
+        ):
             return clean_title_noise(prefix, is_filename_stem=False), int(m2.group(2))
 
     fn_part = extract_part_num_from_filename(fallback_filename) if fallback_filename else None
     return t, fn_part
 
 
+def _tokenize_section_for_natural_sort(section_str: str) -> List[Tuple[int, object]]:
+    """
+    Tokenize a section/title prefix into comparable `(kind, val)` tuples (`kind=0` for numbers,
+    `kind=1` for text) supporting Arabic digits, standalone Roman numerals (`I.`, `II.`, `IV.`, `IX.`),
+    Chinese numerals (`第一篇`, `（二十四）`, `一、`), and English number words (`Item Thirteen`, `Twenty-Four`).
+    """
+    tokens: List[Tuple[int, object]] = []
+    raw_parts = re.findall(
+        r"\d+|[零〇一二两三四五六七八九十百]+|[A-Za-z]+(?:\.[A-Za-z]+)*\.?|[\u4e00-\u9fff]",
+        section_str or "",
+    )
+    n = len(raw_parts)
+    i = 0
+    while i < n:
+        tok = raw_parts[i]
+        if tok.isdigit():
+            tokens.append((0, int(tok)))
+            i += 1
+            continue
+
+        cn_val = _cn_numeral_to_int(tok)
+        if cn_val is not None:
+            tokens.append((0, cn_val))
+            i += 1
+            continue
+
+        # Check standalone uppercase Roman numeral (`I.`, `II.`, `III.`, `IV.`, `V.`...)
+        has_dot = tok.endswith(".")
+        bare = tok[:-1] if has_dot else tok
+        if bare.isupper() and (has_dot or len(bare) >= 2):
+            # Single-letter 'I', 'V', 'X' without dot could be English pronoun/letter unless followed by dot or outline context
+            prev_word = str(tokens[-1][1]) if (tokens and tokens[-1][0] == 1) else ""
+            if has_dot or bare in ("II", "III", "IV", "VI", "VII", "VIII", "IX", "XI", "XII", "XIII", "XIV", "XV", "XVI", "XVII", "XVIII", "XIX", "XX") or prev_word in ("part", "section", "item", "chapter", "vol", "volume"):
+                r_val = _roman_to_int(bare)
+                if r_val is not None:
+                    tokens.append((0, r_val))
+                    i += 1
+                    continue
+
+        low = bare.lower()
+        if low in _EN_NUMBER_WORDS:
+            val = _EN_NUMBER_WORDS[low]
+            # Combine compound English tens + units like 'twenty' + 'four' -> 24
+            if val in (20, 30, 40, 50) and i + 1 < n:
+                nxt_low = raw_parts[i + 1].rstrip(".").lower()
+                if nxt_low in _EN_NUMBER_WORDS and 1 <= _EN_NUMBER_WORDS[nxt_low] <= 9:
+                    val += _EN_NUMBER_WORDS[nxt_low]
+                    i += 1
+            tokens.append((0, val))
+            i += 1
+            continue
+
+        tokens.append((1, low))
+        i += 1
+
+    return tokens
+
+
 def natural_sort_docx_paths(paths: List[Path]) -> List[Path]:
+    """
+    Sort multi-part & hierarchical outline `.docx` files in strict logical reading order:
+      1. First by normalized article/outline hierarchy (`I.` -> `II. A.` -> `II. B.`, `01` -> `20`, `（一）` -> `（二）`);
+      2. Within the same section/article, unsplit intro (`part_num=None`) before `Part 1` -> `Part 2` -> `Part 3` -> `Part 10`.
+    """
     def _key(p: Path):
-        pnum = extract_part_num_from_filename(p.name)
-        nat_tokens = [
-            int(tok) if tok.isdigit() else tok.lower()
-            for tok in re.split(r"(\d+)", p.stem)
-        ]
-        return (0 if pnum is not None else 1, pnum if pnum is not None else 999999, nat_tokens)
+        sec_str, pnum = _split_stem_section_and_part(p.name)
+        sec_tokens = _tokenize_section_for_natural_sort(sec_str)
+        return (sec_tokens, 0 if pnum is None else 1, pnum if pnum is not None else 0, p.name.lower())
 
     return sorted(paths, key=_key)
 
@@ -3944,7 +4087,8 @@ def balance_three_column_widths(
     lang_typo: Optional[Dict] = None,
 ) -> Tuple[int, int, int]:
     """Strip any staggered gridSpan/gridBefore/vMerge props, rebuild a strict 3-column <w:tblGrid>,
-    and dynamically solve for `(w1, w2, w3)` so the rendered heights of all 3 columns match closely.
+    and dynamically solve for `(w1, w2, w3)` using TrueType-calibrated discrete token-wrap simulation
+    & CJK integer-character grid alignment so rendered heights of all 3 columns match tightly.
     """
     strip_staggered_grid_props_from_table(tbl)
 
@@ -3980,26 +4124,61 @@ def balance_three_column_widths(
 
     col3_bsz = int((lang_typo or {}).get("body_sz", 24))
     col3_ldxa = int((lang_typo or {}).get("line_dxa", 400))
+    col3_font = str((lang_typo or {}).get("font", "") or "")
     col_szs = (24, 24, col3_bsz)
     line_dxas = (400, 400, col3_ldxa)
 
-    row_para_dxa: List[Tuple[List[float], List[float], List[float]]] = []
-    for tr in tbl.findall(f"{W}tr"):
-        tcs = tr.findall(f"{W}tc")
-        if len(tcs) < 3:
-            continue
-        p_lists: List[List[float]] = [[], [], []]
-        has_any = False
-        for c_i in range(3):
-            for p in tcs[c_i].findall(f"{W}p"):
-                ptxt = _get_p_text(p)
-                if ptxt.strip():
-                    has_any = True
-                p_lists[c_i].append(_estimate_visual_dxa_length(ptxt, half_pt_sz=col_szs[c_i]))
-        if has_any:
-            row_para_dxa.append((p_lists[0], p_lists[1], p_lists[2]))
+    extract_fn = getattr(docx_xml_utils, "_extract_cell_wrap_paragraphs", None)
+    solve_fn = getattr(docx_xml_utils, "solve_equal_height_three_col_widths", None)
+    pad_fn = getattr(docx_xml_utils, "_extract_table_cell_padding_dxa", None)
+    det_font_fn = getattr(docx_xml_utils, "_detect_col_dominant_font_name", None)
+    valign_fn = getattr(docx_xml_utils, "_normalize_body_row_valign_top", None)
 
-    w1, w2, w3 = _solve_equal_height_widths(row_para_dxa, line_dxas=line_dxas, total_w=total_w)
+    if callable(extract_fn) and callable(solve_fn):
+        cell_pad_dxa = pad_fn(tbl) if callable(pad_fn) else 216
+        rows_3 = [tr for tr in tbl.findall(f"{W}tr") if len(tr.findall(f"{W}tc")) == 3]
+        f0 = det_font_fn(rows_3, 0, default_font="宋体") if callable(det_font_fn) else "宋体"
+        f1 = det_font_fn(rows_3, 1, default_font="Georgia") if callable(det_font_fn) else "Georgia"
+        f2 = col3_font or (det_font_fn(rows_3, 2, default_font="") if callable(det_font_fn) else "")
+        col_fonts = (f0, f1, f2)
+        row_models = []
+        for tr in rows_3:
+            tcs = tr.findall(f"{W}tc")
+            if callable(valign_fn):
+                valign_fn(tr, tcs)
+            r_cols = []
+            has_any = False
+            for c_i in range(3):
+                pm_c, ok_c = extract_fn(
+                    tcs[c_i],
+                    default_half_pt_sz=col_szs[c_i],
+                    default_font=col_fonts[c_i],
+                    default_line_dxa=line_dxas[c_i],
+                    include_deletions=False,
+                )
+                if ok_c:
+                    has_any = True
+                r_cols.append(pm_c)
+            if has_any:
+                row_models.append((r_cols[0], r_cols[1], r_cols[2]))
+        w1, w2, w3 = solve_fn(row_models, total_w=total_w, cell_pad_dxa=cell_pad_dxa, col0_char_dxa=240.0)
+    else:
+        row_para_dxa: List[Tuple[List[float], List[float], List[float]]] = []
+        for tr in tbl.findall(f"{W}tr"):
+            tcs = tr.findall(f"{W}tc")
+            if len(tcs) < 3:
+                continue
+            p_lists: List[List[float]] = [[], [], []]
+            has_any = False
+            for c_i in range(3):
+                for p in tcs[c_i].findall(f"{W}p"):
+                    ptxt = _get_p_text(p)
+                    if ptxt.strip():
+                        has_any = True
+                    p_lists[c_i].append(_estimate_visual_dxa_length(ptxt, half_pt_sz=col_szs[c_i]))
+            if has_any:
+                row_para_dxa.append((p_lists[0], p_lists[1], p_lists[2]))
+        w1, w2, w3 = _solve_equal_height_widths(row_para_dxa, line_dxas=line_dxas, total_w=total_w)
 
     tblW = tblPr.find(f"{W}tblW")
     if tblW is None:
@@ -4715,43 +4894,66 @@ def write_cleaned_docx(
     tmp_path = Path(tmp_name)
     try:
         with zipfile.ZipFile(src_docx, "r") as zin, zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zout:
-            raw_rels: Optional[bytes] = None
-            cleaned_rels_bytes: Optional[bytes] = None
-            valid_rel_ids: Optional[Set[str]] = None
-            if "word/_rels/document.xml.rels" in zin.namelist():
-                raw_rels = _read_zip_member_bounded(zin, "word/_rels/document.xml.rels")
-                cleaned_rels_bytes, valid_rel_ids = strip_comment_and_people_rels_bytes(raw_rels)
-
-            sanitize_fellowship_ooxml(doc_root, valid_rel_ids=valid_rel_ids)
-            eff_comments = docx_xml_utils.sanitize_document_ooxml(
-                doc_root,
-                comments_root,
-                valid_hyperlink_rids=docx_xml_utils._extract_valid_hyperlink_rids_from_rels_bytes(cleaned_rels_bytes or b""),
-                declared_ns_prefixes=set(COMMON_NAMESPACES.keys()),
-            )
-            has_active_comments = eff_comments is not None and len(eff_comments.findall(f"{W}comment")) > 0
-            comments_bytes = docx_xml_utils._serialize_comments_xml(eff_comments) if has_active_comments else None
-
-            if has_active_comments and raw_rels is not None:
-                cleaned_rels_bytes = docx_xml_utils._patch_document_rels_xml(
-                    raw_rels, ensure_comments_rel=True, keep_people=False
-                )
-
-            for _pfx, _uri in COMMON_NAMESPACES.items():
-                ET.register_namespace(_pfx, _uri)
-            doc_xml_body = ET.tostring(doc_root, encoding="unicode")
-            doc_bytes = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n' + doc_xml_body).encode("utf-8")
-
-            kept_names_low = [
+            kept_names_low = {
                 it.filename.replace("\\", "/").lower()
                 for it in zin.infolist()
                 if not docx_xml_utils._is_slimmed_bloat_member(it.filename)
                 and not it.filename.replace("\\", "/").lower().startswith("word/comments")
                 and it.filename.replace("\\", "/").lower() != "word/people.xml"
-            ]
+            }
+            kept_names_low.add("word/document.xml")
+            kept_names_low.add("word/fonttable.xml")
+
+            raw_rels: Optional[bytes] = None
+            pre_rels_bytes: Optional[bytes] = None
+            valid_rel_ids: Optional[Set[str]] = None
+            zin_low_map = {n.replace("\\", "/").lower(): n for n in zin.namelist()}
+            if "word/_rels/document.xml.rels" in zin_low_map:
+                raw_rels = _read_zip_member_bounded(zin, zin_low_map["word/_rels/document.xml.rels"])
+                pre_rels_bytes = docx_xml_utils._patch_document_rels_xml(
+                    raw_rels,
+                    ensure_comments_rel=False,
+                    keep_people=False,
+                    existing_parts_low=kept_names_low,
+                    ensure_font_table_rel=True,
+                )
+                _, valid_rel_ids = strip_comment_and_people_rels_bytes(pre_rels_bytes)
+
+            sanitize_fellowship_ooxml(doc_root, valid_rel_ids=valid_rel_ids)
+            all_decl_pfxs = set(COMMON_NAMESPACES.keys()) | {
+                pfx for pfx, _ in docx_xml_utils.STANDARD_DOC_ROOT_NS_DECLS
+            }
+            eff_comments = docx_xml_utils.sanitize_document_ooxml(
+                doc_root,
+                comments_root,
+                valid_hyperlink_rids=docx_xml_utils._extract_valid_hyperlink_rids_from_rels_bytes(pre_rels_bytes or b""),
+                declared_ns_prefixes=all_decl_pfxs,
+            )
+            has_active_comments = eff_comments is not None and len(eff_comments.findall(f"{W}comment")) > 0
+            comments_bytes = docx_xml_utils._serialize_comments_xml(eff_comments) if has_active_comments else None
+            if has_active_comments and comments_bytes is not None:
+                kept_names_low.add("word/comments.xml")
+
+            cleaned_rels_bytes: Optional[bytes] = None
+            if raw_rels is not None:
+                cleaned_rels_bytes = docx_xml_utils._patch_document_rels_xml(
+                    raw_rels,
+                    ensure_comments_rel=has_active_comments,
+                    keep_people=False,
+                    existing_parts_low=kept_names_low,
+                    ensure_font_table_rel=True,
+                )
+
+            doc_bytes = docx_xml_utils.serialize_document_xml_with_standard_ns(
+                doc_root,
+                extra_ns_pairs=list(COMMON_NAMESPACES.items()),
+            )
+
             has_emf = any(n.endswith(".emf") for n in kept_names_low)
             has_wmf = any(n.endswith(".wmf") for n in kept_names_low)
             wrote_rels = False
+            wrote_ct = False
+            wrote_ft = False
 
             for item in zin.infolist():
                 fn = item.filename
@@ -4772,7 +4974,11 @@ def write_cleaned_docx(
                 if fn_low == "word/settings.xml":
                     zout.writestr(
                         zi,
-                        docx_xml_utils._slim_settings_xml(raw, disable_track_revisions=True),
+                        docx_xml_utils._slim_settings_xml(
+                            raw,
+                            disable_track_revisions=True,
+                            normalize_zoom_100=True,
+                        ),
                         compress_type=zipfile.ZIP_DEFLATED,
                     )
                 elif fn_low == "word/fonttable.xml":
@@ -4781,10 +4987,17 @@ def write_cleaned_docx(
                         docx_xml_utils._slim_font_table_xml(raw),
                         compress_type=zipfile.ZIP_DEFLATED,
                     )
+                    wrote_ft = True
+                elif fn_low == "docprops/app.xml":
+                    zout.writestr(
+                        zi,
+                        docx_xml_utils._normalize_docprops_app_xml(raw),
+                        compress_type=zipfile.ZIP_DEFLATED,
+                    )
                 elif fn_low == "_rels/.rels":
                     zout.writestr(
                         zi,
-                        docx_xml_utils._slim_root_rels_xml(raw),
+                        docx_xml_utils._slim_root_rels_xml(raw, existing_parts_low=kept_names_low),
                         compress_type=zipfile.ZIP_DEFLATED,
                     )
                 elif fn_low == "word/_rels/document.xml.rels" and cleaned_rels_bytes is not None:
@@ -4797,23 +5010,63 @@ def write_cleaned_docx(
                         keep_people=False,
                         has_emf_media=has_emf,
                         has_wmf_media=has_wmf,
+                        existing_parts_low=kept_names_low,
+                        ensure_font_table_ct=True,
                     )
                     zout.writestr(zi, ct_slim, compress_type=zipfile.ZIP_DEFLATED)
+                    wrote_ct = True
                 else:
                     zout.writestr(zi, raw, compress_type=zipfile.ZIP_DEFLATED)
 
+            if not wrote_ft:
+                zout.writestr(
+                    "word/fontTable.xml",
+                    docx_xml_utils.synthesize_font_table_xml(doc_root),
+                    compress_type=zipfile.ZIP_DEFLATED,
+                )
+
             if has_active_comments and comments_bytes is not None:
                 zout.writestr("word/comments.xml", comments_bytes, compress_type=zipfile.ZIP_DEFLATED)
-                if not wrote_rels:
-                    empty_rels = (
-                        f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n'
-                        f'<Relationships xmlns="{REL_PKG_NS}"/>'
-                    ).encode("utf-8")
-                    zout.writestr(
-                        "word/_rels/document.xml.rels",
-                        docx_xml_utils._patch_document_rels_xml(empty_rels, ensure_comments_rel=True, keep_people=False),
-                        compress_type=zipfile.ZIP_DEFLATED,
-                    )
+
+            if not wrote_rels:
+                empty_rels = (
+                    f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n'
+                    f'<Relationships xmlns="{REL_PKG_NS}"/>'
+                ).encode("utf-8")
+                zout.writestr(
+                    "word/_rels/document.xml.rels",
+                    docx_xml_utils._patch_document_rels_xml(
+                        empty_rels,
+                        ensure_comments_rel=has_active_comments,
+                        keep_people=False,
+                        existing_parts_low=kept_names_low,
+                        ensure_font_table_rel=True,
+                    ),
+                    compress_type=zipfile.ZIP_DEFLATED,
+                )
+
+            if not wrote_ct:
+                empty_ct = (
+                    f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n'
+                    f'<Types xmlns="{CT_NS}">'
+                    f'<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                    f'<Default Extension="xml" ContentType="application/xml"/>'
+                    f'<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+                    f'</Types>'
+                ).encode("utf-8")
+                zout.writestr(
+                    "[Content_Types].xml",
+                    docx_xml_utils._patch_content_types_xml(
+                        empty_ct,
+                        ensure_comments_ct=has_active_comments,
+                        keep_people=False,
+                        has_emf_media=has_emf,
+                        has_wmf_media=has_wmf,
+                        existing_parts_low=kept_names_low,
+                        ensure_font_table_ct=True,
+                    ),
+                    compress_type=zipfile.ZIP_DEFLATED,
+                )
         os.replace(str(tmp_path), str(dst_docx))
     except Exception:
         try:
@@ -4962,13 +5215,18 @@ def run_fellowship_pipeline(
             except ValueError:
                 pool = None
 
-    part_nums = [extract_part_num_from_filename(p.name) for p in sorted_paths]
-    known_pnums = [n for n in part_nums if n is not None]
-    if len(known_pnums) >= 2:
-        expected = list(range(min(known_pnums), max(known_pnums) + 1))
-        missing = sorted(set(expected) - set(known_pnums))
-        if missing:
-            log(f"⚠️ 提醒：检测到的分篇序号存在跳号，缺失 Part {missing}，请留意是否漏拖文件！")
+    # Check missing Part numbers strictly within each distinct section group
+    sec_part_groups: Dict[str, List[int]] = {}
+    for p in sorted_paths:
+        sec_k, pn_k = _split_stem_section_and_part(p.name)
+        if pn_k is not None:
+            sec_part_groups.setdefault(sec_k.lower(), []).append(pn_k)
+    for sec_k, pnums_grp in sec_part_groups.items():
+        if len(pnums_grp) >= 2:
+            expected = list(range(min(pnums_grp), max(pnums_grp) + 1))
+            missing = sorted(set(expected) - set(pnums_grp))
+            if missing:
+                log(f"⚠️ 提醒：分篇组「{sec_k[:40]}」检测到序号跳号，缺失 Part {missing}，请留意是否漏拖文件！")
 
     apply_q_col2 = quote_mode != "skip"
     if quote_mode == "skip":
@@ -5011,10 +5269,6 @@ def run_fellowship_pipeline(
             src_p.name,
             force_strip_part=(was_internally_merged and total_files == 1),
         )
-
-        if part_num is None and total_files > 1:
-            part_num = idx + 1
-            set_clean_top_title_paragraph(title_p, f"{base_title}-{part_num:02d}")
 
         body = doc_root.find(f"{W}body")
         tbl = body.find(f"{W}tbl")
@@ -5117,6 +5371,21 @@ def run_fellowship_pipeline(
             }
         )
 
+    # Assign synthetic sequential part numbers ONLY when multiple unnumbered files share the exact same base_title
+    title_none_counts: Dict[str, int] = {}
+    for item in processed_docs:
+        if item["part_num"] is None:
+            tk_norm = item["base_title"].strip().lower()
+            title_none_counts[tk_norm] = title_none_counts.get(tk_norm, 0) + 1
+    title_seq_tracker: Dict[str, int] = {}
+    for item in processed_docs:
+        if item["part_num"] is None:
+            tk_norm = item["base_title"].strip().lower()
+            if title_none_counts.get(tk_norm, 0) > 1:
+                seq_n = title_seq_tracker.get(tk_norm, 0) + 1
+                title_seq_tracker[tk_norm] = seq_n
+                item["part_num"] = seq_n
+
     saved_files: List[str] = []
     saved_paths_seen: Set[str] = set()
 
@@ -5158,10 +5427,13 @@ def run_fellowship_pipeline(
             set_clean_top_title_paragraph(merged_title_p, first["base_title"])
 
         p1_rows = merged_tbl.findall(f"{W}tr")
-        p1_headers = p1_rows[:2] if len(p1_rows) >= 2 else p1_rows[:1]
+        seen_headers: List[ET.Element] = list(p1_rows[:2] if len(p1_rows) >= 2 else p1_rows[:1])
 
         for extra in processed_docs[1:]:
-            _append_part_rows_into_table(merged_tbl, extra["tbl"], p1_headers, deep_copy=True)
+            extra_rows = extra["tbl"].findall(f"{W}tr")
+            _append_part_rows_into_table(merged_tbl, extra["tbl"], seen_headers, deep_copy=True)
+            if extra_rows:
+                seen_headers.extend(extra_rows[:2] if len(extra_rows) >= 2 else extra_rows[:1])
             if extra["comments_root"] is not None:
                 for c_el in extra["comments_root"].findall(f"{W}comment"):
                     merged_comments_root.append(copy.deepcopy(c_el))

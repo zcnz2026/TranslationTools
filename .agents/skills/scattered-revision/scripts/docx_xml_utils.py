@@ -1936,13 +1936,91 @@ def sanitize_document_ooxml(
     return comments_root
 
 
-def _patch_document_rels_xml(rels_bytes: bytes, ensure_comments_rel: bool, keep_people: bool = False) -> bytes:
-    """Update word/_rels/document.xml.rels: strip extended comment / orphaned people rels and sync comments.xml rel."""
+FONT_TABLE_REL_TYPE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/fontTable"
+FONT_TABLE_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.fontTable+xml"
+
+STANDARD_DOC_ROOT_NS_DECLS = (
+    ("wpc", "http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas"),
+    ("mc", "http://schemas.openxmlformats.org/markup-compatibility/2006"),
+    ("o", "urn:schemas-microsoft-com:office:office"),
+    ("r", R_URI),
+    ("m", "http://schemas.openxmlformats.org/officeDocument/2006/math"),
+    ("v", "urn:schemas-microsoft-com:vml"),
+    ("wp14", "http://schemas.microsoft.com/office/word/2010/wordprocessingDrawing"),
+    ("wp", "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"),
+    ("w10", "urn:schemas-microsoft-com:office:word"),
+    ("w", W_URI),
+    ("w14", "http://schemas.microsoft.com/office/word/2010/wordml"),
+    ("w15", "http://schemas.microsoft.com/office/word/2012/wordml"),
+    ("wpg", "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup"),
+    ("wpi", "http://schemas.microsoft.com/office/word/2010/wordprocessingInk"),
+    ("wne", "http://schemas.microsoft.com/office/word/2006/wordml"),
+    ("wps", "http://schemas.microsoft.com/office/word/2010/wordprocessingShape"),
+)
+
+
+def synthesize_font_table_xml(doc_root: ET.Element = None) -> bytes:
+    """Synthesize a clean, valid Office OpenXML word/fontTable.xml when missing from a source .docx."""
+    import posixpath as _unused_posix  # keep local scope self-contained
+    base_fonts = [
+        ("Calibri", '<w:panose1 w:val="020F0502020204030204"/><w:charset w:val="00"/><w:family w:val="swiss"/><w:pitch w:val="variable"/>'),
+        ("宋体", '<w:altName w:val="SimSun"/><w:panose1 w:val="02010600030101010101"/><w:charset w:val="86"/><w:family w:val="auto"/><w:pitch w:val="variable"/>'),
+        ("Times New Roman", '<w:panose1 w:val="02020603050405020304"/><w:charset w:val="00"/><w:family w:val="roman"/><w:pitch w:val="variable"/>'),
+        ("Georgia", '<w:panose1 w:val="02040502050405020303"/><w:charset w:val="00"/><w:family w:val="roman"/><w:pitch w:val="variable"/>'),
+        ("Myanmar Text", '<w:panose1 w:val="020B0502040204020203"/><w:charset w:val="00"/><w:family w:val="swiss"/><w:pitch w:val="variable"/>'),
+        ("Angsana New", '<w:panose1 w:val="02020603050405020304"/><w:charset w:val="DE"/><w:family w:val="roman"/><w:pitch w:val="variable"/>'),
+        ("Cambria", '<w:panose1 w:val="02040503050406030204"/><w:charset w:val="00"/><w:family w:val="roman"/><w:pitch w:val="variable"/>'),
+    ]
+    seen_low = {name.lower() for name, _ in base_fonts}
+    extra_fonts = []
+    if doc_root is not None:
+        for rf in doc_root.iter(f"{W}rFonts"):
+            for ak in ("ascii", "hAnsi", "eastAsia", "cs"):
+                val = (rf.attrib.get(f"{W}{ak}") or "").strip()
+                if val and val.lower() not in seen_low:
+                    seen_low.add(val.lower())
+                    extra_fonts.append(val)
+
+    parts = [
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n',
+        '<w:fonts xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" '
+        f'xmlns:r="{R_URI}" xmlns:w="{W_URI}" '
+        'xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" '
+        'xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml" '
+        'mc:Ignorable="w14 w15">',
+    ]
+    for fname, inner in base_fonts:
+        parts.append(f"<w:font w:name={quoteattr(fname)}>{inner}</w:font>")
+    for fname in extra_fonts:
+        parts.append(
+            f'<w:font w:name={quoteattr(fname)}><w:charset w:val="00"/><w:family w:val="auto"/><w:pitch w:val="variable"/></w:font>'
+        )
+    parts.append("</w:fonts>")
+    return "".join(parts).encode("utf-8")
+
+
+def _resolve_opc_rel_target(base_dir: str, target: str) -> str:
+    import posixpath
+    clean_t = target.strip().replace("\\", "/")
+    if clean_t.startswith("/"):
+        return posixpath.normpath(clean_t.lstrip("/"))
+    return posixpath.normpath(posixpath.join(base_dir, clean_t))
+
+
+def _patch_document_rels_xml(
+    rels_bytes: bytes,
+    ensure_comments_rel: bool,
+    keep_people: bool = False,
+    existing_parts_low: set = None,
+    ensure_font_table_rel: bool = False,
+) -> bytes:
+    """Update word/_rels/document.xml.rels: strip comment/people/stylesWithEffects bloat, prune dangling internal targets, and sync comments/fontTable."""
     _assert_safe_openxml_bytes(rels_bytes)
     rels_root = ET.fromstring(rels_bytes)
     kept = []
     used_ids = set()
     has_comments = False
+    has_font_table = False
 
     for rel in list(rels_root):
         if _local_name(rel.tag) != "Relationship":
@@ -1950,12 +2028,15 @@ def _patch_document_rels_xml(rels_bytes: bytes, ensure_comments_rel: bool, keep_
         rid = rel.attrib.get("Id", "").strip()
         rtype = rel.attrib.get("Type", "").strip()
         target = rel.attrib.get("Target", "").strip()
+        tmode = rel.attrib.get("TargetMode", "").strip().lower()
         target_low = target.replace("\\", "/").lower()
         rtype_low = rtype.lower()
 
         if any(target_low.endswith(sfx) for sfx in _STRIPPED_COMMENT_PART_SUFFIXES):
             continue
         if any(rtype.endswith(rt_sfx) for rt_sfx in _STRIPPED_COMMENT_REL_TYPES):
+            continue
+        if target_low.endswith("styleswitheffects.xml") or rtype_low.endswith("/styleswitheffects"):
             continue
         if not keep_people and (target_low.endswith("people.xml") or rtype_low.endswith("/people")):
             continue
@@ -1967,6 +2048,18 @@ def _patch_document_rels_xml(rels_bytes: bytes, ensure_comments_rel: bool, keep_
             has_comments = True
             rel.set("Type", COMMENTS_REL_TYPE)
             rel.set("Target", "comments.xml")
+        elif rtype == FONT_TABLE_REL_TYPE or target_low.endswith("fonttable.xml"):
+            if existing_parts_low is not None and "word/fonttable.xml" not in existing_parts_low and not ensure_font_table_rel:
+                continue
+            if has_font_table:
+                continue
+            has_font_table = True
+            rel.set("Type", FONT_TABLE_REL_TYPE)
+            rel.set("Target", "fontTable.xml")
+        elif tmode != "external" and existing_parts_low is not None and target:
+            resolved_low = _resolve_opc_rel_target("word", target).lower()
+            if resolved_low not in existing_parts_low:
+                continue
 
         if rid:
             used_ids.add(rid)
@@ -1976,12 +2069,25 @@ def _patch_document_rels_xml(rels_bytes: bytes, ensure_comments_rel: bool, keep_
         n = 1
         while f"rId{n}" in used_ids:
             n += 1
+        used_ids.add(f"rId{n}")
         new_rel = ET.Element(f"{{{PKG_REL_URI}}}Relationship", {
             "Id": f"rId{n}",
             "Type": COMMENTS_REL_TYPE,
             "Target": "comments.xml",
         })
         kept.append(new_rel)
+
+    if ensure_font_table_rel and not has_font_table:
+        n = 1
+        while f"rId{n}" in used_ids:
+            n += 1
+        used_ids.add(f"rId{n}")
+        ft_rel = ET.Element(f"{{{PKG_REL_URI}}}Relationship", {
+            "Id": f"rId{n}",
+            "Type": FONT_TABLE_REL_TYPE,
+            "Target": "fontTable.xml",
+        })
+        kept.append(ft_rel)
 
     parts = [
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n',
@@ -2005,11 +2111,13 @@ def _clone_deflated_zipinfo(item: zipfile.ZipInfo) -> zipfile.ZipInfo:
 
 
 def _is_slimmed_bloat_member(norm_name: str) -> bool:
-    """Return True if a ZIP entry is embedded font data or thumbnail bloat to strip."""
+    """Return True if a ZIP entry is embedded font data, legacy stylesWithEffects, or thumbnail bloat to strip."""
     low = norm_name.replace("\\", "/").lower()
     if low.startswith("word/fonts/"):
         return True
     if low == "word/_rels/fonttable.xml.rels":
+        return True
+    if low == "word/styleswitheffects.xml":
         return True
     if low.startswith("docprops/thumbnail."):
         return True
@@ -2071,8 +2179,12 @@ def _slim_font_table_xml(raw_bytes: bytes) -> bytes:
     return _serialize_xml_preserving_root_ns(ft_root, raw_bytes)
 
 
-def _slim_settings_xml(raw_bytes: bytes, disable_track_revisions: bool = False) -> bytes:
-    """Strip font-embedding flags & <w:rsids> (and optionally <w:trackRevisions>) from word/settings.xml."""
+def _slim_settings_xml(
+    raw_bytes: bytes,
+    disable_track_revisions: bool = False,
+    normalize_zoom_100: bool = False,
+) -> bytes:
+    """Strip font-embedding flags & <w:rsids> (and optionally <w:trackRevisions> / normalize zoom=100) from word/settings.xml."""
     _assert_safe_openxml_bytes(raw_bytes)
     s_root = ET.fromstring(raw_bytes)
     changed = False
@@ -2080,28 +2192,59 @@ def _slim_settings_xml(raw_bytes: bytes, disable_track_revisions: bool = False) 
     if disable_track_revisions:
         target_tags.add("trackRevisions")
     for ch in list(s_root):
-        if _local_name(ch.tag) in target_tags:
+        ln = _local_name(ch.tag)
+        if ln in target_tags:
             s_root.remove(ch)
             changed = True
-    if not changed:
+        elif normalize_zoom_100 and ln == "zoom":
+            pct_key = f"{W}percent"
+            if ch.attrib.get(pct_key) != "100":
+                ch.attrib[pct_key] = "100"
+                changed = True
+    if not changed and raw_bytes.lstrip().startswith(b'<?xml version="1.0"'):
         return raw_bytes
     return _serialize_xml_preserving_root_ns(s_root, raw_bytes)
 
 
-def _slim_root_rels_xml(raw_bytes: bytes) -> bytes:
-    """Strip docProps/thumbnail relationship from _rels/.rels."""
+def _normalize_docprops_app_xml(raw_bytes: bytes) -> bytes:
+    """Upgrade legacy Google Docs / Word 2010 <Template>Normal</Template> & <AppVersion>14.0000</AppVersion> to Word 2016+ Normal.dotm / 16.0000."""
+    _assert_safe_openxml_bytes(raw_bytes)
+    txt = raw_bytes.decode("utf-8", errors="replace")
+    new_txt = re.sub(r"<Template>\s*Normal\s*</Template>", "<Template>Normal.dotm</Template>", txt)
+    new_txt = re.sub(r"<AppVersion>\s*1[0-5]\.\d+\s*</AppVersion>", "<AppVersion>16.0000</AppVersion>", new_txt)
+    if new_txt.lstrip().startswith("<?xml"):
+        new_txt = re.sub(
+            r"^\s*<\?xml[^>]*\?>\s*",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n',
+            new_txt,
+            count=1,
+        )
+    else:
+        new_txt = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n' + new_txt
+    return new_txt.encode("utf-8")
+
+
+def _slim_root_rels_xml(raw_bytes: bytes, existing_parts_low: set = None) -> bytes:
+    """Strip docProps/thumbnail and any dangling internal relationships from _rels/.rels with standard XML header."""
     _assert_safe_openxml_bytes(raw_bytes)
     r_root = ET.fromstring(raw_bytes)
     kept = []
-    changed = False
+    changed = not raw_bytes.lstrip().startswith(b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>')
     for rel in list(r_root):
         if _local_name(rel.tag) != "Relationship":
             continue
-        target_low = rel.attrib.get("Target", "").strip().replace("\\", "/").lstrip("/").lower()
+        target = rel.attrib.get("Target", "").strip()
+        tmode = rel.attrib.get("TargetMode", "").strip().lower()
+        target_low = target.replace("\\", "/").lstrip("/").lower()
         rtype_low = rel.attrib.get("Type", "").strip().lower()
         if target_low.startswith("docprops/thumbnail.") or rtype_low.endswith("/thumbnail"):
             changed = True
             continue
+        if tmode != "external" and existing_parts_low is not None and target:
+            resolved_low = _resolve_opc_rel_target("", target).lower()
+            if resolved_low not in existing_parts_low:
+                changed = True
+                continue
         kept.append(rel)
     if not changed:
         return raw_bytes
@@ -2122,13 +2265,16 @@ def _patch_content_types_xml(
     keep_people: bool = False,
     has_emf_media: bool = True,
     has_wmf_media: bool = True,
+    existing_parts_low: set = None,
+    ensure_font_table_ct: bool = False,
 ) -> bytes:
-    """Update [Content_Types].xml: strip embedded-font/thumbnail/comment/people bloat and sync /word/comments.xml."""
+    """Update [Content_Types].xml: strip embedded-font/thumbnail/stylesWithEffects/comment/people bloat, prune missing parts, and sync comments & fontTable."""
     _assert_safe_openxml_bytes(ct_bytes)
     ct_root = ET.fromstring(ct_bytes)
     defaults = []
     overrides = []
     has_comments_ov = False
+    has_font_table_ov = False
 
     for ch in list(ct_root):
         loc = _local_name(ch.tag)
@@ -2149,6 +2295,8 @@ def _patch_content_types_xml(
             pname_low = pname.replace("\\", "/").lower()
             if any(pname_low.endswith(sfx) for sfx in _STRIPPED_COMMENT_PART_SUFFIXES):
                 continue
+            if pname_low == "/word/styleswitheffects.xml":
+                continue
             if not keep_people and pname_low.endswith("/people.xml"):
                 continue
             if pname_low.startswith("/word/fonts/") or pname_low.startswith("/docprops/thumbnail"):
@@ -2159,12 +2307,28 @@ def _patch_content_types_xml(
                 has_comments_ov = True
                 ch.set("PartName", "/word/comments.xml")
                 ch.set("ContentType", COMMENTS_CONTENT_TYPE)
+            elif pname_low == "/word/fonttable.xml":
+                if existing_parts_low is not None and "word/fonttable.xml" not in existing_parts_low and not ensure_font_table_ct:
+                    continue
+                if has_font_table_ov:
+                    continue
+                has_font_table_ov = True
+                ch.set("PartName", "/word/fontTable.xml")
+                ch.set("ContentType", FONT_TABLE_CONTENT_TYPE)
+            elif existing_parts_low is not None and pname_low.lstrip("/") not in existing_parts_low:
+                continue
             overrides.append(ch)
 
     if ensure_comments_ct and not has_comments_ov:
         overrides.append(ET.Element(f"{{{CONTENT_TYPES_URI}}}Override", {
             "PartName": "/word/comments.xml",
             "ContentType": COMMENTS_CONTENT_TYPE,
+        }))
+
+    if ensure_font_table_ct and not has_font_table_ov:
+        overrides.append(ET.Element(f"{{{CONTENT_TYPES_URI}}}Override", {
+            "PartName": "/word/fontTable.xml",
+            "ContentType": FONT_TABLE_CONTENT_TYPE,
         }))
 
     parts = [
@@ -2185,13 +2349,16 @@ def _patch_content_types_slim_only(
     ct_bytes: bytes,
     has_emf_media: bool = False,
     has_wmf_media: bool = False,
+    existing_parts_low: set = None,
+    ensure_font_table_ct: bool = False,
 ) -> bytes:
-    """Strip embedded-font and thumbnail entries from [Content_Types].xml without altering comment/people parts."""
+    """Strip embedded-font, stylesWithEffects, thumbnail, and dangling entries from [Content_Types].xml without altering comment/people parts."""
     _assert_safe_openxml_bytes(ct_bytes)
     ct_root = ET.fromstring(ct_bytes)
     defaults = []
     overrides = []
-    changed = False
+    has_font_table_ov = False
+    changed = not ct_bytes.lstrip().startswith(b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>')
     for ch in list(ct_root):
         loc = _local_name(ch.tag)
         if loc == "Default":
@@ -2209,10 +2376,33 @@ def _patch_content_types_slim_only(
             defaults.append(ch)
         elif loc == "Override":
             pname_low = ch.attrib.get("PartName", "").strip().replace("\\", "/").lower()
-            if pname_low.startswith("/word/fonts/") or pname_low.startswith("/docprops/thumbnail"):
+            if (
+                pname_low.startswith("/word/fonts/")
+                or pname_low.startswith("/docprops/thumbnail")
+                or pname_low == "/word/styleswitheffects.xml"
+            ):
+                changed = True
+                continue
+            if pname_low == "/word/fonttable.xml":
+                if existing_parts_low is not None and "word/fonttable.xml" not in existing_parts_low and not ensure_font_table_ct:
+                    changed = True
+                    continue
+                if has_font_table_ov:
+                    changed = True
+                    continue
+                has_font_table_ov = True
+                ch.set("PartName", "/word/fontTable.xml")
+                ch.set("ContentType", FONT_TABLE_CONTENT_TYPE)
+            elif existing_parts_low is not None and pname_low.lstrip("/") not in existing_parts_low:
                 changed = True
                 continue
             overrides.append(ch)
+    if ensure_font_table_ct and not has_font_table_ov:
+        overrides.append(ET.Element(f"{{{CONTENT_TYPES_URI}}}Override", {
+            "PartName": "/word/fontTable.xml",
+            "ContentType": FONT_TABLE_CONTENT_TYPE,
+        }))
+        changed = True
     if not changed:
         return ct_bytes
     parts = [
@@ -2229,6 +2419,45 @@ def _patch_content_types_slim_only(
     return "".join(parts).encode("utf-8")
 
 
+def serialize_document_xml_with_standard_ns(root: ET.Element, extra_ns_pairs=()) -> bytes:
+    """Serialize word/document.xml guaranteeing complete Office 2016+ root xmlns declarations and valid mc:Ignorable."""
+    merged_ns = []
+    seen_pfx = set()
+    for pfx, uri in list(STANDARD_DOC_ROOT_NS_DECLS) + list(extra_ns_pairs or ()):
+        if pfx and pfx != "xml" and pfx not in seen_pfx:
+            seen_pfx.add(pfx)
+            merged_ns.append((pfx, uri))
+
+    mc_ig_key = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Ignorable"
+    cur_ig = [p for p in (root.attrib.get(mc_ig_key) or "").split() if p in seen_pfx]
+    for std_ig in ("w14", "w15", "wp14"):
+        if std_ig in seen_pfx and std_ig not in cur_ig:
+            cur_ig.append(std_ig)
+    if cur_ig:
+        root.attrib[mc_ig_key] = " ".join(cur_ig)
+    else:
+        root.attrib.pop(mc_ig_key, None)
+
+    with _ET_NS_LOCK:
+        for prefix, uri in merged_ns:
+            ET.register_namespace(prefix, uri)
+        xml_str = ET.tostring(root, encoding="unicode")
+
+    m = re.match(r"<w:document\b[^>]*>", xml_str)
+    if m:
+        cur_open = m.group(0)
+        missing = []
+        for prefix, uri in merged_ns:
+            decl = f'xmlns:{prefix}="{uri}"'
+            if not re.search(r"(?:^|\s)" + re.escape(f"xmlns:{prefix}="), cur_open):
+                missing.append(decl)
+        if missing:
+            patched_open = cur_open[:-1] + " " + " ".join(missing) + ">"
+            xml_str = patched_open + xml_str[m.end():]
+
+    return ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n' + xml_str).encode("utf-8")
+
+
 def slim_docx_file(
     src_docx_path: Path,
     dst_docx_path: Path = None,
@@ -2236,8 +2465,8 @@ def slim_docx_file(
 ) -> Path:
     """
     Losslessly slim a `.docx` file by stripping embedded fonts (`word/fonts/*.odttf`),
-    `docProps/thumbnail.*`, `<w:rsids>`, and forcing `ZIP_DEFLATED`, while keeping
-    `word/document.xml`, `word/comments.xml`, styles, and media 100% intact.
+    `word/stylesWithEffects.xml`, `docProps/thumbnail.*`, `<w:rsids>`, synthesizing missing
+    `word/fontTable.xml`, pruning dangling OPC rels/overrides, and forcing `ZIP_DEFLATED`.
     """
     src_p = Path(src_docx_path).resolve()
     dst_p = Path(dst_docx_path).resolve() if dst_docx_path is not None else src_p
@@ -2247,13 +2476,23 @@ def slim_docx_file(
 
     with zipfile.ZipFile(src_p, "r") as zin:
         _validate_docx_zip(zin)
-        kept_names_low = [
+        kept_names_low = {
             it.filename.replace("\\", "/").lower()
             for it in zin.infolist()
             if not _is_slimmed_bloat_member(it.filename)
-        ]
+        }
+        has_ft_in_src = "word/fonttable.xml" in kept_names_low
+        kept_names_low.add("word/fonttable.xml")
         has_emf = any(n.endswith(".emf") for n in kept_names_low)
         has_wmf = any(n.endswith(".wmf") for n in kept_names_low)
+        keep_people = "word/people.xml" in kept_names_low
+        has_comments = "word/comments.xml" in kept_names_low
+        doc_root_for_ft = None
+        if not has_ft_in_src and "word/document.xml" in kept_names_low:
+            try:
+                doc_root_for_ft = ET.fromstring(zin.read("word/document.xml"))
+            except Exception:
+                doc_root_for_ft = None
 
         with zipfile.ZipFile(tmp_dst, "w", zipfile.ZIP_DEFLATED) as zout:
             for item in zin.infolist():
@@ -2270,10 +2509,31 @@ def slim_docx_file(
                 elif norm_low == "word/settings.xml":
                     data = _slim_settings_xml(data, disable_track_revisions=disable_track_revisions)
                 elif norm_low == "_rels/.rels":
-                    data = _slim_root_rels_xml(data)
+                    data = _slim_root_rels_xml(data, existing_parts_low=kept_names_low)
+                elif norm_low == "word/_rels/document.xml.rels":
+                    data = _patch_document_rels_xml(
+                        data,
+                        ensure_comments_rel=has_comments,
+                        keep_people=keep_people,
+                        existing_parts_low=kept_names_low,
+                        ensure_font_table_rel=True,
+                    )
                 elif norm_low == "[content_types].xml":
-                    data = _patch_content_types_slim_only(data, has_emf_media=has_emf, has_wmf_media=has_wmf)
+                    data = _patch_content_types_slim_only(
+                        data,
+                        has_emf_media=has_emf,
+                        has_wmf_media=has_wmf,
+                        existing_parts_low=kept_names_low,
+                        ensure_font_table_ct=True,
+                    )
                 zout.writestr(_clone_deflated_zipinfo(item), data, compress_type=zipfile.ZIP_DEFLATED)
+
+            if not has_ft_in_src:
+                zout.writestr(
+                    "word/fontTable.xml",
+                    synthesize_font_table_xml(doc_root_for_ft),
+                    compress_type=zipfile.ZIP_DEFLATED,
+                )
 
     if same_file:
         tmp_dst.replace(dst_p)
@@ -2317,7 +2577,7 @@ def save_docx_xml(
     except Exception:
         valid_hl_rids = set()
 
-    decl_pfxs = {pfx for pfx, _ in (ns_pairs or ()) if pfx}
+    decl_pfxs = {pfx for pfx, _ in list(STANDARD_DOC_ROOT_NS_DECLS) + list(ns_pairs or ()) if pfx}
     comments_root = sanitize_document_ooxml(
         root,
         comments_root,
@@ -2326,28 +2586,7 @@ def save_docx_xml(
     )
     has_active_comments = comments_root is not None and len(comments_root.findall(f"{W}comment")) > 0
 
-    with _ET_NS_LOCK:
-        for prefix, uri in ns_pairs:
-            if prefix != "xml":
-                ET.register_namespace(prefix, uri)
-        ET.register_namespace("w", W_URI)
-        ET.register_namespace("r", R_URI)
-        xml_str = ET.tostring(root, encoding="unicode")
-
-    # Re-inject any namespace declarations dropped by ElementTree so mc:Ignorable stays valid in Word
-    m = re.match(r"<w:document\b[^>]*>", xml_str)
-    if m:
-        cur_open = m.group(0)
-        missing = []
-        for prefix, uri in ns_pairs:
-            decl = f'xmlns:{prefix}="{uri}"'
-            if f"xmlns:{prefix}=" not in cur_open:
-                missing.append(decl)
-        if missing:
-            patched_open = cur_open[:-1] + " " + " ".join(missing) + ">"
-            xml_str = patched_open + xml_str[m.end():]
-
-    full_doc_bytes = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n' + xml_str).encode("utf-8")
+    full_doc_bytes = serialize_document_xml_with_standard_ns(root, extra_ns_pairs=ns_pairs)
     comments_bytes = _serialize_comments_xml(comments_root) if has_active_comments else None
 
     # Support saving when src_docx_path == dst_docx_path safely by buffering if needed
@@ -2358,16 +2597,29 @@ def save_docx_xml(
     wrote_comments = False
     wrote_rels = False
     wrote_ct = False
+    wrote_ft = False
 
     with zipfile.ZipFile(src_docx_path, "r") as zin:
         _validate_docx_zip(zin)
         zin_names = {it.filename.replace("\\", "/") for it in zin.infolist()}
         keep_people = has_active_comments and ("word/people.xml" in zin_names)
-        kept_names_low = [
-            n.lower()
-            for n in zin_names
-            if not _is_slimmed_bloat_member(n)
-        ]
+        kept_names_low = set()
+        for n in zin_names:
+            n_low = n.lower()
+            if _is_slimmed_bloat_member(n):
+                continue
+            if n in _STRIPPED_COMMENT_ZIP_NAMES or any(n_low.endswith(sfx) for sfx in _STRIPPED_COMMENT_PART_SUFFIXES):
+                continue
+            if not keep_people and (n in _PEOPLE_ZIP_NAMES or n_low.endswith("/people.xml")):
+                continue
+            if n_low == "word/comments.xml" and not (has_active_comments and comments_bytes is not None):
+                continue
+            kept_names_low.add(n_low)
+        kept_names_low.add("word/document.xml")
+        kept_names_low.add("word/fonttable.xml")
+        if has_active_comments and comments_bytes is not None:
+            kept_names_low.add("word/comments.xml")
+
         has_emf = any(n.endswith(".emf") for n in kept_names_low)
         has_wmf = any(n.endswith(".wmf") for n in kept_names_low)
 
@@ -2392,12 +2644,18 @@ def save_docx_xml(
                     if has_active_comments and comments_bytes is not None:
                         zout.writestr(zi, comments_bytes, compress_type=zipfile.ZIP_DEFLATED)
                         wrote_comments = True
-                elif norm_name == "word/_rels/document.xml.rels":
+                elif norm_low == "word/_rels/document.xml.rels":
                     with zin.open(item, "r") as mfp:
                         raw_rels = mfp.read(MAX_DOCX_MEMBER_BYTES + 1)
                     zout.writestr(
                         zi,
-                        _patch_document_rels_xml(raw_rels, ensure_comments_rel=has_active_comments, keep_people=keep_people),
+                        _patch_document_rels_xml(
+                            raw_rels,
+                            ensure_comments_rel=has_active_comments,
+                            keep_people=keep_people,
+                            existing_parts_low=kept_names_low,
+                            ensure_font_table_rel=True,
+                        ),
                         compress_type=zipfile.ZIP_DEFLATED,
                     )
                     wrote_rels = True
@@ -2412,6 +2670,8 @@ def save_docx_xml(
                             keep_people=keep_people,
                             has_emf_media=has_emf,
                             has_wmf_media=has_wmf,
+                            existing_parts_low=kept_names_low,
+                            ensure_font_table_ct=True,
                         ),
                         compress_type=zipfile.ZIP_DEFLATED,
                     )
@@ -2420,6 +2680,7 @@ def save_docx_xml(
                     with zin.open(item, "r") as mfp:
                         raw_ft = mfp.read(MAX_DOCX_MEMBER_BYTES + 1)
                     zout.writestr(zi, _slim_font_table_xml(raw_ft), compress_type=zipfile.ZIP_DEFLATED)
+                    wrote_ft = True
                 elif norm_low == "word/settings.xml":
                     with zin.open(item, "r") as mfp:
                         raw_st = mfp.read(MAX_DOCX_MEMBER_BYTES + 1)
@@ -2431,7 +2692,11 @@ def save_docx_xml(
                 elif norm_low == "_rels/.rels":
                     with zin.open(item, "r") as mfp:
                         raw_rrels = mfp.read(MAX_DOCX_MEMBER_BYTES + 1)
-                    zout.writestr(zi, _slim_root_rels_xml(raw_rrels), compress_type=zipfile.ZIP_DEFLATED)
+                    zout.writestr(
+                        zi,
+                        _slim_root_rels_xml(raw_rrels, existing_parts_low=kept_names_low),
+                        compress_type=zipfile.ZIP_DEFLATED,
+                    )
                 else:
                     with zin.open(item, "r") as mfp:
                         data = mfp.read(MAX_DOCX_MEMBER_BYTES + 1)
@@ -2439,15 +2704,28 @@ def save_docx_xml(
                         raise ValueError(f"Member {item.filename!r} exceeded actual read byte limit.")
                     zout.writestr(zi, data, compress_type=zipfile.ZIP_DEFLATED)
 
+            if not wrote_ft:
+                zout.writestr(
+                    "word/fontTable.xml",
+                    synthesize_font_table_xml(root),
+                    compress_type=zipfile.ZIP_DEFLATED,
+                )
             if has_active_comments and not wrote_comments and comments_bytes is not None:
-                zout.writestr("word/comments.xml", comments_bytes)
-            if has_active_comments and not wrote_rels:
+                zout.writestr("word/comments.xml", comments_bytes, compress_type=zipfile.ZIP_DEFLATED)
+            if not wrote_rels:
                 empty_rels = f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n<Relationships xmlns="{PKG_REL_URI}"/>'.encode("utf-8")
                 zout.writestr(
                     "word/_rels/document.xml.rels",
-                    _patch_document_rels_xml(empty_rels, ensure_comments_rel=True, keep_people=keep_people),
+                    _patch_document_rels_xml(
+                        empty_rels,
+                        ensure_comments_rel=has_active_comments,
+                        keep_people=keep_people,
+                        existing_parts_low=kept_names_low,
+                        ensure_font_table_rel=True,
+                    ),
+                    compress_type=zipfile.ZIP_DEFLATED,
                 )
-            if has_active_comments and not wrote_ct:
+            if not wrote_ct:
                 empty_ct = (
                     f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n'
                     f'<Types xmlns="{CONTENT_TYPES_URI}">'
@@ -2458,7 +2736,14 @@ def save_docx_xml(
                 ).encode("utf-8")
                 zout.writestr(
                     "[Content_Types].xml",
-                    _patch_content_types_xml(empty_ct, ensure_comments_ct=True, keep_people=keep_people),
+                    _patch_content_types_xml(
+                        empty_ct,
+                        ensure_comments_ct=has_active_comments,
+                        keep_people=keep_people,
+                        existing_parts_low=kept_names_low,
+                        ensure_font_table_ct=True,
+                    ),
+                    compress_type=zipfile.ZIP_DEFLATED,
                 )
 
     if same_file:
@@ -5990,65 +6275,562 @@ def _project_bounded_pct_triple(weights: tuple, bounds: tuple, target_sum: int =
     return (ints[0], ints[1], ints[2])
 
 
-def _estimate_visual_dxa_length(text: str, half_pt_sz: int = 24) -> float:
-    """Estimate unwrapped horizontal paragraph width in twips (dxa) for line-wrap simulation."""
+_LATIN_CHAR_W_GEORGIA_12 = {
+    " ": 60.0, "\u00a0": 60.0, "\t": 180.0,
+    "i": 69.0, "l": 69.0, "j": 70.0, "I": 90.0, "f": 79.0, "t": 83.0, "r": 96.0,
+    "s": 104.0, "c": 109.0, "e": 117.0, "a": 120.0, "o": 128.0, "n": 139.0, "u": 139.0,
+    "h": 139.0, "d": 137.0, "p": 137.0, "b": 135.0, "g": 123.0, "y": 118.0, "v": 118.0,
+    "k": 130.0, "x": 122.0, "z": 108.0, "m": 210.0, "w": 176.0, "q": 136.0,
+    "A": 164.0, "B": 156.0, "C": 158.0, "D": 178.0, "E": 152.0, "F": 144.0, "G": 172.0,
+    "H": 192.0, "J": 126.0, "K": 170.0, "L": 146.0, "M": 218.0, "N": 182.0, "O": 178.0,
+    "P": 146.0, "Q": 178.0, "R": 168.0, "S": 136.0, "T": 152.0, "U": 180.0, "V": 164.0,
+    "W": 236.0, "X": 166.0, "Y": 150.0, "Z": 148.0,
+    ",": 62.0, ".": 62.0, ";": 68.0, ":": 68.0, "!": 78.0, "?": 112.0,
+    "'": 54.0, "\u2019": 58.0, "\u2018": 58.0, '"': 98.0, "\u201c": 106.0, "\u201d": 106.0,
+    "\u00ab": 124.0, "\u00bb": 124.0, "\u201e": 106.0,
+    "-": 92.0, "\u2013": 135.0, "\u2014": 225.0, "(": 86.0, ")": 86.0, "[": 86.0, "]": 86.0, "/": 108.0,
+}
+
+_CJK_NO_START_CHARS = frozenset("，。、；：？！）》】」』”’〉》.,;:?!)]}…—")
+_CJK_NO_END_CHARS = frozenset("（《【「『“‘〈([")
+_INDIC_VIRAMAS = frozenset({
+    0x094D, 0x09CD, 0x0A4D, 0x0ACD, 0x0B4D, 0x0BCD, 0x0C4D, 0x0CCD, 0x0D4D,
+})
+_CYRILLIC_WIDE_LOWER = frozenset("жмфшщыюЖМФШЩЫЮ")
+
+
+def _is_cjk_fullwidth_cp(cp: int) -> bool:
+    return (
+        0x4E00 <= cp <= 0x9FFF
+        or 0x3400 <= cp <= 0x4DBF
+        or 0x3000 <= cp <= 0x303F
+        or 0xFF00 <= cp <= 0xFFEF
+        or 0x3040 <= cp <= 0x30FF
+    )
+
+
+def _char_advance_dxa(
+    ch: str,
+    prev_cp: int = 0,
+    font_lower: str = "",
+    sz_scale: float = 1.0,
+    is_bold: bool = False,
+) -> float:
+    """TrueType-calibrated horizontal glyph advance in twips (dxa) at `sz_scale = half_pt / 24.0`."""
+    cp = ord(ch)
+    # Stacked subscript consonants after Myanmar Virama (U+1039) or Khmer Coeng (U+17D2) occupy 0 extra width
+    if prev_cp in (0x1039, 0x17D2):
+        return 0.0
+    cat = unicodedata.category(ch)
+    if cat in ("Mn", "Me", "Cf") or cp in (0x200B, 0x200C, 0x200D, 0xFEFF):
+        return 0.0
+
+    is_cjk_font = any(k in font_lower for k in ("宋", "simsun", "黑", "hei", "楷", "kai", "ming", "pingfang"))
+    if _is_cjk_fullwidth_cp(cp) or (is_cjk_font and ch in "\u201c\u201d\u2018\u2019\u2014\u2026"):
+        return 240.0 * sz_scale
+    if 0xAC00 <= cp <= 0xD7AF:  # Korean Hangul syllables (Malgun Gothic)
+        return 216.0 * sz_scale
+
+    bold_mul = 1.045 if is_bold else 1.0
+    conjunct_mul = 0.55 if prev_cp in _INDIC_VIRAMAS else 1.0
+
+    if 0x1000 <= cp <= 0x109F:  # Myanmar (Myanmar Text vs Pyidaungsu)
+        scale_my = 0.80 if "pyidaungsu" in font_lower else 1.0
+        if cp == 0x103C:  # Medial Ra wraps around base consonant
+            w = 180.0
+        elif cat == "Mc":  # 102B, 102C, 1031, 1038, 103B
+            w = 116.0
+        elif cp in (0x1000, 0x100A, 0x1010, 0x1018, 0x101C, 0x101E, 0x1021):  # wide 2-loop consonants
+            w = 210.0
+        else:
+            w = 158.0
+        return w * scale_my * sz_scale * bold_mul
+
+    if 0x0E00 <= cp <= 0x0E7F:  # Thai (Angsana New condensed vs standard Thai)
+        w_th = 90.0 if ("angsana" in font_lower or not font_lower) else 118.0
+        return w_th * sz_scale * bold_mul
+
+    if 0x0E80 <= cp <= 0x0EFF:  # Lao (DokChampa)
+        return 106.0 * sz_scale * bold_mul
+
+    if 0x1780 <= cp <= 0x17FF:  # Khmer (Leelawadee UI)
+        return (94.0 if cat == "Mc" else 165.0) * sz_scale * bold_mul
+
+    if 0x0900 <= cp <= 0x0DFF:  # Devanagari & Indic scripts (Mangal)
+        return (56.0 if cat == "Mc" else 114.0 * conjunct_mul) * sz_scale * bold_mul
+
+    if 0x0600 <= cp <= 0x06FF or 0x0750 <= cp <= 0x077F or 0xFB50 <= cp <= 0xFDFF or 0xFE70 <= cp <= 0xFEFF:  # Arabic
+        return (60.0 if ch.isspace() else 74.0) * sz_scale * bold_mul
+
+    if 0x0590 <= cp <= 0x05FF:  # Hebrew (FrankRuehl)
+        return 104.0 * sz_scale * bold_mul
+
+    if 0x10A0 <= cp <= 0x10FF:  # Georgian (Sylfaen)
+        return 152.0 * sz_scale * bold_mul
+
+    if 0x0530 <= cp <= 0x058F:  # Armenian (Noto Sans Armenian)
+        return 132.0 * sz_scale * bold_mul
+
+    font_factor = 0.92 if "times" in font_lower else (0.98 if "arial" in font_lower else 1.0)
+
+    if 0x0400 <= cp <= 0x04FF:  # Cyrillic
+        if ch in _CYRILLIC_WIDE_LOWER:
+            w_cyr = 182.0 if ch.isupper() else 172.0
+        elif ch.isupper():
+            w_cyr = 162.0
+        else:
+            w_cyr = 132.0
+        return w_cyr * font_factor * sz_scale * bold_mul
+
+    if 0x0370 <= cp <= 0x03FF or 0x1F00 <= cp <= 0x1FFF:  # Greek
+        w_gr = 160.0 if ch.isupper() else 130.0
+        return w_gr * font_factor * sz_scale * bold_mul
+
+    if ch in _LATIN_CHAR_W_GEORGIA_12:
+        return _LATIN_CHAR_W_GEORGIA_12[ch] * font_factor * sz_scale * bold_mul
+    if ch.isupper():
+        return 162.0 * font_factor * sz_scale * bold_mul
+    if ch.isdigit():
+        return 126.0 * font_factor * sz_scale * bold_mul
+    if ch.isspace():
+        return 60.0 * font_factor * sz_scale
+    return 122.0 * font_factor * sz_scale * bold_mul
+
+
+def _estimate_visual_dxa_length(text: str, half_pt_sz: int = 24, font_name: str = "") -> float:
+    """Estimate unwrapped horizontal paragraph width in twips (dxa)."""
     if not text:
         return 0.0
     s = _WS_COLLAPSE_RE.sub(" ", text).strip()
     if not s:
         return 0.0
-    sz_scale = max(16, int(half_pt_sz or 24)) / 24.0
+    sz_scale = max(14, int(half_pt_sz or 24)) / 24.0
+    f_low = (font_name or "").strip().lower()
     total = 0.0
-    se_asian_chars = 0
-    latin_chars = 0
-    non_ws_chars = 0
+    prev_cp = 0
     for ch in s:
-        if ch.isspace():
-            total += 65.0 * sz_scale
-            continue
-        cp = ord(ch)
-        if unicodedata.combining(ch) or unicodedata.category(ch) == "Mn" or cp in (0x200B, 0x200C, 0x200D, 0xFEFF):
-            continue
-        non_ws_chars += 1
-        if (
-            0x4E00 <= cp <= 0x9FFF
-            or 0x3400 <= cp <= 0x4DBF
-            or 0x3040 <= cp <= 0x30FF
-            or 0x3000 <= cp <= 0x303F
-            or 0xFF00 <= cp <= 0xFFEF
-            or 0xAC00 <= cp <= 0xD7AF
-        ):
-            total += 240.0 * sz_scale
-        elif 0x1780 <= cp <= 0x17FF:  # Khmer
-            total += 168.0 * sz_scale
-            se_asian_chars += 1
-        elif 0x0E80 <= cp <= 0x0EFF:  # Lao
-            total += 162.0 * sz_scale
-            se_asian_chars += 1
-        elif 0x1000 <= cp <= 0x109F:  # Myanmar
-            total += 155.0 * sz_scale
-            se_asian_chars += 1
-        elif 0x0E00 <= cp <= 0x0E7F:  # Thai (Angsana New condensed)
-            total += 112.0 * sz_scale
-            se_asian_chars += 1
-        elif 0x0900 <= cp <= 0x0DFF:  # Indic scripts
-            total += 145.0 * sz_scale
-            latin_chars += 1
-        elif ch.isupper():
-            total += 152.0 * sz_scale
-            latin_chars += 1
-        else:
-            total += 122.0 * sz_scale
-            latin_chars += 1
-
-    if non_ws_chars > 0:
-        if se_asian_chars > non_ws_chars * 0.35:
-            total *= 1.22
-        elif latin_chars > non_ws_chars * 0.35:
-            total *= 1.11
-        else:
-            total *= 1.03
+        total += _char_advance_dxa(ch, prev_cp=prev_cp, font_lower=f_low, sz_scale=sz_scale, is_bold=False)
+        prev_cp = ord(ch)
     return total
+
+
+def _tokenize_chars_for_wrap(chars_with_w: list, justified: bool = False) -> list:
+    """
+    Convert `[(ch, advance_dxa), ...]` into breakable visual tokens `[(token_dxa, space_after_dxa), ...]`:
+      - CJK characters break individually with Kinsoku opening/closing punctuation attached;
+      - Space-delimited scripts (Latin, Cyrillic, Greek, Myanmar, Korean, Arabic, etc.) break at spaces
+        and post-hyphen/dash/section-mark boundaries;
+      - Unspaced Thai/Lao/Khmer clauses break every ~5 base characters to model Word's dictionary breaker.
+    """
+    tokens = []
+    n = len(chars_with_w)
+    i = 0
+    # In `<w:jc w:val="both"/>` justified alignment, Word slightly tightens inter-word spaces to fit close words
+    sp_justify_mul = 0.90 if justified else 1.0
+    tok_justify_mul = 0.985 if justified else 1.0
+
+    while i < n:
+        ch, w = chars_with_w[i]
+        if ch in (" ", "\t", "\u00a0"):
+            if tokens:
+                tw, sw = tokens[-1]
+                tokens[-1] = (tw, sw + w * sp_justify_mul)
+            i += 1
+            continue
+
+        cp = ord(ch)
+        is_cjk = _is_cjk_fullwidth_cp(cp) or ch in _CJK_NO_START_CHARS or ch in _CJK_NO_END_CHARS
+        if is_cjk:
+            tok_w = w
+            i += 1
+            while ch in _CJK_NO_END_CHARS and i < n:
+                ch, nw = chars_with_w[i]
+                tok_w += nw
+                i += 1
+            while i < n and chars_with_w[i][0] in _CJK_NO_START_CHARS:
+                tok_w += chars_with_w[i][1]
+                i += 1
+            tokens.append((tok_w, 0.0))
+            continue
+
+        tok_w = 0.0
+        unspaced_se_cnt = 0
+        has_myanmar = False
+        while i < n:
+            c_cur, w_cur = chars_with_w[i]
+            if c_cur in (" ", "\t", "\u00a0"):
+                break
+            cp_cur = ord(c_cur)
+            if _is_cjk_fullwidth_cp(cp_cur):
+                break
+            if 0x1000 <= cp_cur <= 0x109F:
+                has_myanmar = True
+            tok_w += w_cur
+            i += 1
+            if c_cur in ("-", "\u2014", "\u2013", "/", "\u104a", "\u104b", "\u200b"):
+                break
+            if (0x0E00 <= cp_cur <= 0x0EFF or 0x1780 <= cp_cur <= 0x17FF) and w_cur > 0:
+                unspaced_se_cnt += 1
+                if unspaced_se_cnt >= 5 and i < n and chars_with_w[i][1] > 0:
+                    break
+
+        sp_after = 0.0
+        while i < n and chars_with_w[i][0] in (" ", "\t", "\u00a0"):
+            sp_after += chars_with_w[i][1]
+            i += 1
+
+        eff_tok_mul = 1.0 if has_myanmar else tok_justify_mul
+        eff_sp_mul = 1.0 if has_myanmar else sp_justify_mul
+        tokens.append((tok_w * eff_tok_mul, sp_after * eff_sp_mul))
+
+    return tokens
+
+
+def _simulate_para_lines_from_tokens(
+    tokens: list,
+    usable_dxa: float,
+    first_indent_dxa: float = 0.0,
+    left_right_indent_dxa: float = 0.0,
+) -> int:
+    """Simulate greedy line-wrapping of `tokens` inside `usable_dxa`, returning exact wrapped line count."""
+    eff_u = max(480.0, usable_dxa - max(0.0, left_right_indent_dxa))
+    if not tokens:
+        return 1
+    lines = 1
+    cur_x = max(0.0, min(first_indent_dxa, eff_u * 0.65))
+    line_min = cur_x
+    for tw, sw in tokens:
+        if cur_x > line_min and cur_x + tw > eff_u:
+            lines += 1
+            cur_x = 0.0
+            line_min = 0.0
+        while cur_x + tw > eff_u and eff_u > 240.0:
+            step = max(240.0, eff_u - cur_x)
+            tw -= step
+            lines += 1
+            cur_x = 0.0
+            line_min = 0.0
+        cur_x += tw + sw
+    return lines
+
+
+def _detect_col_dominant_font_name(rows_list: list, col_idx: int, default_font: str = "") -> str:
+    counts = {}
+    for tr in rows_list[:25]:
+        tcs = tr.findall(f"{W}tc")
+        if len(tcs) <= col_idx:
+            continue
+        for rf in tcs[col_idx].findall(f".//{W}rFonts"):
+            fn = (
+                rf.attrib.get(f"{W}ascii")
+                or rf.attrib.get(f"{W}cs")
+                or rf.attrib.get(f"{W}eastAsia")
+                or rf.attrib.get(f"{W}hAnsi")
+                or ""
+            ).strip()
+            if fn:
+                counts[fn] = counts.get(fn, 0) + 1
+    if not counts:
+        return default_font
+    return max(counts.items(), key=lambda kv: kv[1])[0]
+
+
+def _extract_table_cell_padding_dxa(tbl: ET.Element) -> int:
+    """Read horizontal cell padding (`left + right` in dxa) from `<w:tblCellMar>`, defaulting to Word's 216 dxa."""
+    tblPr = tbl.find(f"{W}tblPr")
+    if tblPr is not None:
+        cm = tblPr.find(f"{W}tblCellMar")
+        if cm is not None:
+            left_el = cm.find(f"{W}left")
+            if left_el is None:
+                left_el = cm.find(f"{W}start")
+            right_el = cm.find(f"{W}right")
+            if right_el is None:
+                right_el = cm.find(f"{W}end")
+            try:
+                lw = int(float(left_el.attrib.get(f"{W}w", "108"))) if left_el is not None else 108
+                rw = int(float(right_el.attrib.get(f"{W}w", "108"))) if right_el is not None else 108
+                if 0 <= lw + rw <= 1200:
+                    return lw + rw
+            except ValueError:
+                pass
+    return 216
+
+
+def _extract_cell_wrap_paragraphs(
+    tc: ET.Element,
+    default_half_pt_sz: int = 24,
+    default_font: str = "",
+    default_line_dxa: int = 400,
+    include_deletions: bool = True,
+) -> tuple:
+    """
+    Extract pre-tokenized paragraph models for `tc`:
+      returns `(para_models, has_nonempty_text)` where each item in `para_models` is
+      `(tokens, first_indent_dxa, lr_indent_dxa, line_dxa, extra_space_dxa)`.
+    """
+    para_models = []
+    has_any = False
+    allowed_text_tags = ("t", "delText") if include_deletions else ("t",)
+
+    for p in tc.findall(f"{W}p"):
+        pPr = p.find(f"{W}pPr")
+        fl_ind = 0.0
+        lr_ind = 0.0
+        justified = False
+        p_half_pt = default_half_pt_sz
+        p_font = default_font
+        line_dxa = default_line_dxa
+        extra_sp_dxa = 0.0
+
+        if pPr is not None:
+            ind = pPr.find(f"{W}ind")
+            if ind is not None:
+                try:
+                    fl_raw = float(ind.attrib.get(f"{W}firstLine", "0") or 0)
+                    hang_raw = float(ind.attrib.get(f"{W}hanging", "0") or 0)
+                    if fl_raw > 0 and hang_raw == 0:
+                        fl_ind = min(1440.0, fl_raw)
+                    l_raw = float(ind.attrib.get(f"{W}left", ind.attrib.get(f"{W}start", "0")) or 0)
+                    r_raw = float(ind.attrib.get(f"{W}right", ind.attrib.get(f"{W}end", "0")) or 0)
+                    lr_ind = max(0.0, min(1440.0, l_raw + r_raw))
+                except ValueError:
+                    pass
+            jc = pPr.find(f"{W}jc")
+            if jc is not None and jc.attrib.get(f"{W}val", "") in ("both", "distribute"):
+                justified = True
+            sp = pPr.find(f"{W}spacing")
+            if sp is not None:
+                try:
+                    ln_val = int(float(sp.attrib.get(f"{W}line", "0") or 0))
+                    if 180 <= ln_val <= 960:
+                        line_dxa = ln_val
+                    bef = float(sp.attrib.get(f"{W}before", "0") or 0)
+                    aft = float(sp.attrib.get(f"{W}after", "0") or 0)
+                    extra_sp_dxa = max(0.0, min(720.0, bef + aft))
+                except ValueError:
+                    pass
+            p_rPr = pPr.find(f"{W}rPr")
+            if p_rPr is not None:
+                p_sz_el = p_rPr.find(f"{W}sz")
+                if p_sz_el is not None:
+                    try:
+                        v = int(p_sz_el.attrib.get(f"{W}val", "0"))
+                        if 14 <= v <= 60:
+                            p_half_pt = v
+                    except ValueError:
+                        pass
+                p_rf = p_rPr.find(f"{W}rFonts")
+                if p_rf is not None:
+                    cand_f = (
+                        p_rf.attrib.get(f"{W}ascii")
+                        or p_rf.attrib.get(f"{W}cs")
+                        or p_rf.attrib.get(f"{W}eastAsia")
+                        or ""
+                    ).strip()
+                    if cand_f:
+                        p_font = cand_f
+
+        seg_chars = []
+        cur_fl = fl_ind
+        prev_cp = 0
+
+        # Iterate runs (including inside <w:ins>, <w:del>, <w:hyperlink>, <w:sdtContent>) in document order
+        for el in p.iter():
+            ln = _local_name(el.tag)
+            if ln == "r":
+                rPr = el.find(f"{W}rPr")
+                r_sz = p_half_pt
+                r_bold = False
+                r_font = p_font
+                if rPr is not None:
+                    sz_el = rPr.find(f"{W}sz")
+                    if sz_el is not None:
+                        try:
+                            sv = int(sz_el.attrib.get(f"{W}val", "0"))
+                            if 14 <= sv <= 60:
+                                r_sz = sv
+                        except ValueError:
+                            pass
+                    b_el = rPr.find(f"{W}b")
+                    if b_el is not None and b_el.attrib.get(f"{W}val", "true").lower() not in ("0", "false", "off"):
+                        r_bold = True
+                    rf_el = rPr.find(f"{W}rFonts")
+                    if rf_el is not None:
+                        cand_rf = (
+                            rf_el.attrib.get(f"{W}ascii")
+                            or rf_el.attrib.get(f"{W}cs")
+                            or rf_el.attrib.get(f"{W}eastAsia")
+                            or rf_el.attrib.get(f"{W}hAnsi")
+                            or ""
+                        ).strip()
+                        if cand_rf:
+                            r_font = cand_rf
+                sz_scale = max(14, r_sz) / 24.0
+                f_low = r_font.lower()
+                for ch_el in el:
+                    ch_ln = _local_name(ch_el.tag)
+                    if ch_ln in allowed_text_tags and ch_el.text:
+                        for ch in ch_el.text:
+                            if ch == "\r":
+                                continue
+                            if ch == "\n":
+                                toks = _tokenize_chars_for_wrap(seg_chars, justified=justified)
+                                if toks:
+                                    has_any = True
+                                para_models.append((toks, cur_fl, lr_ind, line_dxa, 0.0))
+                                seg_chars = []
+                                cur_fl = 0.0
+                                prev_cp = 0
+                                continue
+                            adv = _char_advance_dxa(ch, prev_cp=prev_cp, font_lower=f_low, sz_scale=sz_scale, is_bold=r_bold)
+                            seg_chars.append((ch, adv))
+                            prev_cp = ord(ch)
+                    elif ch_ln in ("br", "cr"):
+                        if ch_el.attrib.get(f"{W}type", "textWrapping") in ("page", "column"):
+                            continue
+                        toks = _tokenize_chars_for_wrap(seg_chars, justified=justified)
+                        if toks:
+                            has_any = True
+                        para_models.append((toks, cur_fl, lr_ind, line_dxa, 0.0))
+                        seg_chars = []
+                        cur_fl = 0.0
+                        prev_cp = 0
+
+        toks = _tokenize_chars_for_wrap(seg_chars, justified=justified)
+        if toks:
+            has_any = True
+        para_models.append((toks, cur_fl, lr_ind, line_dxa, extra_sp_dxa))
+
+    return para_models, has_any
+
+
+def solve_equal_height_three_col_widths(
+    row_models: list,
+    total_w: int,
+    cell_pad_dxa: int = 216,
+    col0_char_dxa: float = 240.0,
+) -> tuple:
+    """
+    Solve for `(w0, w1, w2)` in `dxa` summing to `total_w` using discrete token-wrap simulation
+    and CJK integer-character grid alignment so all 3 columns render with matched vertical height.
+    """
+    if not row_models:
+        w0 = int(round(total_w * 0.24))
+        w1 = int(round(total_w * 0.36))
+        return (w0, w1, total_w - w0 - w1)
+
+    min_w0, max_w0 = int(round(total_w * 0.16)), int(round(total_w * 0.38))
+    min_w1, max_w1 = int(round(total_w * 0.20)), int(round(total_w * 0.48))
+    min_w2, max_w2 = int(round(total_w * 0.22)), int(round(total_w * 0.62))
+    cjk_step = max(180.0, float(col0_char_dxa or 240.0))
+
+    def _eval(w0: int, w1: int) -> float:
+        w2 = total_w - w0 - w1
+        u0 = max(960.0, float(w0 - cell_pad_dxa))
+        u1 = max(1200.0, float(w1 - cell_pad_dxa))
+        u2 = max(1300.0, float(w2 - cell_pad_dxa))
+        us = (u0, u1, u2)
+
+        row_loss = 0.0
+        col_totals = [0.0, 0.0, 0.0]
+        for r_cols in row_models:
+            hs = [0.0, 0.0, 0.0]
+            for ci in range(3):
+                uc = us[ci]
+                h_c = 0.0
+                for toks, fl_ind, lr_ind, l_dxa, ex_sp in r_cols[ci]:
+                    n_lines = _simulate_para_lines_from_tokens(toks, uc, fl_ind, lr_ind)
+                    h_c += n_lines * l_dxa + ex_sp
+                hs[ci] = h_c
+                col_totals[ci] += h_c
+            gap_all = max(hs) - min(hs)
+            gap_12 = abs(hs[1] - hs[2])
+            row_loss += gap_all * gap_all + 0.30 * (gap_12 * gap_12)
+
+        n_rows = max(1, len(row_models))
+        tot_gap_all = max(col_totals) - min(col_totals)
+        tot_gap_12 = abs(col_totals[1] - col_totals[2])
+        cum_loss = (tot_gap_all * tot_gap_all + 0.35 * (tot_gap_12 * tot_gap_12)) / n_rows
+
+        # Tie-breaker: avoid wasting dead fractional CJK margin in Column 1 (snap u0 just above N * cjk_step)
+        cjk_rem = (u0 - 12.0) % cjk_step
+        cjk_slack_penalty = 0.02 * (cjk_rem * cjk_rem)
+        return row_loss + 0.45 * cum_loss + cjk_slack_penalty
+
+    # Build coarse w0 candidates including exact CJK integer character widths (8..24 chars/line)
+    w0_cands_set = {int(round(total_w * pct / 100.0)) for pct in range(16, 39)}
+    for n_chars in range(7, 26):
+        cand_exact = int(round(n_chars * cjk_step + cell_pad_dxa + 16.0))
+        if min_w0 <= cand_exact <= max_w0:
+            w0_cands_set.add(cand_exact)
+    w0_cands = sorted(w0_cands_set)
+    w1_step_coarse = max(120, int(round(total_w * 0.015)))
+
+    best_w0 = int(round(total_w * 0.24))
+    best_w1 = int(round(total_w * 0.35))
+    best_score = float("inf")
+
+    for w0 in w0_cands:
+        for w1 in range(min_w1, max_w1 + 1, w1_step_coarse):
+            w2 = total_w - w0 - w1
+            if w2 < min_w2 or w2 > max_w2:
+                continue
+            sc = _eval(w0, w1)
+            if sc < best_score:
+                best_score = sc
+                best_w0, best_w1 = w0, w1
+
+    # Fine local refinement around best (w0, w1) with 20 dxa (~0.35mm) precision
+    fine_w0 = sorted(
+        {
+            w
+            for w in (
+                [best_w0 + d for d in range(-260, 261, 25)]
+                + [
+                    int(round(n_c * cjk_step + cell_pad_dxa + 16.0))
+                    for n_c in range(7, 26)
+                    if abs(n_c * cjk_step + cell_pad_dxa + 16.0 - best_w0) <= 320
+                ]
+            )
+            if min_w0 <= w <= max_w0
+        }
+    )
+    for w0 in fine_w0:
+        for w1 in range(max(min_w1, best_w1 - 320), min(max_w1, best_w1 + 320) + 1, 20):
+            w2 = total_w - w0 - w1
+            if w2 < min_w2 or w2 > max_w2:
+                continue
+            sc = _eval(w0, w1)
+            if sc < best_score:
+                best_score = sc
+                best_w0, best_w1 = w0, w1
+
+    return (best_w0, best_w1, total_w - best_w0 - best_w1)
+
+
+def _normalize_body_row_valign_top(tr: ET.Element, tcs: list) -> None:
+    """Ensure multi-line body content rows use top vertical alignment so first lines align across columns."""
+    total_chars = 0
+    total_paras = 0
+    for tc in tcs:
+        ps = tc.findall(f"{W}p")
+        total_paras += len(ps)
+        for t_el in tc.iter(f"{W}t"):
+            if t_el.text:
+                total_chars += len(t_el.text)
+                if total_chars > 100:
+                    break
+        if total_chars > 100:
+            break
+    if total_chars <= 100 and total_paras <= len(tcs):
+        return
+    for tc in tcs:
+        tcPr = tc.find(f"{W}tcPr")
+        if tcPr is not None:
+            va = tcPr.find(f"{W}vAlign")
+            if va is not None and va.attrib.get(f"{W}val", "").lower() in ("center", "bottom"):
+                va.attrib[f"{W}val"] = "top"
 
 
 def _detect_col_dominant_half_pt_sz(rows_3: list, col_idx: int, default_sz: int = 24) -> int:
@@ -6182,6 +6964,7 @@ def balance_trilingual_table_widths(root: ET.Element) -> int:
 
     for tbl in root.findall(f".//{W}tbl"):
         trs = tbl.findall(f"{W}tr")
+        cell_pad_dxa = _extract_table_cell_padding_dxa(tbl)
         rows_3 = [tr for tr in trs if len(tr.findall(f"{W}tc")) == 3]
         if not rows_3:
             rows_2 = [tr for tr in trs if len(tr.findall(f"{W}tc")) == 2]
@@ -6189,33 +6972,49 @@ def balance_trilingual_table_widths(root: ET.Element) -> int:
                 continue
             sz0 = _detect_col_dominant_half_pt_sz(rows_2, 0, default_sz=24)
             sz1 = _detect_col_dominant_half_pt_sz(rows_2, 1, default_sz=24)
-            row_para_2 = []
+            f0 = _detect_col_dominant_font_name(rows_2, 0, default_font="宋体")
+            f1 = _detect_col_dominant_font_name(rows_2, 1, default_font="Malgun Gothic")
+            row_models_2 = []
             for tr in rows_2:
                 _strip_stray_grid_spans_on_row(tr)
                 tcs = tr.findall(f"{W}tc")
+                _normalize_body_row_valign_top(tr, tcs)
                 if get_cell_plain_text(tcs[1]).strip() == SKIPPED_ROW_MARKER:
                     continue
-                p0 = [_estimate_visual_dxa_length(_get_visible_para_text_for_wrap(p), half_pt_sz=sz0) for p in tcs[0].findall(f"{W}p")]
-                p1 = [_estimate_visual_dxa_length(_get_visible_para_text_for_wrap(p), half_pt_sz=sz1) for p in tcs[1].findall(f"{W}p")]
-                if any(x > 1.0 for x in p0) or any(x > 1.0 for x in p1):
-                    row_para_2.append((p0, p1))
-            best_r0 = 0.375
-            if row_para_2:
+                pm0, ok0 = _extract_cell_wrap_paragraphs(tcs[0], default_half_pt_sz=sz0, default_font=f0)
+                pm1, ok1 = _extract_cell_wrap_paragraphs(tcs[1], default_half_pt_sz=sz1, default_font=f1)
+                if ok0 or ok1:
+                    row_models_2.append((pm0, pm1))
+            best_w0_2 = int(round(printable_dxa * 0.375))
+            if row_models_2:
+                cjk_step_2 = 240.0 * (max(14, sz0) / 24.0)
+                min_2 = int(round(printable_dxa * 0.30))
+                max_2 = int(round(printable_dxa * 0.50))
+                cands_2 = sorted(
+                    {int(round(printable_dxa * p / 100.0)) for p in range(30, 51)}
+                    | {
+                        int(round(nc * cjk_step_2 + cell_pad_dxa + 16.0))
+                        for nc in range(12, 32)
+                        if min_2 <= nc * cjk_step_2 + cell_pad_dxa + 16.0 <= max_2
+                    }
+                )
                 best_sc2 = float("inf")
-                for i0 in range(32, 49):
-                    r0 = i0 / 100.0
-                    u0 = max(2000.0, printable_dxa * r0 - 216.0)
-                    u1 = max(2400.0, printable_dxa * (1.0 - r0) - 216.0)
+                for w0_cand in cands_2:
+                    u0 = max(1800.0, float(w0_cand - cell_pad_dxa))
+                    u1 = max(2200.0, float(printable_dxa - w0_cand - cell_pad_dxa))
                     sc2 = 0.0
-                    for p0, p1 in row_para_2:
-                        l0 = sum(1 if x <= 1.0 else max(1, int((x + u0 - 1.0) // u0)) for x in p0)
-                        l1 = sum(1 if x <= 1.0 else max(1, int((x + u1 - 1.0) // u1)) for x in p1)
-                        sc2 += (l0 - l1) * (l0 - l1)
+                    tot0, tot1 = 0.0, 0.0
+                    for pm0, pm1 in row_models_2:
+                        h0 = sum(_simulate_para_lines_from_tokens(t, u0, fl, lr) * ld + ex for t, fl, lr, ld, ex in pm0)
+                        h1 = sum(_simulate_para_lines_from_tokens(t, u1, fl, lr) * ld + ex for t, fl, lr, ld, ex in pm1)
+                        sc2 += (h0 - h1) * (h0 - h1)
+                        tot0 += h0
+                        tot1 += h1
+                    sc2 += 0.45 * ((tot0 - tot1) * (tot0 - tot1)) / max(1, len(row_models_2))
                     if sc2 < best_sc2:
                         best_sc2 = sc2
-                        best_r0 = r0
-            w0_2 = int(round(printable_dxa * best_r0))
-            dxa_widths_2 = (w0_2, printable_dxa - w0_2)
+                        best_w0_2 = w0_cand
+            dxa_widths_2 = (best_w0_2, printable_dxa - best_w0_2)
             tblPr = tbl.find(f"{W}tblPr")
             if tblPr is None:
                 tblPr = ET.Element(f"{W}tblPr")
@@ -6253,27 +7052,42 @@ def balance_trilingual_table_widths(root: ET.Element) -> int:
         sz1 = _detect_col_dominant_half_pt_sz(rows_3, 1, default_sz=24)
         sz2 = _detect_col_dominant_half_pt_sz(rows_3, 2, default_sz=24)
         col_szs = (sz0, sz1, sz2)
-        line_dxas = (400, 400, 400)
+        col_fonts = (
+            _detect_col_dominant_font_name(rows_3, 0, default_font="宋体"),
+            _detect_col_dominant_font_name(rows_3, 1, default_font="Georgia"),
+            _detect_col_dominant_font_name(rows_3, 2, default_font=""),
+        )
 
-        row_para_dxa = []
+        row_models_3 = []
         for tr in rows_3:
             _strip_stray_grid_spans_on_row(tr)
             tcs = tr.findall(f"{W}tc")
+            _normalize_body_row_valign_top(tr, tcs)
             c3_plain = get_cell_plain_text(tcs[2]).strip()
             if c3_plain == SKIPPED_ROW_MARKER:
                 continue
-            p_lists = [[], [], []]
-            has_any = False
+            r_cols = []
+            row_has_any = False
             for c_i in range(3):
-                for p in tcs[c_i].findall(f"{W}p"):
-                    ptxt = _get_visible_para_text_for_wrap(p)
-                    if ptxt.strip():
-                        has_any = True
-                    p_lists[c_i].append(_estimate_visual_dxa_length(ptxt, half_pt_sz=col_szs[c_i]))
-            if has_any:
-                row_para_dxa.append((p_lists[0], p_lists[1], p_lists[2]))
+                pm_c, ok_c = _extract_cell_wrap_paragraphs(
+                    tcs[c_i],
+                    default_half_pt_sz=col_szs[c_i],
+                    default_font=col_fonts[c_i],
+                    default_line_dxa=400,
+                    include_deletions=True,
+                )
+                if ok_c:
+                    row_has_any = True
+                r_cols.append(pm_c)
+            if row_has_any:
+                row_models_3.append((r_cols[0], r_cols[1], r_cols[2]))
 
-        dxa_widths = _solve_equal_height_widths_dxa(row_para_dxa, line_dxas, printable_dxa)
+        dxa_widths = solve_equal_height_three_col_widths(
+            row_models_3,
+            total_w=printable_dxa,
+            cell_pad_dxa=cell_pad_dxa,
+            col0_char_dxa=240.0 * (max(14, sz0) / 24.0),
+        )
 
         tblPr = tbl.find(f"{W}tblPr")
         if tblPr is None:
