@@ -27,6 +27,7 @@ import copy
 from datetime import datetime
 import difflib
 from html import escape as xml_escape
+import json
 import os
 from pathlib import Path
 import re
@@ -56,6 +57,13 @@ _ensure_skill_scripts()
 import docx_xml_utils  # noqa: E402
 from library_index import normalize_cn, normalize_cn_loose  # noqa: E402
 
+try:
+    from ai_client import ApiKeyPool, call_gemini_json, format_friendly_api_error
+except ImportError:
+    ApiKeyPool = None  # type: ignore
+    call_gemini_json = None  # type: ignore
+    format_friendly_api_error = None  # type: ignore
+
 W = docx_xml_utils.W
 W_URI = docx_xml_utils.W_URI
 R_URI = docx_xml_utils.R_URI
@@ -77,12 +85,30 @@ _TRAILING_DATE_TAG_RE = re.compile(
     r"(?:[\s_]*(?:（[^）]{1,18}）|\([^)]{1,18}\)|【[^】]{1,24}】|\[[^\]]{1,24}\]|(?:19|20)\d{6}))+[\s_]*$"
 )
 _LANG_FILE_PREFIX_RE = re.compile(r"^(?:中英[^\W\d_]{0,4}|[A-Z]{2,4})[\s_]+")
-_PUNCT_BRIDGE_ONLY_RE = re.compile(r"^[\s\u3000，,。；;：:？！?!、—–\-…·]+$")
+_PUNCT_BRIDGE_ONLY_RE = re.compile(
+    r"^(?:[\s\u3000，,。；;：:？！?!、—–\-…·]+|（或作[：:][^）]{1,16}）|\(or\s+[^)]{1,24}\))+$",
+    re.IGNORECASE,
+)
 _QUOTE_BOUNDARY_SPLIT_RE = re.compile(r'[”"』」]\s*(?:《[^》]*》|\([^)]*\)|（[^）]*）)?\s*[“"『「]')
 _OUTER_QUOTES_CHARS = "“”\"'‘’「」『』«»"
 _CITATION_BOOK_RE = re.compile(r"《([^》]{2,100})》")
 _EN_CITATION_PAREN_RE = re.compile(r"\((?:The\s+Word|Vol\.)[^)]{3,160}\)", re.IGNORECASE)
+_BIBLE_REF_CN_RE = re.compile(
+    r"[（\(]\s*((?:马太福音|马可福音|路加福音|约翰福音|使徒行传|罗马书|哥林多[前后]书|启示录|创世记|出埃及记|诗篇|箴言|约伯记|"
+    r"太|可|路|约[一二三]?|徒|罗|林[前后]|加|弗|腓|西|帖[前后]|提[前后]|多|门|来|雅|彼[前后]|犹|启|"
+    r"创|出|利|民|申|书|士|得|撒[上下]|王[上下]|代[上下]|拉|尼|斯|伯|诗|箴|传|歌|赛|耶|哀|结|但|何|珥|摩|俄|拿|弥|鸿|哈|番|该|亚|玛)"
+    r"\s*\d+\s*[:：]\s*\d+(?:\s*[-–—~～,，]\s*\d+)*)\s*[）\)]"
+)
+_BIBLE_REF_EN_RE = re.compile(
+    r"\(\s*((?:[123]\s*)?(?:Matthew|Mark|Luke|John|Acts|Romans|Corinthians|Galatians|Ephesians|Philippians|"
+    r"Colossians|Thessalonians|Timothy|Titus|Philemon|Hebrews|James|Peter|Jude|Revelation|Genesis|Exodus|"
+    r"Leviticus|Numbers|Deuteronomy|Joshua|Judges|Ruth|Samuel|Kings|Chronicles|Ezra|Nehemiah|Esther|Job|"
+    r"Psalms?|Proverbs|Ecclesiastes|Isaiah|Jeremiah|Ezekiel|Daniel)\s+\d+:\d+(?:\s*[-–—~]\s*\d+)*)\s*\)",
+    re.IGNORECASE,
+)
+_ELLIPSIS_SPLIT_RE = re.compile(r"(?:…+|\.{3,}|(?:\.\s+){2,}\.)")
 _PRONOUN_TAG_RE = re.compile(r"\(\s*(?:s|pl)\s*\)", re.IGNORECASE)
+_FOOTNOTE_BRACKET_TAG_RE = re.compile(r"\[[a-z]\]", re.IGNORECASE)
 _EN_WORD_SPAN_RE = re.compile(r"[A-Za-z0-9]+(?:[’'][A-Za-z0-9]+)*")
 _CN_LOOSE_KEEP_CHAR_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbfA-Za-z0-9]")
 
@@ -528,14 +554,14 @@ def _extract_cell_blue_bold_spans(
         return full_text, []
 
     # Merge adjacent blue+bold spans separated only by internal unbolded punctuation/whitespace
-    # (never merging across closing-quote + opening-quote boundary `” ... “`)
+    # or inline translational glosses like `（或作：灵魂。下同）` (never across `” ... “`)
     merged_ranges: List[Tuple[int, int]] = [raw_ranges[0]]
     for s_cur, e_cur in raw_ranges[1:]:
         s_prev, e_prev = merged_ranges[-1]
         gap_Window = full_text[max(0, e_prev - 1) : min(n, s_cur + 1)]
         gap = full_text[e_prev:s_cur]
         if (
-            len(gap) <= 8
+            len(gap) <= 18
             and _PUNCT_BRIDGE_ONLY_RE.match(gap)
             and not _QUOTE_BOUNDARY_SPLIT_RE.search(gap_Window)
         ):
@@ -543,11 +569,61 @@ def _extract_cell_blue_bold_spans(
         else:
             merged_ranges.append((s_cur, e_cur))
 
+    def _scan_quote_tail_metadata(end_idx: int) -> Tuple[str, str]:
+        """Find `citation_hint` (`《...》`) or `bible_ref` (`（太16:26）`) immediately after this quote or its enclosing `“...”`."""
+        # 1) Direct tail right after `end_idx`
+        direct_tail = full_text[end_idx : min(n, end_idx + 120)]
+        lead_strip = direct_tail.lstrip(" \t\r\n\u3000”\"'’」』.。")
+        cit_h = ""
+        bib_r = ""
+
+        def _parse_after_close(snippet: str) -> Tuple[str, str]:
+            ch_out = ""
+            br_out = ""
+            m_b = _BIBLE_REF_CN_RE.match(snippet) or _BIBLE_REF_EN_RE.match(snippet)
+            if m_b:
+                br_out = m_b.group(1).strip()
+            m_bk = _CITATION_BOOK_RE.match(snippet)
+            if m_bk:
+                bk_inner = m_bk.group(1).strip()
+                parts = [p.strip() for p in re.split(r"[・·•/]+", bk_inner) if p.strip()]
+                ch_out = parts[-1] if parts else bk_inner
+            elif not br_out:
+                m_ec = _EN_CITATION_PAREN_RE.match(snippet)
+                if m_ec:
+                    ch_out = m_ec.group(0)
+            return ch_out, br_out
+
+        cit_h, bib_r = _parse_after_close(lead_strip)
+        if cit_h or bib_r:
+            return cit_h, bib_r
+
+        # 2) If interrupted by unbolded parenthetical `（是。）`, scan forward to the closing `”` of the same outer `“...”`
+        scan_lim = min(n, end_idx + 2800)
+        k = end_idx
+        while k < scan_lim:
+            c_k = full_text[k]
+            if c_k in "“\"「『":
+                # A new outer quote opened before any closing quote -> stop
+                break
+            if c_k in "”\"」』":
+                after_q = full_text[k + 1 : min(n, k + 130)].lstrip(" \t\r\n\u3000.。")
+                c2, b2 = _parse_after_close(after_q)
+                if c2 or b2:
+                    return c2, b2
+                break
+            k += 1
+        return "", ""
+
     spans_out: List[Dict] = []
     non_ws_first = len(full_text) - len(full_text.lstrip(" \t\r\n\u3000“\"'‘「『"))
     non_ws_last = len(full_text.rstrip(" \t\r\n\u3000”\"'’」』"))
 
     for s0, e0 in merged_ranges:
+        # Skip inline book-title mentions wrapped directly in `《...》` (e.g. `《话在肉身显现》`)
+        if s0 > 0 and e0 < n and full_text[s0 - 1] == "《" and full_text[e0] == "》":
+            continue
+
         # Trim outer quotes & whitespace while preserving internal quotes (e.g. 论到“信”)
         s_trim, e_trim = s0, e0
         while s_trim < e_trim and (full_text[s_trim].isspace() or full_text[s_trim] in "“\"‘「『«"):
@@ -555,27 +631,21 @@ def _extract_cell_blue_bold_spans(
         while e_trim > s_trim and (full_text[e_trim - 1].isspace() or full_text[e_trim - 1] in "”\"’」』»"):
             e_trim -= 1
         seg = full_text[s_trim:e_trim].strip()
+        if seg.startswith("《") and seg.endswith("》") and seg.count("《") == 1 and seg.count("》") == 1:
+            continue
+        # Strip inline Bible translational gloss `（或作：灵魂。下同）` if bridged inside a verse
+        seg = re.sub(r"（或作[：:][^）]{1,16}）|\(or\s+[^)]{1,24}\)", "", seg, flags=re.IGNORECASE).strip()
         if not seg:
             continue
 
-        # Capture citation hint right after the quote (`《话・卷一…・论到“信”，你怎么认识》` or `(The Word, Vol. 1...)`)
-        tail_ctx = full_text[e0 : min(n, e0 + 140)]
-        cit_hint = ""
-        m_bk = _CITATION_BOOK_RE.search(tail_ctx[:100])
-        if m_bk:
-            bk_inner = m_bk.group(1).strip()
-            parts = [p.strip() for p in re.split(r"[・·•/]+", bk_inner) if p.strip()]
-            cit_hint = parts[-1] if parts else bk_inner
-        else:
-            m_en_cit = _EN_CITATION_PAREN_RE.search(tail_ctx)
-            if m_en_cit:
-                cit_hint = m_en_cit.group(0)
+        cit_hint, bible_ref = _scan_quote_tail_metadata(e0)
 
         spans_out.append({
             "text": seg,
             "raw_start": s_trim,
             "raw_end": e_trim,
             "citation_hint": cit_hint,
+            "bible_ref": bible_ref,
             "starts_at_zero": s0 <= non_ws_first + 2,
             "ends_at_end": e0 >= non_ws_last - 2,
         })
@@ -589,21 +659,29 @@ def _is_sermon_header_or_byline_row(
     en_txt: str,
     sermon_title_norms: set,
 ) -> bool:
-    if r_idx > 2:
-        return False
     zh_s = zh_txt.strip()
     en_s = en_txt.strip()
     if not zh_s and not en_s:
         return True
-    f_norm, _, c_norm = _norm_sermon_title_pair(zh_s)
-    if r_idx == 0:
-        if f_norm in sermon_title_norms or c_norm in sermon_title_norms:
-            return True
-        if len(zh_s) <= 60 and "“" not in zh_s and '"' not in zh_s and "。" not in zh_s:
-            return True
-    if r_idx == 1 and len(zh_s) <= 40 and "。" not in zh_s:
-        if re.match(r"^(?:By\s+|Author\b)", en_s, re.IGNORECASE):
-            return True
+    if r_idx <= 2:
+        f_norm, _, c_norm = _norm_sermon_title_pair(zh_s)
+        if r_idx == 0:
+            if f_norm in sermon_title_norms or c_norm in sermon_title_norms:
+                return True
+            if len(zh_s) <= 60 and "“" not in zh_s and '"' not in zh_s and "。" not in zh_s:
+                return True
+        if r_idx == 1 and len(zh_s) <= 40 and "。" not in zh_s:
+            if re.match(r"^(?:By\s+|Author\b)", en_s, re.IGNORECASE):
+                return True
+    # Also skip standalone section sub-heading rows inside a sermon (e.g. `尽好本分才能活出人生的价值` — entire cell is short title without quotes or sentence punctuation)
+    if (
+        len(zh_s) <= 36
+        and "\n" not in zh_s
+        and not any(p in zh_s for p in "。？！；：“”\"'‘’")
+        and len(en_s) <= 140
+        and not any(p in en_s for p in ".?!;:\"“”")
+    ):
+        return True
     return False
 
 
@@ -727,6 +805,7 @@ def extract_sermon_quotes(docx_path: Path) -> Dict:
                 "en_quote": e_txt,
                 "all_row_en_quotes": [x["text"] for x in e_list],
                 "citation_hint": z_sp["citation_hint"],
+                "bible_ref": z_sp.get("bible_ref", ""),
                 "starts_at_zero": bool(z_sp["starts_at_zero"] and sub_i == 0),
                 "ends_at_end": bool(z_sp["ends_at_end"] and sub_i == len(paired) - 1),
             })
@@ -743,10 +822,12 @@ def extract_sermon_quotes(docx_path: Path) -> Dict:
 # ---------------------------------------------------------------------------
 
 def _clean_library_article_display_title(raw_title: str) -> str:
-    s = (raw_title or "").strip().strip("《》")
+    s = (raw_title or "").strip().strip("《》_")
     s = _LANG_FILE_PREFIX_RE.sub("", s).strip(" _")
-    # Strip trailing _2026xxxx dates while keeping meaningful parenthetical suffixes if part of title
-    s = re.sub(r"[\s_]+(?:19|20)\d{6}[\s_]*$", "", s).strip(" _")
+    # Strip trailing workflow suffixes (`_标you稿`, `-新增分段`, `-有新分段`, `【标you】`, `_2026xxxx`)
+    s = re.sub(r"(?:[\s_\-]*(?:标you汇总稿|标you稿|【标you】|\[标you\]|有新分段|新增分段|更新|(?:\d{8})(?:-\d+)?))+[\s_]*$", "", s, flags=re.IGNORECASE).strip(" _")
+    # Strip numeric file-index prefixes like `1-10_`, `2-47_`, `08 `, `10_` while keeping `第一条` / `选段59`
+    s = re.sub(r"^\d+(?:-\d+)*[\s_]+(?=[\u4e00-\u9fff《“])", "", s).strip(" _")
     return s
 
 
@@ -771,6 +852,7 @@ def _parse_single_bilingual_lib_docx(task: Tuple[int, str, str]) -> List[Dict]:
     file_order, rel_posix, abs_path_str = task
     p = Path(abs_path_str)
     stem_disp = _clean_library_article_display_title(p.stem)
+    is_vol3_part3 = bool(re.match(r"^3-\d+", p.name.strip()))
     try:
         with zipfile.ZipFile(abs_path_str, "r") as zf:
             docx_xml_utils._validate_docx_zip(zf)
@@ -786,6 +868,7 @@ def _parse_single_bilingual_lib_docx(task: Tuple[int, str, str]) -> List[Dict]:
     tbl_count = len(body.findall("w:tbl", NS))
     rows_out: List[Dict] = []
     pending_headings: List[str] = []
+    section_topic_title: str = ""
     tbl_seq = 0
 
     for ch in body:
@@ -794,25 +877,50 @@ def _parse_single_bilingual_lib_docx(task: Tuple[int, str, str]) -> List[Dict]:
             pt = "".join(t.text or "" for t in ch.findall(".//w:t", NS)).strip()
             if pt and len(pt) <= 200:
                 pending_headings.append(pt)
+                clean_pt = _clean_library_article_display_title(pt)
+                if (
+                    clean_pt
+                    and re.search(r"[\u4e00-\u9fff]", clean_pt)
+                    and not re.match(r"^选段\s*\d+$", clean_pt)
+                    and not re.match(r"^(?:话在肉身显现|第[一二三四五六七八九十]+卷|卷[一二三四五六七八九十]+)", clean_pt)
+                ):
+                    section_topic_title = clean_pt
         elif loc == "tbl":
             trs = ch.findall("w:tr", NS)
-            # Determine best display article title for this table
-            if tbl_count == 1 and stem_disp:
-                art_title = stem_disp
+            r0_cn = ""
+            if trs:
+                tcs0 = trs[0].findall("w:tc", NS)
+                if tcs0:
+                    r0_cn = _extract_cell_text_accepted(tcs0[0]).strip()
+
+            # Prefer canonical Chinese heading inside the document (`怎样追求真理（一）`, `明白真理才能认识神的作为`)
+            # over English or numbered filenames (`01 How to Pursue...`, `1-10_...`)!
+            if pending_headings and re.search(r"[\u4e00-\u9fff]", pending_headings[-1]):
+                art_title = _clean_library_article_display_title(pending_headings[-1])
+            elif (
+                r0_cn
+                and len(r0_cn) <= 90
+                and "\n" not in r0_cn
+                and "。" not in r0_cn
+                and re.search(r"[\u4e00-\u9fff]", r0_cn)
+            ):
+                art_title = _clean_library_article_display_title(r0_cn)
             elif pending_headings:
                 art_title = _clean_library_article_display_title(pending_headings[-1])
             else:
                 art_title = stem_disp
 
-            if trs:
-                tcs0 = trs[0].findall("w:tc", NS)
-                if tcs0:
-                    r0_cn = _extract_cell_text_accepted(tcs0[0]).strip()
-                    if tbl_count > 1 and not pending_headings and r0_cn and len(r0_cn) <= 90:
-                        art_title = _clean_library_article_display_title(r0_cn)
+            # Disambiguate bare `选段59` with its parent topic heading (`如何经历失败跌倒、试炼熬炼的话语 · 选段59`)
+            if re.match(r"^选段\s*\d+$", art_title) and section_topic_title and section_topic_title != art_title:
+                art_title = f"{section_topic_title} · {art_title}"
 
             title_keys = set()
-            for cand_t in ([art_title, stem_disp] + pending_headings[-2:]):
+            extra_cands = [art_title, stem_disp, section_topic_title] + pending_headings[-2:]
+            if is_vol3_part3:
+                extra_cands.append("第三部分")
+            for cand_t in extra_cands:
+                if not cand_t:
+                    continue
                 nk = _norm_lib_title_key(cand_t)
                 if nk:
                     title_keys.add(nk)
@@ -832,9 +940,18 @@ def _parse_single_bilingual_lib_docx(task: Tuple[int, str, str]) -> List[Dict]:
                 if not cn_loose:
                     continue
 
+                # Skip pure article-title header row (`Row 0`) so short title cells aren't mistaken for body paragraphs
+                if (
+                    r_idx == 0
+                    and len(trs) >= 2
+                    and len(cn_txt.strip()) <= 90
+                    and not any(p_ch in cn_txt for p_ch in "。？！；")
+                    and _norm_lib_title_key(cn_txt) in title_keys
+                ):
+                    continue
+
                 # If an anthology table has inline chapter title rows, update cur_art_title dynamically
                 if tbl_count == 1 and len(trs) > 40 and len(cn_txt.strip()) <= 50 and "。" not in cn_txt and "\n" not in cn_txt.strip():
-                    # Possible inline section/article header inside a volume-wide table
                     if re.match(r"^(?:第[一二三四五六七八九十百\d]+篇|\d+(?:-\d+)*\s+\S+)", cn_txt.strip()):
                         cur_art_title = _clean_library_article_display_title(cn_txt.strip())
 
@@ -992,6 +1109,10 @@ def _expand_span_terminal_punct(text: str, s: int, e: int) -> Tuple[int, int]:
     # Include trailing sentence punctuation (`。？！；.?!;`) immediately following matched quote
     while e < n and text[e] in "。？！；.?!;":
         e += 1
+    # Include inline footnote marker like `[a]` right after punctuation if present
+    m_fn = _FOOTNOTE_BRACKET_TAG_RE.match(text, e)
+    if m_fn:
+        e = m_fn.end()
     # If an opening quote immediately precedes `s` and a closing quote immediately follows `e`, wrap both symmetrically
     if s > 0 and e < n and text[s - 1] in "“‘「『" and text[e] in "”’」』":
         s -= 1
@@ -1001,11 +1122,61 @@ def _expand_span_terminal_punct(text: str, s: int, e: int) -> Tuple[int, int]:
     return s, e
 
 
+def _tokenize_en_clean(lib_en: str) -> List[Tuple[int, int, str]]:
+    """Tokenize English text into `(char_start, char_end, lower_word)` skipping `(s)`/`(pl)` and `[a]` footnote tags."""
+    tokens: List[Tuple[int, int, str]] = []
+    n_en = len(lib_en)
+    i = 0
+    while i < n_en:
+        m_fn = _FOOTNOTE_BRACKET_TAG_RE.match(lib_en, i)
+        if m_fn:
+            i = m_fn.end()
+            continue
+        m_pr = _PRONOUN_TAG_RE.match(lib_en, i)
+        if m_pr:
+            i = m_pr.end()
+            continue
+        m_w = _EN_WORD_SPAN_RE.match(lib_en, i)
+        if m_w:
+            w_start, w_end = m_w.start(), m_w.end()
+            w_norm = m_w.group(0).lower().replace("’", "'")
+            m_tag = _PRONOUN_TAG_RE.match(lib_en, w_end)
+            if m_tag:
+                w_end = m_tag.end()
+            tokens.append((w_start, w_end, w_norm))
+            i = w_end
+        else:
+            i += 1
+    return tokens
+
+
+def _prune_outlier_edge_blocks(blocks: List[difflib.Match], max_small_size: int = 2) -> List[difflib.Match]:
+    """Prune 1–2 token accidental boundary matches separated by huge gaps in target text."""
+    pruned = list(blocks)
+    while len(pruned) >= 2:
+        b0, b1 = pruned[0], pruned[1]
+        gap_a = b1.a - (b0.a + b0.size)
+        gap_b = b1.b - (b0.b + b0.size)
+        if b0.size <= max_small_size and gap_b > max(gap_a * 2 + 3, gap_a + 5):
+            pruned.pop(0)
+        else:
+            break
+    while len(pruned) >= 2:
+        bn2, bn1 = pruned[-2], pruned[-1]
+        gap_a = bn1.a - (bn2.a + bn2.size)
+        gap_b = bn1.b - (bn2.b + bn2.size)
+        if bn1.size <= max_small_size and gap_b > max(gap_a * 2 + 3, gap_a + 5):
+            pruned.pop()
+        else:
+            break
+    return pruned
+
+
 def _en_lexical_overlap(en_quote: str, lib_en: str) -> float:
     if not en_quote or not lib_en:
         return 0.0
-    q_clean = _PRONOUN_TAG_RE.sub("", en_quote.lower())
-    l_clean = _PRONOUN_TAG_RE.sub("", lib_en.lower())
+    q_clean = _FOOTNOTE_BRACKET_TAG_RE.sub("", _PRONOUN_TAG_RE.sub("", en_quote.lower()))
+    l_clean = _FOOTNOTE_BRACKET_TAG_RE.sub("", _PRONOUN_TAG_RE.sub("", lib_en.lower()))
     q_words = [m.group(0) for m in _EN_WORD_SPAN_RE.finditer(q_clean) if len(m.group(0)) >= 3]
     if not q_words:
         return 0.0
@@ -1019,78 +1190,143 @@ def locate_en_used_span(
     en_quote: str,
     zh_span: Tuple[int, int],
     lib_cn_len: int,
+    lib_cn: str = "",
 ) -> Tuple[int, int]:
     """
-    Locate `[en_s, en_e)` in `lib_en` corresponding to `en_quote` (tolerating `you(s)`/`you(pl)` tags,
-    smart vs straight quotes, and minor wording updates), falling back to proportional sentence mapping.
+    Locate `[en_s, en_e)` in `lib_en` corresponding to `en_quote` & `zh_span`:
+      - Full-paragraph & start/end boundary locks when Chinese starts at 0 or ends at paragraph end;
+      - Pronoun-tag `(s)`/`(pl)` & footnote `[a]` agnostic word-token alignment with F1 + position prior;
+      - Outlier boundary token pruning (prevents common words like 'What'/'You' from jumping sentences);
+      - Sentence-boundary snapping when Chinese starts/ends on a full sentence boundary and 1–5 edge words were retranslated.
     """
     n_en = len(lib_en)
     if n_en == 0:
         return (0, 0)
+
+    zh_starts_zero = zh_span[0] <= 1
+    zh_ends_end = lib_cn_len > 0 and zh_span[1] >= lib_cn_len - 1
+    if zh_starts_zero and zh_ends_end:
+        return (0, n_en)
+
+    zh_at_sent_start = zh_starts_zero
+    zh_at_sent_end = zh_ends_end
+    if lib_cn:
+        left_cn = lib_cn[: zh_span[0]].rstrip(" \t\r\n\u3000“‘「『")
+        zh_at_sent_start = (len(left_cn) == 0) or (left_cn[-1] in "。？！；：）”’」』\n")
+        right_prev = lib_cn[: zh_span[1]].rstrip(" \t\r\n\u3000”’」』")
+        zh_at_sent_end = (zh_span[1] >= len(lib_cn)) or (bool(right_prev) and right_prev[-1] in "。？！；\n")
 
     clean_q = (en_quote or "").strip().strip(_OUTER_QUOTES_CHARS).strip()
     if clean_q:
         # 1. Fast fuzzy substring match
         direct = docx_xml_utils.find_fuzzy_substring_span(lib_en, clean_q)
         if direct is not None:
-            return _expand_span_terminal_punct(lib_en, direct[0], direct[1])
+            ds, de = _expand_span_terminal_punct(lib_en, direct[0], direct[1])
+            if zh_starts_zero:
+                ds = 0
+            if zh_ends_end:
+                de = n_en
+            return (ds, de)
 
-        # 2. Pronoun-tag (`(s)`/`(pl)`) & punctuation agnostic word-token sequence alignment
-        lib_tokens: List[Tuple[int, int, str]] = []
-        i = 0
-        while i < n_en:
-            m_w = _EN_WORD_SPAN_RE.match(lib_en, i)
-            if m_w:
-                w_start, w_end = m_w.start(), m_w.end()
-                w_norm = m_w.group(0).lower().replace("’", "'")
-                m_tag = _PRONOUN_TAG_RE.match(lib_en, w_end)
-                if m_tag:
-                    w_end = m_tag.end()
-                lib_tokens.append((w_start, w_end, w_norm))
-                i = w_end
-            else:
-                i += 1
-
-        q_clean_no_tag = _PRONOUN_TAG_RE.sub("", clean_q)
+        # 2. Pronoun-tag (`(s)`/`(pl)`) & footnote `[a]` agnostic word-token sequence alignment
+        lib_tokens = _tokenize_en_clean(lib_en)
+        q_clean_no_tag = _FOOTNOTE_BRACKET_TAG_RE.sub("", _PRONOUN_TAG_RE.sub("", clean_q))
         q_words = [m.group(0).lower().replace("’", "'") for m in _EN_WORD_SPAN_RE.finditer(q_clean_no_tag)]
 
         if lib_tokens and q_words:
             lib_words = [t[2] for t in lib_tokens]
             m_len = len(q_words)
-            # Check exact contiguous word match after stripping `(s)`/`(pl)`
+            # Check exact contiguous word match after stripping `(s)`/`(pl)`/`[a]`
             for k in range(0, len(lib_words) - m_len + 1):
                 if lib_words[k : k + m_len] == q_words:
-                    return _expand_span_terminal_punct(lib_en, lib_tokens[k][0], lib_tokens[k + m_len - 1][1])
+                    es, ee = _expand_span_terminal_punct(lib_en, lib_tokens[k][0], lib_tokens[k + m_len - 1][1])
+                    if zh_starts_zero:
+                        es = 0
+                    if zh_ends_end:
+                        ee = n_en
+                    return (es, ee)
 
-            # Sliding-window SequenceMatcher over word tokens for minor translation revisions
-            win_len = min(len(lib_words), max(m_len + 16, int(m_len * 1.35)))
-            step = max(1, m_len // 4)
-            best_ratio = 0.0
-            best_tok_range: Optional[Tuple[int, int]] = None
-            for w0 in range(0, max(1, len(lib_words) - win_len + 1), step):
+            # Sliding-window SequenceMatcher with outlier pruning + F1 + Chinese relative position prior
+            exp_r0 = (zh_span[0] / lib_cn_len) if lib_cn_len > 0 else 0.0
+            exp_r1 = (zh_span[1] / lib_cn_len) if lib_cn_len > 0 else 1.0
+            win_len = min(len(lib_words), max(m_len + 18, int(m_len * 1.32)))
+            step = max(1, m_len // 5)
+            offsets = list(range(0, max(1, len(lib_words) - win_len + 1), step))
+            if len(lib_words) > win_len and (len(lib_words) - win_len) not in offsets:
+                offsets.append(len(lib_words) - win_len)
+
+            best_score = 0.0
+            best_info: Optional[Tuple[int, int, int, int, float]] = None  # (t_s, t_e, lead_unm, tail_unm, recall)
+
+            for w0 in offsets:
                 sub_w = lib_words[w0 : w0 + win_len]
                 sm = difflib.SequenceMatcher(None, q_words, sub_w, autojunk=False)
-                blocks = [b for b in sm.get_matching_blocks() if b.size > 0]
+                raw_blocks = [b for b in sm.get_matching_blocks() if b.size > 0]
+                blocks = _prune_outlier_edge_blocks(raw_blocks, max_small_size=2)
+                if not blocks:
+                    continue
                 matched = sum(b.size for b in blocks)
-                ratio = matched / max(1, m_len)
-                if blocks and ratio > best_ratio:
-                    best_ratio = ratio
-                    best_tok_range = (w0 + blocks[0].b, w0 + blocks[-1].b + blocks[-1].size - 1)
-            # Also check tail window explicitly
-            if len(lib_words) > win_len:
-                w0 = len(lib_words) - win_len
-                sub_w = lib_words[w0:]
-                sm = difflib.SequenceMatcher(None, q_words, sub_w, autojunk=False)
-                blocks = [b for b in sm.get_matching_blocks() if b.size > 0]
-                matched = sum(b.size for b in blocks)
-                ratio = matched / max(1, m_len)
-                if blocks and ratio > best_ratio:
-                    best_ratio = ratio
-                    best_tok_range = (w0 + blocks[0].b, w0 + blocks[-1].b + blocks[-1].size - 1)
+                recall = matched / max(1, m_len)
+                if recall < 0.56:
+                    continue
+                t_s = w0 + blocks[0].b
+                t_e = w0 + blocks[-1].b + blocks[-1].size - 1
+                span_w_len = max(1, t_e - t_s + 1)
+                f1 = (2.0 * matched) / (m_len + span_w_len)
+                cand_r0 = lib_tokens[t_s][0] / max(1, n_en)
+                cand_r1 = lib_tokens[t_e][1] / max(1, n_en)
+                pos_pen = 0.16 * (abs(cand_r0 - exp_r0) + abs(cand_r1 - exp_r1)) if lib_cn_len > 0 else 0.0
+                sc = f1 - pos_pen
+                if sc > best_score:
+                    best_score = sc
+                    lead_unm = blocks[0].a
+                    tail_unm = m_len - (blocks[-1].a + blocks[-1].size)
+                    best_info = (t_s, t_e, lead_unm, tail_unm, recall)
 
-            if best_tok_range is not None and best_ratio >= 0.62:
-                t_s, t_e = best_tok_range
-                return _expand_span_terminal_punct(lib_en, lib_tokens[t_s][0], lib_tokens[t_e][1])
+            if best_info is not None and best_info[4] >= 0.58:
+                t_s, t_e, lead_unm, tail_unm, _ = best_info
+
+                # Snap retranslated sentence start (e.g. `What people seek` -> `What people pursue`, `This formed` -> `They became`)
+                if zh_at_sent_start and lead_unm > 0 and t_s > 0:
+                    max_back = min(t_s, lead_unm + 6)
+                    snap_s = None
+                    for back in range(1, max_back + 1):
+                        prev_tok_idx = t_s - back
+                        gap_txt = lib_en[lib_tokens[prev_tok_idx][1] : lib_tokens[prev_tok_idx + 1][0]]
+                        if any(p_ch in gap_txt for p_ch in ".?!;)\n"):
+                            snap_s = prev_tok_idx + 1
+                            break
+                        if prev_tok_idx == 0:
+                            snap_s = 0
+                            break
+                    if snap_s is not None and snap_s < t_s:
+                        t_s = snap_s
+
+                # Snap retranslated sentence end (e.g. `what then would be your position?` -> `what then would be your(pl) attitude?`)
+                if zh_at_sent_end and tail_unm > 0 and t_e + 1 < len(lib_tokens):
+                    cur_tail_txt = lib_en[lib_tokens[t_e][1] : min(n_en, lib_tokens[t_e][1] + 4)]
+                    if not any(p_ch in cur_tail_txt for p_ch in ".?!;\n"):
+                        max_fwd = min(len(lib_tokens) - 1 - t_e, tail_unm + 6)
+                        snap_e = None
+                        for fwd in range(1, max_fwd + 1):
+                            nxt_tok_idx = t_e + fwd
+                            after_txt = lib_en[
+                                lib_tokens[nxt_tok_idx][1] : (
+                                    lib_tokens[nxt_tok_idx + 1][0] if nxt_tok_idx + 1 < len(lib_tokens) else n_en
+                                )
+                            ]
+                            if any(p_ch in after_txt for p_ch in ".?!;\n") or nxt_tok_idx == len(lib_tokens) - 1:
+                                snap_e = nxt_tok_idx
+                                break
+                        if snap_e is not None and snap_e > t_e:
+                            t_e = snap_e
+
+                es, ee = _expand_span_terminal_punct(lib_en, lib_tokens[t_s][0], lib_tokens[t_e][1])
+                if zh_starts_zero:
+                    es = 0
+                if zh_ends_end:
+                    ee = n_en
+                return (es, ee)
 
     # 3. Fallback: proportional sentence mapping from Chinese `[zh_s, zh_e)` onto English sentences
     if lib_cn_len > 0:
@@ -1116,8 +1352,8 @@ def locate_en_used_span(
             if not picked:
                 mid = (est_a + est_b) * 0.5
                 picked = [min(en_sents, key=lambda pair: abs(((pair[0] + pair[1]) * 0.5) - mid))]
-            s_out = picked[0][0]
-            e_out = picked[-1][1]
+            s_out = 0 if zh_starts_zero else picked[0][0]
+            e_out = n_en if zh_ends_end else picked[-1][1]
             while e_out > s_out and lib_en[e_out - 1].isspace():
                 e_out -= 1
             return (s_out, e_out)
@@ -1131,30 +1367,49 @@ def match_quote_to_library(
     citation_hint: str,
     lib_idx: BilingualLibraryIndex,
     all_row_en_quotes: Sequence[str] = (),
+    preferred_para_key: str = "",
+    preferred_title_keys: Sequence[str] = (),
+    min_raw_zh_offset: int = 0,
 ) -> Optional[Dict]:
     """
     Match `(zh_quote, en_quote, citation_hint)` against `lib_idx`.
-    Returns `{'row': dict, 'zh_span': (s, e), 'en_span': (s, e), 'matched_en_quote': str, 'score': float}` or None.
+    Returns `{'row': dict, 'zh_span': (s, e), 'en_span': (s, e), 'matched_en_quote': str, 'cn_sim': float, 'score': float}` or None.
     """
     q_loose = normalize_cn_loose(zh_quote)
     if len(q_loose) < 4:
         return None
 
-    cands = lib_idx.retrieve_candidates(zh_quote, citation_hint=citation_hint, top_k=40)
+    cands = lib_idx.retrieve_candidates(zh_quote, citation_hint=citation_hint, top_k=36)
+    if preferred_title_keys:
+        seen_ids = {id(c) for c in cands}
+        for ptk in preferred_title_keys:
+            for r_i in lib_idx.title_to_rows.get(ptk, ()):
+                row_obj = lib_idx.rows[r_i]
+                if id(row_obj) not in seen_ids:
+                    cands.append(row_obj)
+                    seen_ids.add(id(row_obj))
     if not cands:
         return None
 
     hint_key = _norm_lib_title_key(citation_hint) if citation_hint else ""
+    pref_tset = set(preferred_title_keys or ())
+    q_grams = {q_loose[i : i + 4] for i in range(len(q_loose) - 3)} if len(q_loose) >= 4 else set()
 
     def _title_bonus(cand: Dict) -> float:
-        if not hint_key:
-            return 0.0
-        for tk in cand["title_keys"]:
-            if hint_key == tk:
-                return 0.35
-            if len(hint_key) >= 3 and (hint_key in tk or tk in hint_key):
-                return 0.25
-        return 0.0
+        bonus = 0.0
+        if preferred_para_key and cand["para_key"] == preferred_para_key:
+            bonus += 0.42
+        elif pref_tset and (cand["title_keys"] & pref_tset):
+            bonus += 0.28
+        if hint_key:
+            for tk in cand["title_keys"]:
+                if hint_key == tk:
+                    bonus += 0.35
+                    break
+                if len(hint_key) >= 3 and (hint_key in tk or tk in hint_key):
+                    bonus += 0.25
+                    break
+        return bonus
 
     best_match: Optional[Dict] = None
     best_total_score = 0.0
@@ -1162,43 +1417,72 @@ def match_quote_to_library(
     for cand in cands:
         c_loose = cand["cn_loose"]
         l_map = cand["loose_to_raw"]
-        if len(c_loose) < max(4, int(len(q_loose) * 0.75)):
+        if len(c_loose) < max(4, int(len(q_loose) * 0.72)):
             continue
 
+        # Search offset inside `c_loose` when matching sequential sub-quotes within the same paragraph
+        start_loose_idx = 0
+        if preferred_para_key and cand["para_key"] == preferred_para_key and min_raw_zh_offset > 0:
+            for li_k, raw_k in enumerate(l_map):
+                if raw_k >= min_raw_zh_offset:
+                    start_loose_idx = li_k
+                    break
+
         zh_raw_span: Optional[Tuple[int, int]] = None
+        matched_loose_span_len = 0
         cn_sim = 0.0
 
-        pos = c_loose.find(q_loose)
+        pos = c_loose.find(q_loose, start_loose_idx)
+        if pos < 0 and start_loose_idx > 0:
+            pos = c_loose.find(q_loose)
         if pos >= 0:
             cn_sim = 1.0
+            matched_loose_span_len = len(q_loose)
             zh_raw_span = (l_map[pos], l_map[pos + len(q_loose) - 1] + 1)
         else:
-            # Sliding-window SequenceMatcher over `c_loose`
+            # Fast 4-gram prefilter before running `SequenceMatcher` so non-matching candidates skip in microseconds
+            if len(q_grams) >= 8:
+                gram_hits = sum(1 for g in q_grams if g in c_loose)
+                if gram_hits / len(q_grams) < 0.25:
+                    continue
+
             q_len = len(q_loose)
-            win = min(len(c_loose), max(q_len + 24, int(q_len * 1.25)))
-            step = max(1, q_len // 3)
-            best_local_ratio = 0.0
+            win = min(len(c_loose), max(q_len + 18, int(q_len * 1.24)))
+            step = max(1, q_len // 4)
+            best_f1 = 0.0
+            best_recall = 0.0
             best_l_range: Optional[Tuple[int, int]] = None
-            offsets = list(range(0, max(1, len(c_loose) - win + 1), step))
+            offsets = list(range(start_loose_idx, max(start_loose_idx + 1, len(c_loose) - win + 1), step))
             if len(c_loose) > win and (len(c_loose) - win) not in offsets:
                 offsets.append(len(c_loose) - win)
             for off in offsets:
                 sub_c = c_loose[off : off + win]
                 sm = difflib.SequenceMatcher(None, q_loose, sub_c, autojunk=False)
-                blocks = [b for b in sm.get_matching_blocks() if b.size >= 2]
+                raw_b = [b for b in sm.get_matching_blocks() if b.size >= 2 or (q_len <= 10 and b.size >= 1)]
+                blocks = _prune_outlier_edge_blocks(raw_b, max_small_size=2)
+                if not blocks:
+                    continue
                 matched = sum(b.size for b in blocks)
-                ratio = matched / q_len
-                if blocks and ratio > best_local_ratio:
-                    best_local_ratio = ratio
-                    best_l_range = (off + blocks[0].b, off + blocks[-1].b + blocks[-1].size - 1)
-            if best_l_range is not None and best_local_ratio >= 0.82:
-                cn_sim = best_local_ratio
+                recall = matched / q_len
+                if recall < 0.80:
+                    continue
+                l_s = off + blocks[0].b
+                l_e = off + blocks[-1].b + blocks[-1].size - 1
+                sp_len = max(1, l_e - l_s + 1)
+                f1 = (2.0 * matched) / (q_len + sp_len)
+                if f1 > best_f1:
+                    best_f1 = f1
+                    best_recall = recall
+                    best_l_range = (l_s, l_e)
+            if best_l_range is not None and best_recall >= 0.82 and best_f1 >= 0.78:
+                cn_sim = best_f1
+                matched_loose_span_len = best_l_range[1] - best_l_range[0] + 1
                 zh_raw_span = (l_map[best_l_range[0]], l_map[best_l_range[1]] + 1)
 
-        if zh_raw_span is None or cn_sim < 0.82:
+        if zh_raw_span is None or cn_sim < 0.78:
             continue
 
-        # Pick best English quote if row had unequal zh/en span counts
+        # Pick best English quote if row/ellipsis had multiple English segments
         chosen_en_q = en_quote
         en_ov = _en_lexical_overlap(chosen_en_q, cand["en_text"])
         if all_row_en_quotes and (not chosen_en_q or en_ov < 0.35):
@@ -1217,17 +1501,505 @@ def match_quote_to_library(
                 chosen_en_q,
                 zh_exp,
                 len(cand["cn_text"]),
+                lib_cn=cand["cn_text"],
             )
             best_match = {
                 "row": cand,
                 "zh_span": zh_exp,
                 "en_span": en_exp,
                 "matched_en_quote": chosen_en_q,
+                "matched_zh_quote": zh_quote,
+                "matched_loose_span_len": matched_loose_span_len,
                 "cn_sim": cn_sim,
                 "score": total_sc,
             }
 
     return best_match
+
+
+def match_quote_with_ellipsis_support(
+    zh_quote: str,
+    en_quote: str,
+    citation_hint: str,
+    lib_idx: BilingualLibraryIndex,
+    all_row_en_quotes: Sequence[str] = (),
+) -> List[Dict]:
+    """
+    Match a quote against `lib_idx`, automatically detecting whether `……` / `…` / `...` is:
+      - Original punctuation in the Master Library (e.g. `责备、击打、管教……这些都是神的爱`) -> 1 contiguous hit; OR
+      - Sermon omission skipping middle sentences or spanning adjacent paragraphs -> split & match each used segment!
+    """
+    has_zh_ell = bool(_ELLIPSIS_SPLIT_RE.search(zh_quote or ""))
+    if not has_zh_ell:
+        single = match_quote_to_library(
+            zh_quote,
+            en_quote,
+            citation_hint,
+            lib_idx,
+            all_row_en_quotes=all_row_en_quotes,
+        )
+        return [single] if single is not None else []
+
+    # First check if the unsplit quote matches a library paragraph that ITSELF contains `……` at the same length
+    whole_hit = match_quote_to_library(
+        zh_quote,
+        en_quote,
+        citation_hint,
+        lib_idx,
+        all_row_en_quotes=all_row_en_quotes,
+    )
+    if whole_hit is not None and whole_hit["cn_sim"] >= 0.93:
+        r_cn = whole_hit["row"]["cn_text"]
+        zs, ze = whole_hit["zh_span"]
+        q_l_len = len(normalize_cn_loose(zh_quote))
+        if _ELLIPSIS_SPLIT_RE.search(r_cn[zs:ze]) and abs(whole_hit["matched_loose_span_len"] - q_l_len) <= 10:
+            return [whole_hit]
+
+    # Split on `……` / `…` / `...` into contiguous verbatim sub-quotes
+    raw_zh_parts = [
+        p.strip().strip(_OUTER_QUOTES_CHARS).strip()
+        for p in _ELLIPSIS_SPLIT_RE.split(zh_quote or "")
+    ]
+    zh_parts = [p for p in raw_zh_parts if len(normalize_cn_loose(p)) >= 4]
+    if len(zh_parts) <= 1:
+        return [whole_hit] if whole_hit is not None else []
+
+    raw_en_parts = [
+        p.strip().strip(_OUTER_QUOTES_CHARS).strip()
+        for p in _ELLIPSIS_SPLIT_RE.split(en_quote or "")
+    ]
+    en_parts = [p for p in raw_en_parts if len(re.sub(r"\W+", "", p)) >= 4]
+    cand_en_pool = list(en_parts) + [x for x in (all_row_en_quotes or ()) if x]
+
+    hits_out: List[Dict] = []
+    anchor_pkey = ""
+    anchor_tkeys: Tuple[str, ...] = ()
+    last_zh_end_in_anchor = 0
+
+    for idx_p, zp in enumerate(zh_parts):
+        paired_ep = en_parts[idx_p] if len(en_parts) == len(zh_parts) else (en_parts[idx_p] if idx_p < len(en_parts) else "")
+        sub_hit = match_quote_to_library(
+            zp,
+            paired_ep,
+            citation_hint,
+            lib_idx,
+            all_row_en_quotes=cand_en_pool,
+            preferred_para_key=anchor_pkey,
+            preferred_title_keys=anchor_tkeys,
+            min_raw_zh_offset=last_zh_end_in_anchor,
+        )
+        if sub_hit is not None:
+            hits_out.append(sub_hit)
+            if not anchor_pkey:
+                anchor_pkey = sub_hit["row"]["para_key"]
+                anchor_tkeys = tuple(sub_hit["row"]["title_keys"])
+                last_zh_end_in_anchor = sub_hit["zh_span"][1]
+            elif sub_hit["row"]["para_key"] == anchor_pkey:
+                last_zh_end_in_anchor = max(last_zh_end_in_anchor, sub_hit["zh_span"][1])
+
+    if hits_out:
+        return hits_out
+    return [whole_hit] if whole_hit is not None else []
+
+
+# ---------------------------------------------------------------------------
+# 3B. Gemini AI Verification & Bilingual Shading Span Calibration
+# ---------------------------------------------------------------------------
+
+_AI_RESCUE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "matched_candidate_id": {"type": "integer"},
+        "is_bible_verse": {"type": "boolean"},
+        "zh_start": {"type": "string"},
+        "zh_end": {"type": "string"},
+        "en_start": {"type": "string"},
+        "en_end": {"type": "string"},
+    },
+    "required": ["matched_candidate_id", "is_bible_verse", "zh_start", "zh_end", "en_start", "en_end"],
+}
+
+_AI_SPAN_AUDIT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "items": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "para_id": {"type": "integer"},
+                    "verdict": {"type": "string", "enum": ["exact", "adjusted"]},
+                    "spans": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "zh_start": {"type": "string"},
+                                "zh_end": {"type": "string"},
+                                "en_start": {"type": "string"},
+                                "en_end": {"type": "string"},
+                            },
+                            "required": ["zh_start", "zh_end", "en_start", "en_end"],
+                        },
+                    },
+                },
+                "required": ["para_id", "verdict", "spans"],
+            },
+        }
+    },
+    "required": ["items"],
+}
+
+
+def _find_anchor_snippet_pos(
+    full_text: str,
+    snippet: str,
+    is_end: bool,
+    search_from: int = 0,
+    is_english: bool = False,
+) -> Optional[int]:
+    """Deterministically locate `snippet` inside `full_text[search_from:]` (tolerating smart quotes & `you(s)`/`(pl)`)."""
+    snip = (snippet or "").strip()
+    if not snip or not full_text:
+        return None
+    n = len(full_text)
+    search_from = max(0, min(n, search_from))
+
+    # 1) Exact match
+    p_exact = full_text.find(snip, search_from)
+    if p_exact >= 0:
+        return (p_exact + len(snip)) if is_end else p_exact
+
+    # 2) Whitespace / quote-normalized fuzzy match
+    f_loc = docx_xml_utils.find_fuzzy_substring_span(full_text[search_from:], snip)
+    if f_loc is not None:
+        return (search_from + f_loc[1]) if is_end else (search_from + f_loc[0])
+
+    # 3) Language-specific loose token match
+    if is_english:
+        toks = _tokenize_en_clean(full_text[search_from:])
+        q_clean = _FOOTNOTE_BRACKET_TAG_RE.sub("", _PRONOUN_TAG_RE.sub("", snip))
+        q_w = [m.group(0).lower().replace("’", "'") for m in _EN_WORD_SPAN_RE.finditer(q_clean)]
+        if toks and q_w:
+            t_words = [t[2] for t in toks]
+            m_l = len(q_w)
+            for k in range(0, len(t_words) - m_l + 1):
+                if t_words[k : k + m_l] == q_w:
+                    if is_end:
+                        raw_e = search_from + toks[k + m_l - 1][1]
+                        return _expand_span_terminal_punct(full_text, search_from + toks[k][0], raw_e)[1]
+                    return search_from + toks[k][0]
+    else:
+        sub_loose, sub_map = _build_cn_loose_with_map(full_text[search_from:])
+        q_l = normalize_cn_loose(snip)
+        if sub_loose and q_l:
+            idx_l = sub_loose.find(q_l)
+            if idx_l >= 0:
+                if is_end:
+                    raw_e = search_from + sub_map[idx_l + len(q_l) - 1] + 1
+                    return _expand_span_terminal_punct(full_text, search_from + sub_map[idx_l], raw_e)[1]
+                return search_from + sub_map[idx_l]
+    return None
+
+
+def _resolve_ai_anchors_to_spans(
+    lib_text: str,
+    anchor_pairs: Sequence[Tuple[str, str]],
+    is_english: bool,
+) -> Optional[List[Tuple[int, int]]]:
+    """Convert AI `(start_snippet, end_snippet)` pairs into validated monotonic `(s, e)` spans in `lib_text`."""
+    if not anchor_pairs:
+        return None
+    out: List[Tuple[int, int]] = []
+    cursor = 0
+    n = len(lib_text)
+    for st_s, ed_s in anchor_pairs:
+        s_pos = _find_anchor_snippet_pos(lib_text, st_s, is_end=False, search_from=cursor, is_english=is_english)
+        if s_pos is None and cursor > 0:
+            s_pos = _find_anchor_snippet_pos(lib_text, st_s, is_end=False, search_from=0, is_english=is_english)
+        if s_pos is None:
+            return None
+        e_pos = _find_anchor_snippet_pos(lib_text, ed_s, is_end=True, search_from=s_pos, is_english=is_english)
+        if e_pos is None or e_pos <= s_pos or e_pos > n:
+            return None
+        s_exp, e_exp = _expand_span_terminal_punct(lib_text, s_pos, e_pos)
+        out.append((s_exp, e_exp))
+        cursor = e_exp
+    return _merge_intervals(out)
+
+
+def verify_sermon_spans_with_ai(
+    all_unique_records: List[Dict],
+    pool: "ApiKeyPool",
+    model: str,
+    api_mode: str = "auto",
+    rotation_mode: str = "round_robin",
+    log_fn: Optional[Callable[[str], None]] = None,
+    progress_fn: Optional[Callable[[float, str], None]] = None,
+) -> Dict:
+    """
+    Audit & calibrate `(merged_zh_spans, merged_en_spans)` for every extracted library paragraph via Gemini AI:
+      - Ensures 100% semantic correspondence between shaded Chinese and shaded English (even when the sermon
+        used an older English translation and the Master Library has revised wording + `you(s)`/`you(pl)` tags);
+      - Ensures omitted `……` middle passages and unquoted congregational responses `(Yes.)` are NEVER shaded.
+    """
+    if not all_unique_records or not callable(call_gemini_json):
+        return {"audited": 0, "adjusted": 0, "failed_batches": 0}
+
+    sys_prompt = (
+        "你是专业的中英神学文献校对与双语对齐核查专家。现在正在执行【讲道稿排查神话】的标色核对任务：\n"
+        "每个条目包含：\n"
+        "1. `lib_cn` 与 `lib_en`：从中英总库提取出的完整中文段落与完整英文段落（`lib_en` 带有 `you(s)`/`you(pl)` 等标记）；\n"
+        "2. `sermon_quotes`：讲道稿中实际引用的蓝色加粗中英片段（注意：讲道稿中的英文可能是旧版译文，与总库新版英译措辞/语序存在改译差异）；\n"
+        "3. `draft_spans`：本地算法初筛出的总库标色片段（`zh_shaded` 为拟标色的总库中文，`en_shaded` 为拟标色的总库英文）。\n\n"
+        "请你逐条严格核对 `draft_spans` 是否 **100% 精准**：\n"
+        "【核心核对准则】\n"
+        "1. **中英标色范围语义严格一致**：`lib_en` 中标色的英文句子/分句必须与 `lib_cn` 中标色的中文句子/分句在语义上完全对应！\n"
+        "   - 绝不能因为旧版译文首尾换词而漏标总库对应英文句子的开头或结尾（例如中文从句首开始引用，即使旧译 `In their belief...` 改译为 `What people pursue in their belief...`，英文也必须从 `What people pursue` 完整开始标色；旧译 `position?` 改译为 `attitude?`，英文结尾必须包含 `attitude?`）；\n"
+        "   - 绝不能把未引用的前一句或后一句误吸进标色范围！\n"
+        "2. **省略号跳过内容严禁标色**：若讲道稿引用了同一段的前后两处、中间未引用（用 `……` 省略），总库中被省略的中间句子在中英文里都绝不能标色，必须保持为分开的多段 `spans`。\n"
+        "3. **会众括号答话过滤**：总库中的括号答话如 `（是。）`、`（不是。）`、`（触及到人的利益了。）` / `(Yes.)` 等，若 `sermon_quotes` 中并未包含该答话，则保持不标色。\n"
+        "4. **返回格式**：\n"
+        "   - 若某条目的所有 `draft_spans` 中英文首尾边界已 100% 精准无误，设 `verdict = \"exact\"`，`spans` 返回空数组 `[]` 即可；\n"
+        "   - 若有任何一处中文或英文首尾多标/漏标，设 `verdict = \"adjusted\"`，并在 `spans` 中按顺序列出该段所有应标色区间，每个区间必须**原封不动逐字复制** `lib_cn` 中的开头 8~18 个字 (`zh_start`) 与结尾 8~18 个字 (`zh_end`)，以及 `lib_en` 中的开头 5~10 个词 (`en_start`) 与结尾 5~10 个词含句末标点 (`en_end`，保留原文的 `you(s)`/`you(pl)`)。"
+    )
+
+    batch_size = 3
+    batches: List[List[Tuple[int, Dict]]] = []
+    indexed = list(enumerate(all_unique_records))
+    for i in range(0, len(indexed), batch_size):
+        batches.append(indexed[i : i + batch_size])
+
+    total_batches = len(batches)
+    completed_batches = 0
+    done_lock = threading.Lock()
+    adjusted_count = 0
+    audited_count = 0
+    failed_batches = 0
+
+    def _run_batch(batch_items: List[Tuple[int, Dict]]):
+        payload_items = []
+        for pid, rec in batch_items:
+            row = rec["row"]
+            lib_cn = row["cn_text"]
+            lib_en = row["en_text"]
+            quotes_seen = []
+            seen_q_set = set()
+            for occ in rec["occurrences"]:
+                zq = occ.get("matched_zh_quote") or occ["zh_quote"]
+                eq = occ.get("en_quote") or ""
+                if (zq, eq) not in seen_q_set:
+                    seen_q_set.add((zq, eq))
+                    quotes_seen.append({"zh": zq, "en": eq})
+            draft_s = []
+            max_sp = max(len(rec["merged_zh_spans"]), len(rec["merged_en_spans"]))
+            for k in range(max_sp):
+                zs_txt = lib_cn[rec["merged_zh_spans"][k][0] : rec["merged_zh_spans"][k][1]] if k < len(rec["merged_zh_spans"]) else ""
+                es_txt = lib_en[rec["merged_en_spans"][k][0] : rec["merged_en_spans"][k][1]] if k < len(rec["merged_en_spans"]) else ""
+                draft_s.append({"zh_shaded": zs_txt, "en_shaded": es_txt})
+            payload_items.append({
+                "para_id": pid,
+                "article_title": row["article_title"],
+                "lib_cn": lib_cn,
+                "lib_en": lib_en,
+                "sermon_quotes": quotes_seen,
+                "draft_spans": draft_s,
+            })
+
+        user_prompt = json.dumps({"paragraphs": payload_items}, ensure_ascii=False)
+        resp = call_gemini_json(
+            api_key=pool,
+            model=model,
+            system_instruction=sys_prompt,
+            user_prompt=user_prompt,
+            json_schema=_AI_SPAN_AUDIT_SCHEMA,
+            api_mode=api_mode,
+            max_retries=3,
+            rotation_mode=rotation_mode,
+            log_fn=log_fn,
+        )
+        return resp.get("items") or []
+
+    workers = max(1, min(4, total_batches))
+    id_to_rec = {idx: rec for idx, rec in indexed}
+
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = [(batch, ex.submit(_run_batch, batch)) for batch in batches]
+        for batch, fut in futs:
+            try:
+                ai_items = fut.result()
+                with done_lock:
+                    completed_batches += 1
+                    audited_count += len(batch)
+                    if progress_fn:
+                        pct = 62.0 + (completed_batches / max(1, total_batches)) * 22.0
+                        progress_fn(pct, f"🤖 AI 正在逐段核对中英标色边界 ({completed_batches}/{total_batches} 批)...")
+
+                for item in ai_items:
+                    pid = item.get("para_id")
+                    if pid not in id_to_rec:
+                        continue
+                    rec = id_to_rec[pid]
+                    verdict = (item.get("verdict") or "").strip().lower()
+                    sp_list = item.get("spans") or []
+                    if verdict != "adjusted" or not sp_list:
+                        continue
+
+                    lib_cn = rec["row"]["cn_text"]
+                    lib_en = rec["row"]["en_text"]
+                    zh_pairs = [(x.get("zh_start", ""), x.get("zh_end", "")) for x in sp_list]
+                    en_pairs = [(x.get("en_start", ""), x.get("en_end", "")) for x in sp_list]
+
+                    new_zh = _resolve_ai_anchors_to_spans(lib_cn, zh_pairs, is_english=False)
+                    new_en = _resolve_ai_anchors_to_spans(lib_en, en_pairs, is_english=True)
+
+                    # Validate length sanity before applying AI calibration
+                    old_zh_total = sum(b - a for a, b in rec["merged_zh_spans"])
+                    if new_zh:
+                        new_zh_total = sum(b - a for a, b in new_zh)
+                        if old_zh_total > 0 and not (0.65 * old_zh_total <= new_zh_total <= 1.45 * old_zh_total + 25):
+                            new_zh = None
+                    eff_zh = new_zh if new_zh else rec["merged_zh_spans"]
+                    eff_zh_total = max(1, sum(b - a for a, b in eff_zh))
+
+                    if new_en:
+                        new_en_total = sum(b - a for a, b in new_en)
+                        # Typical English/Chinese char length ratio is ~3.5x–5.5x; guard against wild truncation
+                        if not (1.4 * eff_zh_total <= new_en_total <= 9.5 * eff_zh_total + 60):
+                            new_en = None
+
+                    changed = False
+                    if new_zh and new_zh != rec["merged_zh_spans"]:
+                        rec["merged_zh_spans"] = new_zh
+                        changed = True
+                    if new_en and new_en != rec["merged_en_spans"]:
+                        rec["merged_en_spans"] = new_en
+                        changed = True
+                    if changed:
+                        adjusted_count += 1
+                        if log_fn:
+                            log_fn(f"  🤖 AI 校准标色边界：《{rec['row']['article_title']}》中英底纹已精准对齐")
+            except Exception as ex_b:
+                failed_batches += 1
+                if log_fn:
+                    err_s = format_friendly_api_error(ex_b, total_keys=len(pool)) if callable(format_friendly_api_error) else str(ex_b)
+                    log_fn(f"  ⚠️ AI 批次核对受限，该批保持高精度本地对齐结果（{err_s}）")
+
+    return {
+        "audited": audited_count,
+        "adjusted": adjusted_count,
+        "failed_batches": failed_batches,
+    }
+
+
+def rescue_unmatched_quote_with_ai(
+    zh_quote: str,
+    en_quote: str,
+    citation_hint: str,
+    lib_idx: BilingualLibraryIndex,
+    pool: "ApiKeyPool",
+    model: str,
+    api_mode: str = "auto",
+    rotation_mode: str = "round_robin",
+) -> Optional[Dict]:
+    """Use Gemini AI to check if a heavily-revised quote matches one of the top candidate paragraphs in `lib_idx`."""
+    if not callable(call_gemini_json):
+        return None
+    cands = lib_idx.retrieve_candidates(zh_quote, citation_hint=citation_hint, top_k=5)
+    if not cands:
+        return None
+
+    sys_p = (
+        "你是神学文献查证专家。请判断讲道稿中的这段蓝色加粗引文是否出自候选的《话在肉身显现》总库段落之一（注意：出书版总库可能对旧版讲道稿引文做过较大字词修订），"
+        "还是属于《圣经》经文或总库未收录内容。\n"
+        "- 若确认出自某个候选段落，设 `matched_candidate_id` 为其编号（0~4）、`is_bible_verse=false`，并逐字原样复制该候选段 `cn_text` 中对应句子开头 8~16 字 (`zh_start`) 与结尾 8~16 字 (`zh_end`)，以及 `en_text` 中对应句子开头 5~10 词 (`en_start`) 与结尾 5~10 词 (`en_end`)；\n"
+        "- 若均不匹配，设 `matched_candidate_id=-1`，四个锚点填空字符串 `\"\"`，并根据内容判断是否为《圣经》经文 (`is_bible_verse`)。"
+    )
+    user_p = json.dumps(
+        {
+            "quote_zh": zh_quote,
+            "quote_en": en_quote,
+            "citation_hint": citation_hint,
+            "candidates": [
+                {
+                    "id": idx_c,
+                    "title": c["article_title"],
+                    "cn_text": c["cn_text"][:2600],
+                    "en_text": c["en_text"][:4500],
+                }
+                for idx_c, c in enumerate(cands)
+            ],
+        },
+        ensure_ascii=False,
+    )
+    try:
+        res = call_gemini_json(
+            api_key=pool,
+            model=model,
+            system_instruction=sys_p,
+            user_prompt=user_p,
+            json_schema=_AI_RESCUE_SCHEMA,
+            api_mode=api_mode,
+            max_retries=2,
+            rotation_mode=rotation_mode,
+        )
+        cid = int(res.get("matched_candidate_id", -1))
+        if bool(res.get("is_bible_verse", False)):
+            return {"is_bible_verse": True}
+        if 0 <= cid < len(cands):
+            chosen = cands[cid]
+            ai_zh = _resolve_ai_anchors_to_spans(chosen["cn_text"], [(res.get("zh_start", ""), res.get("zh_end", ""))], is_english=False)
+            ai_en = _resolve_ai_anchors_to_spans(chosen["en_text"], [(res.get("en_start", ""), res.get("en_end", ""))], is_english=True)
+            if ai_zh:
+                z_exp = ai_zh[0]
+                e_exp = ai_en[0] if ai_en else locate_en_used_span(
+                    chosen["en_text"],
+                    en_quote,
+                    z_exp,
+                    len(chosen["cn_text"]),
+                    lib_cn=chosen["cn_text"],
+                )
+                return {
+                    "row": chosen,
+                    "zh_span": z_exp,
+                    "en_span": e_exp,
+                    "matched_en_quote": en_quote,
+                    "matched_zh_quote": zh_quote,
+                    "matched_loose_span_len": len(normalize_cn_loose(zh_quote)),
+                    "cn_sim": 0.90,
+                    "score": 1.0,
+                }
+            # Fallback window alignment inside `chosen`
+            q_loose = normalize_cn_loose(zh_quote)
+            c_loose = chosen["cn_loose"]
+            l_map = chosen["loose_to_raw"]
+            sm = difflib.SequenceMatcher(None, q_loose, c_loose, autojunk=False)
+            blocks = _prune_outlier_edge_blocks([b for b in sm.get_matching_blocks() if b.size >= 2], max_small_size=2)
+            if blocks:
+                matched = sum(b.size for b in blocks)
+                if matched / max(1, len(q_loose)) >= 0.38:
+                    z_raw = (l_map[blocks[0].b], l_map[blocks[-1].b + blocks[-1].size - 1] + 1)
+                    z_exp = _expand_span_terminal_punct(chosen["cn_text"], z_raw[0], z_raw[1])
+                    e_exp = locate_en_used_span(
+                        chosen["en_text"],
+                        en_quote,
+                        z_exp,
+                        len(chosen["cn_text"]),
+                        lib_cn=chosen["cn_text"],
+                    )
+                    return {
+                        "row": chosen,
+                        "zh_span": z_exp,
+                        "en_span": e_exp,
+                        "matched_en_quote": en_quote,
+                        "matched_zh_quote": zh_quote,
+                        "matched_loose_span_len": len(q_loose),
+                        "cn_sim": matched / max(1, len(q_loose)),
+                        "score": 1.0,
+                    }
+    except Exception:
+        return None
+    return None
 
 
 def _merge_intervals(spans: Sequence[Tuple[int, int]]) -> List[Tuple[int, int]]:
@@ -1550,11 +2322,14 @@ def render_sermon_dedup_report_docx(
     sermon_summaries: Sequence[Dict],
     total_quotes_found: int,
     unique_paras_extracted: int,
-    duplicate_records: Sequence[Dict],
+    cross_duplicate_records: Sequence[Dict],
+    intra_merged_records: Sequence[Dict],
     unmatched_quotes: Sequence[Dict],
+    bible_quotes: Sequence[Dict],
     unmatched_titles: Sequence[str],
+    ai_audit_note: str = "",
 ) -> Path:
-    """Render a structured Word `.docx` verification & duplicate-citation report."""
+    """Render a structured Word `.docx` verification & cross-sermon duplicate-citation report."""
     doc_root = ET.Element(f"{W}document")
     body = ET.SubElement(doc_root, f"{W}body")
 
@@ -1562,10 +2337,14 @@ def render_sermon_dedup_report_docx(
 
     summary_lines = (
         f"排查讲道稿篇数：{len(sermon_summaries)} 篇  ｜  "
-        f"识别蓝色加粗神话总处数：{total_quotes_found} 处  ｜  "
-        f"去重后摘取总库唯一段落数：{unique_paras_extracted} 段  ｜  "
-        f"重复引用合并段落数：{len(duplicate_records)} 段"
+        f"识别七卷书神话引用：{total_quotes_found} 处  ｜  "
+        f"去重摘取总库唯一段落：{unique_paras_extracted} 段  ｜  "
+        f"跨篇重复引用段落：{len(cross_duplicate_records)} 段  ｜  "
+        f"单篇内多句合并段落：{len(intra_merged_records)} 段"
     )
+    if ai_audit_note:
+        summary_lines += f"\n核对模式：{ai_audit_note}"
+
     p_sum = ET.Element(f"{W}p")
     pPr_s = ET.SubElement(p_sum, f"{W}pPr")
     ET.SubElement(pPr_s, f"{W}spacing", {f"{W}before": "0", f"{W}after": "100", f"{W}line": "360", f"{W}lineRule": "exact"})
@@ -1573,21 +2352,14 @@ def render_sermon_dedup_report_docx(
     body.append(p_sum)
 
     if unmatched_titles:
-        body.append(_make_article_heading_paragraph(f"一、未在指定文件夹找到的讲道稿篇目（共 {len(unmatched_titles)} 篇）", space_before=120))
+        body.append(_make_article_heading_paragraph(f"未在指定文件夹找到的讲道稿篇目（共 {len(unmatched_titles)} 篇）", space_before=120))
         for ut in unmatched_titles:
             pu = ET.Element(f"{W}p")
             pu.append(docx_xml_utils.make_run(f"• {ut}"))
             body.append(pu)
 
-    sec_dup_title = (
-        f"重复引用与同段多句合并明细（共 {len(duplicate_records)} 段，均已去重合并摘取一次）"
-        if duplicate_records
-        else "重复引用明细（本次排查的所有神话段落均无跨篇/重复引用）"
-    )
-    body.append(_make_article_heading_paragraph(sec_dup_title, space_before=140))
-
-    if duplicate_records:
-        col_w = (900, 2700, 5200, 5770)  # Total = 14570 dxa
+    def _append_dup_table(records: Sequence[Dict], is_cross_sermon: bool):
+        col_w = (900, 2800, 5100, 5770)  # Total = 14570 dxa
         tbl = _make_bordered_table(col_w)
         hdr_tr = ET.SubElement(tbl, f"{W}tr")
         for w_c, h_txt in zip(
@@ -1607,14 +2379,17 @@ def render_sermon_dedup_report_docx(
                 )
             )
 
-        for idx, rec in enumerate(duplicate_records, start=1):
+        for idx, rec in enumerate(records, start=1):
             row = rec["row"]
             occs = rec["occurrences"]
             unique_spans_set = {occ["zh_span"] for occ in occs}
-            dup_kind = "【同一段不同句合并】" if len(unique_spans_set) > 1 else "【相同内容重复引用】"
+            if is_cross_sermon:
+                dup_kind = "【跨篇同段不同句合并】" if len(unique_spans_set) > 1 else "【跨篇相同内容重复引用】"
+            else:
+                dup_kind = "【单篇内同段多处/跳句合并】"
             occ_lines = [dup_kind]
             for o_i, occ in enumerate(occs, start=1):
-                q_prev = occ["zh_quote"]
+                q_prev = occ.get("matched_zh_quote") or occ["zh_quote"]
                 if len(q_prev) > 90:
                     q_prev = q_prev[:88] + "……"
                 occ_lines.append(f"{o_i}. 讲道稿《{occ['sermon_title']}》：\n   “{q_prev}”")
@@ -1634,17 +2409,38 @@ def render_sermon_dedup_report_docx(
             )
         body.append(tbl)
 
+    # Section 1: Multi-sermon cross-article duplicates (the primary requirement from flowchart!)
+    sec1_title = (
+        f"一、多篇讲道稿跨篇重复引用明细（共 {len(cross_duplicate_records)} 段，已自动去重并合并标色）"
+        if cross_duplicate_records
+        else f"一、多篇讲道稿跨篇重复引用明细（本次排查的 {len(sermon_summaries)} 篇讲道稿之间无跨篇重复引用的神话段落）"
+    )
+    body.append(_make_article_heading_paragraph(sec1_title, space_before=140))
+    if cross_duplicate_records:
+        _append_dup_table(cross_duplicate_records, is_cross_sermon=True)
+
+    # Section 2: Intra-sermon multi-segment merges (e.g. `（是。）` dialogue splits or `……` omissions within 1 sermon)
+    if intra_merged_records:
+        body.append(
+            _make_article_heading_paragraph(
+                f"二、单篇讲道稿内部同段多句/省略号跳句合并说明（共 {len(intra_merged_records)} 段，同一段内已精准分段标色）",
+                space_before=160,
+            )
+        )
+        _append_dup_table(intra_merged_records, is_cross_sermon=False)
+
+    # Section 3: Genuine unmatched quotes vs recognized Bible verses
     if unmatched_quotes:
         body.append(
             _make_article_heading_paragraph(
-                f"附：未在所给中英总库中匹配到的蓝色加粗片段（共 {len(unmatched_quotes)} 处，请核查总库是否包含对应篇目）",
+                f"附一：未在当前中英总库匹配到的神话片段（共 {len(unmatched_quotes)} 处，请核查总库是否缺少对应分篇）",
                 space_before=180,
             )
         )
         u_col_w = (900, 3200, 5235, 5235)
         u_tbl = _make_bordered_table(u_col_w)
         u_hdr = ET.SubElement(u_tbl, f"{W}tr")
-        for w_c, h_txt in zip(u_col_w, ("序号", "讲道稿篇名", "讲道稿蓝色加粗中文内容", "讲道稿蓝色加粗英文内容")):
+        for w_c, h_txt in zip(u_col_w, ("序号", "讲道稿篇名与标注出处", "讲道稿蓝色加粗中文内容", "讲道稿蓝色加粗英文内容")):
             u_hdr.append(
                 _make_shaded_cell(
                     width_dxa=w_c,
@@ -1665,6 +2461,38 @@ def render_sermon_dedup_report_docx(
             utr.append(_make_shaded_cell(u_col_w[3], uq.get("en_quote") or "", [], is_english=True, first_line_indent=0, font_sz_half_pt="21"))
         body.append(u_tbl)
 
+    if bible_quotes:
+        sec_b_prefix = "附二" if unmatched_quotes else "附"
+        body.append(
+            _make_article_heading_paragraph(
+                f"{sec_b_prefix}：识别到的《圣经》蓝色加粗经文（共 {len(bible_quotes)} 处，非七卷书总库段落，不纳入摘取）",
+                space_before=160,
+            )
+        )
+        b_col_w = (900, 3200, 5235, 5235)
+        b_tbl = _make_bordered_table(b_col_w)
+        b_hdr = ET.SubElement(b_tbl, f"{W}tr")
+        for w_c, h_txt in zip(b_col_w, ("序号", "讲道稿篇名与经文出处", "蓝色加粗中文经文", "蓝色加粗英文经文")):
+            b_hdr.append(
+                _make_shaded_cell(
+                    width_dxa=w_c,
+                    full_text=h_txt,
+                    used_spans=[],
+                    first_line_indent=0,
+                    font_sz_half_pt="22",
+                    bold=True,
+                    header_fill="E0F2FE",
+                )
+            )
+        for b_i, bq in enumerate(bible_quotes, start=1):
+            btr = ET.SubElement(b_tbl, f"{W}tr")
+            btr.append(_make_shaded_cell(b_col_w[0], str(b_i), [], first_line_indent=0, font_sz_half_pt="21"))
+            bref = f"\n（圣经出处：{bq['bible_ref']}）" if bq.get("bible_ref") else "\n（圣经经文）"
+            btr.append(_make_shaded_cell(b_col_w[1], f"{bq['sermon_title']}{bref}", [], first_line_indent=0, font_sz_half_pt="21"))
+            btr.append(_make_shaded_cell(b_col_w[2], bq["zh_quote"], [], first_line_indent=0, font_sz_half_pt="21"))
+            btr.append(_make_shaded_cell(b_col_w[3], bq.get("en_quote") or "", [], is_english=True, first_line_indent=0, font_sz_half_pt="21"))
+        body.append(b_tbl)
+
     body.append(ET.Element(f"{W}p"))
     _append_landscape_sectpr(body)
     return _write_standard_word_package(report_path, doc_root)
@@ -1682,6 +2510,11 @@ def run_sermon_god_words_pipeline(
     direct_sermon_paths: Sequence[Union[str, Path]] = (),
     output_mode: str = "merged",  # 'merged' | 'per_sermon' | 'both'
     date_str: str = "",
+    api_key: Union[str, List[str], "ApiKeyPool"] = "",
+    model: str = "gemini-3.5-flash-lite",
+    api_mode: str = "auto",
+    rotation_mode: str = "round_robin",
+    enable_ai: bool = True,
     log_fn: Optional[Callable[[str], None]] = None,
     progress_fn: Optional[Callable[[float, str], None]] = None,
 ) -> Dict:
@@ -1689,9 +2522,9 @@ def run_sermon_god_words_pipeline(
     Execute the complete 讲道稿排查神话 pipeline:
       - Resolves sermon `.docx` files via title search and/or direct paths;
       - Indexes the 2-column `[中文 | 英文]` master library;
-      - Extracts Blue+Bold God's words, matches full library paragraphs, merges duplicate/same-paragraph
-        spans with Paint-Bucket Light-Blue (`#DEEBF6`) shading, outputs grouped by `篇目名`, and writes
-        the Word Duplicate & Verification Report.
+      - Extracts Blue+Bold God's words (splitting `……` omissions into exact segments & tagging Bible verses);
+      - Matches full library paragraphs & calibrates Chinese + English `#DEEBF6` shading bounds via Gemini AI;
+      - Outputs grouped by `篇目名` and writes the Word Cross-Sermon Duplicate & Verification Report.
     """
     def _log(msg: str):
         if log_fn:
@@ -1708,6 +2541,13 @@ def run_sermon_god_words_pipeline(
         fallback=datetime.now().strftime("%Y%m%d"),
         max_len=16,
     )
+
+    pool = None
+    if enable_ai and api_key and ApiKeyPool is not None:
+        try:
+            pool = api_key if isinstance(api_key, ApiKeyPool) else ApiKeyPool(api_key, rotation_mode=rotation_mode)
+        except Exception:
+            pool = None
 
     _prog(3.0, "正在定位待排查的讲道稿文档...")
     disc = resolve_sermon_input_files(
@@ -1732,12 +2572,45 @@ def run_sermon_god_words_pipeline(
 
     para_registry: Dict[str, Dict] = {}
     unmatched_quotes: List[Dict] = []
+    bible_quotes: List[Dict] = []
     sermon_summaries: List[Dict] = []
     total_quotes_found = 0
 
+    def _register_hit(hit_obj: Dict, s_idx: int, s_title: str, s_fname: str, orig_zh_q: str, first_owned_keys: List[str]):
+        lib_row = hit_obj["row"]
+        pkey = lib_row["para_key"]
+        occ_entry = {
+            "sermon_idx": s_idx,
+            "sermon_title": s_title,
+            "sermon_file": s_fname,
+            "zh_quote": orig_zh_q,
+            "matched_zh_quote": hit_obj.get("matched_zh_quote") or orig_zh_q,
+            "en_quote": hit_obj["matched_en_quote"],
+            "zh_span": hit_obj["zh_span"],
+            "en_span": hit_obj["en_span"],
+        }
+        if pkey not in para_registry:
+            para_registry[pkey] = {
+                "para_key": pkey,
+                "row": lib_row,
+                "first_sermon_idx": s_idx,
+                "first_sermon_title": s_title,
+                "occurrences": [occ_entry],
+            }
+            first_owned_keys.append(pkey)
+            _log(f"  ✅ 匹配总库《{lib_row['article_title']}》段落（首次摘取）")
+        else:
+            para_registry[pkey]["occurrences"].append(occ_entry)
+            prev_owner_idx = para_registry[pkey]["first_sermon_idx"]
+            prev_owner = para_registry[pkey]["first_sermon_title"]
+            if prev_owner_idx != s_idx:
+                _log(f"  🔁 检出跨篇重复段落《{lib_row['article_title']}》（已与《{prev_owner}》合并标色，不重复摘取）")
+            else:
+                _log(f"  🔗 同篇内同段合并标色：《{lib_row['article_title']}》")
+
     total_sermons = len(sermon_files)
     for s_idx, s_path in enumerate(sermon_files):
-        pct = 15.0 + (s_idx / max(1, total_sermons)) * 65.0
+        pct = 15.0 + (s_idx / max(1, total_sermons)) * 45.0
         _prog(pct, f"[{s_idx + 1}/{total_sermons}] 正在排查讲道稿：{s_path.name}...")
         _log(f"\n📄 === [{s_idx + 1}/{total_sermons}] 排查讲道稿：{s_path.name} ===")
 
@@ -1745,7 +2618,7 @@ def run_sermon_god_words_pipeline(
         s_title = ext["sermon_title"]
         q_list = ext["quotes"]
 
-        # Check if any adjacent cross-row quotes (`ends_at_end` -> `starts_at_zero`) belong to 1 library paragraph
+        # Reassemble adjacent cross-row split quotes (`ends_at_end` -> `starts_at_zero`) when they belong to 1 paragraph
         merged_q_list: List[Dict] = []
         qi = 0
         while qi < len(q_list):
@@ -1760,19 +2633,20 @@ def run_sermon_god_words_pipeline(
                 nxt_q = q_list[qi + 1]
                 comb_zh = cur_q["zh_quote"] + nxt_q["zh_quote"]
                 comb_en = (cur_q["en_quote"] + " " + nxt_q["en_quote"]).strip()
-                comb_hit = match_quote_to_library(
+                comb_hits = match_quote_with_ellipsis_support(
                     comb_zh,
                     comb_en,
                     nxt_q["citation_hint"] or cur_q["citation_hint"],
                     lib_idx,
                 )
-                if comb_hit is not None and comb_hit["cn_sim"] >= 0.90:
+                if len(comb_hits) == 1 and comb_hits[0]["cn_sim"] >= 0.90:
                     merged_q_list.append({
                         **cur_q,
                         "zh_quote": comb_zh,
                         "en_quote": comb_en,
                         "citation_hint": nxt_q["citation_hint"] or cur_q["citation_hint"],
-                        "pre_matched": comb_hit,
+                        "bible_ref": nxt_q.get("bible_ref") or cur_q.get("bible_ref", ""),
+                        "pre_matched_list": comb_hits,
                     })
                     qi += 2
                     continue
@@ -1783,15 +2657,55 @@ def run_sermon_god_words_pipeline(
         first_owned_keys: List[str] = []
 
         for q_item in merged_q_list:
-            total_quotes_found += 1
-            hit = q_item.get("pre_matched") or match_quote_to_library(
+            # Explicit Bible verse citation (`（太16:26）`, `(John 12:48)`, etc.)
+            if q_item.get("bible_ref"):
+                bible_quotes.append({
+                    "sermon_idx": s_idx,
+                    "sermon_title": s_title,
+                    "sermon_file": s_path.name,
+                    "zh_quote": q_item["zh_quote"],
+                    "en_quote": q_item["en_quote"],
+                    "bible_ref": q_item["bible_ref"],
+                })
+                _log(f"  📖 识别为《圣经》经文（{q_item['bible_ref']}），自动跳过总库摘取")
+                continue
+
+            hits = q_item.get("pre_matched_list") or match_quote_with_ellipsis_support(
                 q_item["zh_quote"],
                 q_item["en_quote"],
                 q_item["citation_hint"],
                 lib_idx,
                 all_row_en_quotes=q_item.get("all_row_en_quotes") or (),
             )
-            if hit is None:
+
+            # AI rescue if local matching returned empty and API Key is active
+            if not hits and pool is not None:
+                ai_resc = rescue_unmatched_quote_with_ai(
+                    q_item["zh_quote"],
+                    q_item["en_quote"],
+                    q_item["citation_hint"],
+                    lib_idx,
+                    pool=pool,
+                    model=model,
+                    api_mode=api_mode,
+                    rotation_mode=rotation_mode,
+                )
+                if ai_resc is not None:
+                    if ai_resc.get("is_bible_verse"):
+                        bible_quotes.append({
+                            "sermon_idx": s_idx,
+                            "sermon_title": s_title,
+                            "sermon_file": s_path.name,
+                            "zh_quote": q_item["zh_quote"],
+                            "en_quote": q_item["en_quote"],
+                            "bible_ref": "AI 识别圣经经文",
+                        })
+                        _log(f"  📖 AI 核实为《圣经》经文，自动跳过总库摘取：“{q_item['zh_quote'][:35]}……”")
+                        continue
+                    hits = [ai_resc]
+
+            total_quotes_found += 1
+            if not hits:
                 unmatched_quotes.append({
                     "sermon_idx": s_idx,
                     "sermon_title": s_title,
@@ -1804,31 +2718,8 @@ def run_sermon_god_words_pipeline(
                 continue
 
             matched_in_sermon += 1
-            lib_row = hit["row"]
-            pkey = lib_row["para_key"]
-            occ_entry = {
-                "sermon_idx": s_idx,
-                "sermon_title": s_title,
-                "sermon_file": s_path.name,
-                "zh_quote": q_item["zh_quote"],
-                "en_quote": hit["matched_en_quote"],
-                "zh_span": hit["zh_span"],
-                "en_span": hit["en_span"],
-            }
-            if pkey not in para_registry:
-                para_registry[pkey] = {
-                    "para_key": pkey,
-                    "row": lib_row,
-                    "first_sermon_idx": s_idx,
-                    "first_sermon_title": s_title,
-                    "occurrences": [occ_entry],
-                }
-                first_owned_keys.append(pkey)
-                _log(f"  ✅ 匹配总库《{lib_row['article_title']}》段落（首次摘取）")
-            else:
-                para_registry[pkey]["occurrences"].append(occ_entry)
-                prev_owner = para_registry[pkey]["first_sermon_title"]
-                _log(f"  🔁 检出相同总库段落《{lib_row['article_title']}》（已与《{prev_owner}》合并标色，不重复摘取）")
+            for h_sub in hits:
+                _register_hit(h_sub, s_idx, s_title, s_path.name, q_item["zh_quote"], first_owned_keys)
 
         sermon_summaries.append({
             "sermon_idx": s_idx,
@@ -1841,21 +2732,51 @@ def run_sermon_god_words_pipeline(
 
     # Compute union of used spans (`merged_zh_spans` & `merged_en_spans`) per unique library paragraph
     all_unique_records: List[Dict] = []
-    duplicate_records: List[Dict] = []
+    cross_duplicate_records: List[Dict] = []
+    intra_merged_records: List[Dict] = []
+
     for pkey, rec in para_registry.items():
         rec["merged_zh_spans"] = _merge_intervals([o["zh_span"] for o in rec["occurrences"]])
         rec["merged_en_spans"] = _merge_intervals([o["en_span"] for o in rec["occurrences"]])
         all_unique_records.append(rec)
-        if len(rec["occurrences"]) >= 2:
-            duplicate_records.append(rec)
+        distinct_sermons = {o["sermon_idx"] for o in rec["occurrences"]}
+        if len(distinct_sermons) >= 2:
+            cross_duplicate_records.append(rec)
+        elif len(rec["occurrences"]) >= 2:
+            intra_merged_records.append(rec)
 
     all_unique_records.sort(key=lambda r: r["row"]["sort_key"])
-    duplicate_records.sort(key=lambda r: r["row"]["sort_key"])
+    cross_duplicate_records.sort(key=lambda r: r["row"]["sort_key"])
+    intra_merged_records.sort(key=lambda r: r["row"]["sort_key"])
+
+    # Phase 2: Gemini AI 逐段核对中英标色边界
+    used_local_fallback = False
+    ai_adjusted_count = 0
+    ai_audit_note = "高精度本地中英句界对齐模式（未配置 API Key 或已关闭 AI 开关）"
+    if pool is not None and all_unique_records:
+        _prog(62.0, f"🤖 正在使用 AI ({model}) 逐段核对 {len(all_unique_records)} 段中英标色边界...")
+        _log(f"\n🤖 启动 AI 双语标色核对（模型：{model}，共 {len(all_unique_records)} 段）...")
+        ai_stats = verify_sermon_spans_with_ai(
+            all_unique_records=all_unique_records,
+            pool=pool,
+            model=model,
+            api_mode=api_mode,
+            rotation_mode=rotation_mode,
+            log_fn=log_fn,
+            progress_fn=progress_fn,
+        )
+        ai_adjusted_count = ai_stats["adjusted"]
+        if ai_stats["audited"] > 0:
+            ai_audit_note = f"AI 双语核对已完成（模型：{model}，逐段核实 {ai_stats['audited']} 段，微调校准 {ai_adjusted_count} 段）"
+            _log(f"✅ {ai_audit_note}")
+        else:
+            used_local_fallback = True
+            ai_audit_note = "AI 接口暂时受限，已自动使用高精度本地中英句界对齐结果"
 
     saved_files: List[str] = []
     mode_norm = (output_mode or "merged").strip().lower()
 
-    _prog(84.0, "正在生成神话摘取标色文档...")
+    _prog(86.0, "正在生成神话摘取标色文档...")
     if mode_norm in ("merged", "both"):
         if len(sermon_summaries) == 1:
             s_lbl = docx_xml_utils.sanitize_filename_part(sermon_summaries[0]["sermon_title"], fallback="讲道稿", max_len=80)
@@ -1882,7 +2803,7 @@ def run_sermon_god_words_pipeline(
             saved_files.append(str(s_out_p))
             _log(f"  📄 已生成单篇摘取文档：{s_out_p.name}（摘取 {len(owned_recs)} 段）")
 
-    _prog(93.0, "正在生成重复引用与排查汇总报告...")
+    _prog(94.0, "正在生成重复引用与排查汇总报告...")
     rep_name = f"讲道稿排查神话_重复引用报告_{eff_date}.docx"
     rep_path = docx_xml_utils.safe_join_output_file(out_d, rep_name)
     render_sermon_dedup_report_docx(
@@ -1890,21 +2811,28 @@ def run_sermon_god_words_pipeline(
         sermon_summaries=sermon_summaries,
         total_quotes_found=total_quotes_found,
         unique_paras_extracted=len(all_unique_records),
-        duplicate_records=duplicate_records,
+        cross_duplicate_records=cross_duplicate_records,
+        intra_merged_records=intra_merged_records,
         unmatched_quotes=unmatched_quotes,
+        bible_quotes=bible_quotes,
         unmatched_titles=unmatched_titles,
+        ai_audit_note=ai_audit_note,
     )
     saved_files.append(str(rep_path))
     _log(f"📋 已生成排查与重复引用报告：{rep_path.name}")
 
-    _prog(100.0, f"排查完成：共摘取 {len(all_unique_records)} 段唯一神话，合并重复 {len(duplicate_records)} 段！")
+    _prog(100.0, f"排查完成：共摘取 {len(all_unique_records)} 段唯一神话，跨篇重复 {len(cross_duplicate_records)} 段！")
     return {
         "saved_files": saved_files,
         "report_path": str(rep_path),
         "sermon_count": len(sermon_summaries),
         "total_quotes_found": total_quotes_found,
         "unique_paras_extracted": len(all_unique_records),
-        "duplicate_paras_count": len(duplicate_records),
+        "duplicate_paras_count": len(cross_duplicate_records),
+        "intra_merged_count": len(intra_merged_records),
         "unmatched_quotes_count": len(unmatched_quotes),
+        "bible_quotes_count": len(bible_quotes),
+        "ai_adjusted_count": ai_adjusted_count,
+        "used_local_fallback": used_local_fallback,
         "unmatched_titles": unmatched_titles,
     }

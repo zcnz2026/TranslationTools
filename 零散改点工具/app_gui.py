@@ -139,7 +139,7 @@ try:
 except ImportError:
     _updater_mod = None
 
-RAW_APP_VERSION = "2.0.0"
+RAW_APP_VERSION = "2.0.1"
 APP_VERSION = f"v{RAW_APP_VERSION}"
 check_for_updates = getattr(_updater_mod, "check_for_updates", None)
 download_and_apply_update = getattr(_updater_mod, "download_and_apply_update", None)
@@ -2288,6 +2288,7 @@ class ScatteredRevisionApp:
         self.sm_lib_dir_var = tk.StringVar(value="")
         self.sm_output_dir_var = tk.StringVar(value="")
         self.sm_output_mode_var = tk.StringVar(value="merged")
+        self.sm_enable_ai_var = tk.BooleanVar(value=True)
         self.sm_date_var = tk.StringVar(value=datetime.now().strftime("%Y%m%d"))
         self.sm_summary_var = tk.StringVar(value="当前共输入 0 个讲道稿篇名  ｜  直接选入 0 份讲道稿文档")
         self.sm_progress_var = tk.DoubleVar(value=0.0)
@@ -2571,6 +2572,7 @@ class ScatteredRevisionApp:
                 self.dd_export_deduped_var.set(bool(cfg.get("dd_export_deduped", True)))
                 self.dd_balance_cols_var.set(bool(cfg.get("dd_balance_cols", True)))
                 self.fel_enable_ai_var.set(bool(cfg.get("fel_enable_ai", True)))
+                self.sm_enable_ai_var.set(bool(cfg.get("sm_enable_ai", True)))
             except Exception:
                 pass
 
@@ -2650,6 +2652,7 @@ class ScatteredRevisionApp:
             "dd_export_deduped": self.dd_export_deduped_var.get(),
             "dd_balance_cols": self.dd_balance_cols_var.get(),
             "fel_enable_ai": self.fel_enable_ai_var.get(),
+            "sm_enable_ai": self.sm_enable_ai_var.get(),
         }
         for keep_key in ("ing_google_oauth_dpapi", "ing_col_mapping"):
             if keep_key in self.settings:
@@ -4685,7 +4688,13 @@ class ScatteredRevisionApp:
             variable=self.sm_output_mode_var,
         ).pack(side=tk.LEFT, padx=(0, 16))
         ttk.Label(opt_row, text="后缀日期：").pack(side=tk.LEFT)
-        ttk.Entry(opt_row, textvariable=self.sm_date_var, width=10).pack(side=tk.LEFT, padx=(4, 0))
+        ttk.Entry(opt_row, textvariable=self.sm_date_var, width=10).pack(side=tk.LEFT, padx=(4, 14))
+        ttk.Checkbutton(
+            opt_row,
+            text="使用 AI 精准核对中英段落与标色边界（推荐）",
+            variable=self.sm_enable_ai_var,
+            command=self._save_settings,
+        ).pack(side=tk.LEFT)
 
         # 3. Action & Progress Bar
         run_frame = ttk.Frame(upper)
@@ -7598,16 +7607,30 @@ class ScatteredRevisionApp:
             "per_sermon": "按讲道稿分别单独输出",
             "both": "同时输出汇总与单篇文档",
         }
+        want_ai = bool(self.sm_enable_ai_var.get())
+        keys = self._get_all_keys_list()
+        model = self._get_model_id()
+        api_mode = self._get_api_mode_code()
+        rot_mode = self._get_rotation_mode_code()
+        effective_enable_ai = bool(want_ai and keys)
+        pool = ApiKeyPool(keys, rotation_mode=rot_mode) if effective_enable_ai else ""
+        ai_tag = (
+            f"AI 精准核对（{model}，{len(keys)} 个 Key）"
+            if effective_enable_ai
+            else ("未填 API Key，自动高精度本地对齐" if want_ai else "本地对齐模式")
+        )
+
         self._set_running(True, final_stage="正在启动讲道稿排查神话...", tab_key="sermon")
         self._log("=" * 64, target_tab="sermon")
         self._log(
-            f"⚡ 启动【讲道稿排查神话】 ｜ 篇目名单：{len(titles)} 个 ｜ 直接选入：{len(direct_files)} 份 ｜ 模式：{mode_label_map.get(out_mode, out_mode)}",
+            f"⚡ 启动【讲道稿排查神话】 ｜ 篇目名单：{len(titles)} 个 ｜ 直接选入：{len(direct_files)} 份 ｜ 模式：{mode_label_map.get(out_mode, out_mode)} ｜ {ai_tag}",
             target_tab="sermon",
         )
 
         def worker():
             try:
-                res = run_sermon_god_words_pipeline(
+                res = _call_compatible(
+                    run_sermon_god_words_pipeline,
                     bilingual_lib_dir=lib_dir,
                     output_dir=out_dir,
                     titles_list=titles,
@@ -7615,6 +7638,11 @@ class ScatteredRevisionApp:
                     direct_sermon_paths=direct_files,
                     output_mode=out_mode,
                     date_str=dt_str,
+                    api_key=pool,
+                    model=model,
+                    api_mode=api_mode,
+                    rotation_mode=rot_mode,
+                    enable_ai=effective_enable_ai,
                     log_fn=lambda m: self._log(m, target_tab="sermon"),
                     progress_fn=self._progress,
                 )
@@ -7623,15 +7651,21 @@ class ScatteredRevisionApp:
                 q_cnt = int(res.get("total_quotes_found") or 0)
                 u_cnt = int(res.get("unique_paras_extracted") or 0)
                 d_cnt = int(res.get("duplicate_paras_count") or 0)
+                intra_cnt = int(res.get("intra_merged_count") or 0)
                 unm_q = int(res.get("unmatched_quotes_count") or 0)
+                bib_q = int(res.get("bible_quotes_count") or 0)
+                ai_adj = int(res.get("ai_adjusted_count") or 0)
                 unm_t = list(res.get("unmatched_titles") or [])
 
                 files_str = "\n".join(saved[:14]) + (f"\n...（其余 {len(saved) - 14} 份见输出目录）" if len(saved) > 14 else "")
                 summary = (
-                    f"排查完成！共排查 {s_cnt} 篇讲道稿，识别蓝色加粗神话 {q_cnt} 处，"
-                    f"去重摘取总库唯一段落 {u_cnt} 段（其中跨篇/同段重复合并 {d_cnt} 段）"
+                    f"排查完成！共排查 {s_cnt} 篇讲道稿，识别神话引用 {q_cnt} 处，"
+                    f"去重摘取总库唯一段落 {u_cnt} 段（跨篇重复 {d_cnt} 段，单篇内合并 {intra_cnt} 段"
+                    + (f"，AI 校准边界 {ai_adj} 段）" if effective_enable_ai else "）")
                 )
                 extra = []
+                if bib_q:
+                    extra.append(f"📖 已自动过滤《圣经》经文：{bib_q} 处（详见报告）")
                 if unm_t:
                     extra.append(f"⚠️ 未找到篇目的讲道稿：{len(unm_t)} 篇（已列入报告）")
                 if unm_q:
@@ -7650,7 +7684,7 @@ class ScatteredRevisionApp:
                     )
                 )
             except Exception as ex:
-                err_msg = _format_exception_concise(ex)
+                err_msg = _format_exception_concise(ex, keys=keys)
                 self._log(f"❌ 排查出错：{err_msg}", target_tab="sermon")
                 self.log_queue.put(("done", (False, f"排查出错：{err_msg}", "sermon")))
                 self.log_queue.put(("popup_error", ("排查出错", err_msg)))
@@ -7691,8 +7725,8 @@ def _run_frozen_self_test() -> int:
     from ai_client import format_friendly_api_error as _ai_friendly_err
     from ai_client import local_align_col3_spans
 
-    if RAW_APP_VERSION != "2.0.0":
-        raise RuntimeError(f"RAW_APP_VERSION expected '2.0.0', got {RAW_APP_VERSION!r}")
+    if RAW_APP_VERSION != "2.0.1":
+        raise RuntimeError(f"RAW_APP_VERSION expected '2.0.1', got {RAW_APP_VERSION!r}")
 
     is_frozen = bool(getattr(sys, "frozen", False))
     if is_frozen and hasattr(sys, "_MEIPASS"):
@@ -7861,7 +7895,7 @@ def _run_frozen_self_test() -> int:
             raise RuntimeError("pipeline.resolve_sc1_input_docx_list missing in self-test")
 
         upd_ver = str(getattr(_upd_test, "APP_VERSION", "")).lstrip("vV")
-        expected_vers = ("2.0.0",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0")
+        expected_vers = ("2.0.1",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0", "2.0.1")
         if upd_ver not in expected_vers:
             raise RuntimeError(f"updater.APP_VERSION mismatch: {getattr(_upd_test, 'APP_VERSION', None)!r}")
         _ft_test_bytes = docx_xml_utils.synthesize_font_table_xml(_test_doc)
