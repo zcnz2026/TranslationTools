@@ -72,8 +72,10 @@ PKG_REL_URI = docx_xml_utils.PKG_REL_URI
 CONTENT_TYPES_URI = docx_xml_utils.CONTENT_TYPES_URI
 NS = docx_xml_utils.NS
 
-# Exact Office Theme Color: Blue, Accent 5, Lighter 80% (Screenshot 3 Paint-Bucket Shading)
-USED_SHD_HEX = "DEEBF6"
+# Exact Office 2024+ Theme Color: Dark Teal, Accent 1, Lighter 80% ("深青，个性色 1，淡色 80%")
+USED_SHD_HEX = "C1E4F5"
+USED_SHD_THEME_FILL = "accent1"
+USED_SHD_THEME_TINT = "33"
 USED_SHD_MARK = f"shd:{USED_SHD_HEX}"
 
 _WS_RE = re.compile(r"[\s\u3000\u200b\u200c\ufeff]+")
@@ -86,13 +88,36 @@ _TRAILING_DATE_TAG_RE = re.compile(
 )
 _LANG_FILE_PREFIX_RE = re.compile(r"^(?:中英[^\W\d_]{0,4}|[A-Z]{2,4})[\s_]+")
 _PUNCT_BRIDGE_ONLY_RE = re.compile(
-    r"^(?:[\s\u3000，,。；;：:？！?!、—–\-…·]+|（或作[：:][^）]{1,16}）|\(or\s+[^)]{1,24}\))+$",
+    r"^(?:[ \t\u3000，,。；;：:？！?!、—–\-…·]+|（或作[：:][^）]{1,16}）|\(or\s+[^)]{1,24}\))+$",
     re.IGNORECASE,
 )
 _QUOTE_BOUNDARY_SPLIT_RE = re.compile(r'[”"』」]\s*(?:《[^》]*》|\([^)]*\)|（[^）]*）)?\s*[“"『「]')
 _OUTER_QUOTES_CHARS = "“”\"'‘’「」『』«»"
-_CITATION_BOOK_RE = re.compile(r"《([^》]{2,100})》")
-_EN_CITATION_PAREN_RE = re.compile(r"\((?:The\s+Word|Vol\.)[^)]{3,160}\)", re.IGNORECASE)
+_CITATION_BOOK_RE = re.compile(r"《([^》]{1,120})》")
+_EN_CITATION_PAREN_RE = re.compile(
+    r"\(\s*(?:The\s+Word|Vol\.|Adapted\s+from|Excerpted\s+from|Follow\s+the\s+Lamb)[^)]{2,200}\)",
+    re.IGNORECASE,
+)
+_LEADING_QUOTE_INTRO_CN_RE = re.compile(
+    r"^[\s\u3000，,。；;—\-]*(?:正如|就像|诚如|如)?(?:全能神|主耶稣|耶稣基督|耶稣|耶和华神|耶和华|经上|圣经上|神的话|神话语|主的话|神|主)"
+    r"[^\n“”\"『「。？！]{0,14}?(?:说|道|记载|记着说|所说|揭示|警告|告诫|要求|应许|预言|教导|交通|解剖|斥责[^\n“”\"：:]{0,10})?\s*[：:,，]\s*"
+)
+_LEADING_QUOTE_INTRO_EN_RE = re.compile(
+    r"^[\s,;.\-—]*(?:As\s+)?(?:Almighty\s+God|The\s+Lord\s+Jesus|Lord\s+Jesus|Jesus\s+Christ|Jesus|Jehovah\s+God|Jehovah|God’s\s+words?|God's\s+words?|God|The\s+Scriptures?|The\s+Bible)"
+    r"[^:\n“”\"]{0,36}?(?:says?|said|states?|stated|warns?|warned|rebuked[^:\n“”\"]{0,25}|prophesied|taught|declares?|declared|fellowshipped|asked)\s*[,:]\s*",
+    re.IGNORECASE,
+)
+_TRAILING_CITATION_STRIP_RE = re.compile(
+    r"(?:[\s\u3000—\-―·・]*(?:（\s*(?:摘自|选自|出自|改编自)?\s*《[^》]+》[^）]*）|《[^》]+》|"
+    r"\(\s*(?:The\s+Word|Vol\.|Adapted\s+from|Excerpted\s+from|Follow\s+the\s+Lamb)[^)]*\)))+[\s\u3000。.，,；;]*$",
+    re.IGNORECASE,
+)
+_PURE_CITATION_SEGMENT_RE = re.compile(
+    r"^[\s\u3000—\-―·・。.，,；;:：”\"'’（）\(\)]*(?:摘自|选自|出自|改编自)?[\s\u3000]*"
+    r"(?:《[^》]*》|\(\s*(?:The\s+Word|Vol\.|Adapted\s+from|Excerpted\s+from|Follow\s+the\s+Lamb)[^)]*\))"
+    r"[\s\u3000—\-―·・。.，,；;:：”\"'’（）\(\)]*$",
+    re.IGNORECASE,
+)
 _BIBLE_REF_CN_RE = re.compile(
     r"[（\(]\s*((?:马太福音|马可福音|路加福音|约翰福音|使徒行传|罗马书|哥林多[前后]书|启示录|创世记|出埃及记|诗篇|箴言|约伯记|"
     r"太|可|路|约[一二三]?|徒|罗|林[前后]|加|弗|腓|西|帖[前后]|提[前后]|多|门|来|雅|彼[前后]|犹|启|"
@@ -177,6 +202,7 @@ def _is_generated_sermon_artifact(name: str) -> bool:
     skip_toks = (
         "讲道稿排查神话",
         "神话摘取",
+        "中文蓝色文字",
         "重复引用报告",
         "_提取三语原稿_",
         "_完整留底版",
@@ -459,23 +485,99 @@ def _build_style_rpr_map(styles_bytes: Optional[bytes]) -> Dict[str, Tuple[Optio
     return resolved_map
 
 
-def _extract_cell_blue_bold_spans(
+def _parse_citation_and_bible_from_tail(snippet: str) -> Tuple[str, str, int]:
+    """
+    Inspect `snippet` immediately following a quote/segment to extract `(citation_hint, bible_ref, consumed_len)`.
+    Handles `《话・卷X…・篇名》`, `——《话・…》`, `(The Word, Vol. ...)`, and Bible refs `（太16:26）` / `(John 12:48)`.
+    """
+    if not snippet:
+        return "", "", 0
+    pos = 0
+    n_s = len(snippet)
+    cit_hint = ""
+    bible_ref = ""
+
+    while pos < n_s:
+        # Skip whitespace, dashes, closing quotes, or stray periods before citation tag
+        m_ws = re.match(r"^[\s\u3000—\-―·・。.，,；;”\"'’」』]+", snippet[pos:])
+        ws_len = m_ws.end() if m_ws else 0
+        probe = snippet[pos + ws_len :]
+        if not probe:
+            break
+
+        m_bib = _BIBLE_REF_CN_RE.match(probe) or _BIBLE_REF_EN_RE.match(probe)
+        if m_bib:
+            bible_ref = bible_ref or m_bib.group(1).strip()
+            pos += ws_len + m_bib.end()
+            continue
+
+        m_wrap_cit = re.match(r"^（\s*(?:摘自|选自|出自|改编自)?\s*《([^》]{1,120})》[^）]*）", probe)
+        if m_wrap_cit:
+            bk_inner = m_wrap_cit.group(1).strip()
+            parts = [p.strip() for p in re.split(r"[・·•/]+", bk_inner) if p.strip()]
+            cit_hint = cit_hint or (parts[-1] if parts else bk_inner)
+            pos += ws_len + m_wrap_cit.end()
+            continue
+
+        m_bk_pref = re.match(r"^(?:摘自|选自|出自|改编自)?\s*《([^》]{1,120})》", probe)
+        if m_bk_pref:
+            bk_inner = m_bk_pref.group(1).strip()
+            parts = [p.strip() for p in re.split(r"[・·•/]+", bk_inner) if p.strip()]
+            cit_hint = cit_hint or (parts[-1] if parts else bk_inner)
+            pos += ws_len + m_bk_pref.end()
+            continue
+
+        m_en_c = _EN_CITATION_PAREN_RE.match(probe)
+        if m_en_c:
+            cit_hint = cit_hint or m_en_c.group(0)
+            pos += ws_len + m_en_c.end()
+            continue
+
+        break
+
+    if pos > 0:
+        # Also consume trailing sentence period/comma right after the citation tag
+        m_tr = re.match(r"^[\s\u3000。.，,；;]*", snippet[pos:])
+        if m_tr:
+            pos += m_tr.end()
+    return cit_hint, bible_ref, pos
+
+
+def _strip_introducer_prefix(seg: str) -> Tuple[str, bool]:
+    """Strip leading speaker introducers like `全能神说：` / `神说：` / `God says: ` before quote content."""
+    s = seg
+    had_intro = False
+    for rx in (_LEADING_QUOTE_INTRO_CN_RE, _LEADING_QUOTE_INTRO_EN_RE):
+        m = rx.match(s)
+        if m:
+            s = s[m.end() :]
+            had_intro = True
+    return s, had_intro
+
+
+def _extract_cell_blue_spans(
     tc: ET.Element,
     style_map: Dict[str, Tuple[Optional[bool], Optional[str]]],
-) -> Tuple[str, List[Dict]]:
+) -> Tuple[str, List[Dict], str]:
     """
-    Extract plain text and contiguous Blue+Bold spans from `tc`.
-    Returns `(full_text, spans)` where each span is:
-      `{'text': str, 'raw_start': int, 'raw_end': int, 'citation_hint': str, 'starts_at_zero': bool, 'ends_at_end': bool}`.
+    Extract all Blue text segments (regardless of bold!) from `tc`, automatically:
+      - Splitting back-to-back outer quotes (`“...”《话・...》“...”`) into individual clean items;
+      - Stripping speaker introducers (`全能神说：“`, `神说：“`, `God says: “`), outer quotes `“...”`,
+        and citation attributions (`《话・...》`, `——《...》`, `(The Word, ...)`, `（太16:26）`);
+      - Dropping pure standalone citation/book-title tags (`不要摘自`), while returning `standalone_citation`
+        so preceding unquoted hymn stanzas inherit the book/chapter hint!
+    Returns `(full_text, spans, standalone_citation)`.
     """
     chars: List[str] = []
-    bb_mask: List[bool] = []
+    blue_mask: List[bool] = []
+    bold_mask: List[bool] = []
 
     p_list = tc.findall("w:p", NS)
     for p_idx, p in enumerate(p_list):
         if p_idx > 0:
             chars.append("\n")
-            bb_mask.append(False)
+            blue_mask.append(False)
+            bold_mask.append(False)
 
         pPr = p.find("w:pPr", NS)
         p_style_b, p_style_c = (None, None)
@@ -484,10 +586,6 @@ def _extract_cell_blue_bold_spans(
             if ps_el is not None:
                 ps_id = ps_el.attrib.get(f"{W}val", "").strip()
                 p_style_b, p_style_c = style_map.get(ps_id, (None, None))
-            p_rpr = pPr.find("w:rPr", NS)
-            # Note: paragraph mark rPr applies to the paragraph mark itself in Word, not runs,
-            # unless style set it; keep p_style_b / p_style_c from pStyle only.
-            _ = p_rpr
 
         def _walk_p(node: ET.Element):
             for ch in node:
@@ -512,22 +610,27 @@ def _extract_cell_blue_bold_spans(
                         fc = _extract_rpr_color(rPr)
                         if fc is not None:
                             r_c = fc
-                    is_bb = bool(r_b) and _is_blue_hex_color(r_c)
+                    is_bl = _is_blue_hex_color(r_c)
+                    is_bd = bool(r_b)
                     for sub in ch:
                         sloc = _local_name(sub.tag)
                         if sloc == "t" and sub.text:
                             for c_ch in sub.text:
                                 chars.append(c_ch)
-                                bb_mask.append(is_bb)
+                                blue_mask.append(is_bl)
+                                bold_mask.append(is_bd)
                         elif sloc == "tab":
                             chars.append("\t")
-                            bb_mask.append(is_bb)
+                            blue_mask.append(is_bl)
+                            bold_mask.append(is_bd)
                         elif sloc == "noBreakHyphen":
                             chars.append("-")
-                            bb_mask.append(is_bb)
+                            blue_mask.append(is_bl)
+                            bold_mask.append(is_bd)
                         elif sloc == "br" and sub.attrib.get(f"{W}type", "") not in ("page", "column"):
                             chars.append("\n")
-                            bb_mask.append(is_bb)
+                            blue_mask.append(False)
+                            bold_mask.append(False)
                 else:
                     _walk_p(ch)
 
@@ -536,14 +639,14 @@ def _extract_cell_blue_bold_spans(
     full_text = "".join(chars)
     n = len(full_text)
     if n == 0:
-        return "", []
+        return "", [], ""
 
     raw_ranges: List[Tuple[int, int]] = []
     i = 0
     while i < n:
-        if bb_mask[i]:
+        if blue_mask[i]:
             j = i + 1
-            while j < n and bb_mask[j]:
+            while j < n and blue_mask[j]:
                 j += 1
             raw_ranges.append((i, j))
             i = j
@@ -551,106 +654,232 @@ def _extract_cell_blue_bold_spans(
             i += 1
 
     if not raw_ranges:
-        return full_text, []
+        return full_text, [], ""
 
-    # Merge adjacent blue+bold spans separated only by internal unbolded punctuation/whitespace
-    # or inline translational glosses like `（或作：灵魂。下同）` (never across `” ... “`)
+    # Bridge tiny non-blue horizontal whitespace/punctuation inside the same paragraph (e.g. `(B:'3') (None:'  ') (B:'If you...')`)
     merged_ranges: List[Tuple[int, int]] = [raw_ranges[0]]
     for s_cur, e_cur in raw_ranges[1:]:
         s_prev, e_prev = merged_ranges[-1]
-        gap_Window = full_text[max(0, e_prev - 1) : min(n, s_cur + 1)]
         gap = full_text[e_prev:s_cur]
+        gap_window = full_text[max(0, e_prev - 1) : min(n, s_cur + 1)]
         if (
-            len(gap) <= 18
+            "\n" not in gap
+            and len(gap) <= 16
             and _PUNCT_BRIDGE_ONLY_RE.match(gap)
-            and not _QUOTE_BOUNDARY_SPLIT_RE.search(gap_Window)
+            and not _QUOTE_BOUNDARY_SPLIT_RE.search(gap_window)
         ):
             merged_ranges[-1] = (s_prev, e_cur)
         else:
             merged_ranges.append((s_cur, e_cur))
 
-    def _scan_quote_tail_metadata(end_idx: int) -> Tuple[str, str]:
-        """Find `citation_hint` (`《...》`) or `bible_ref` (`（太16:26）`) immediately after this quote or its enclosing `“...”`."""
-        # 1) Direct tail right after `end_idx`
-        direct_tail = full_text[end_idx : min(n, end_idx + 120)]
-        lead_strip = direct_tail.lstrip(" \t\r\n\u3000”\"'’」』.。")
-        cit_h = ""
-        bib_r = ""
-
-        def _parse_after_close(snippet: str) -> Tuple[str, str]:
-            ch_out = ""
-            br_out = ""
-            m_b = _BIBLE_REF_CN_RE.match(snippet) or _BIBLE_REF_EN_RE.match(snippet)
-            if m_b:
-                br_out = m_b.group(1).strip()
-            m_bk = _CITATION_BOOK_RE.match(snippet)
-            if m_bk:
-                bk_inner = m_bk.group(1).strip()
-                parts = [p.strip() for p in re.split(r"[・·•/]+", bk_inner) if p.strip()]
-                ch_out = parts[-1] if parts else bk_inner
-            elif not br_out:
-                m_ec = _EN_CITATION_PAREN_RE.match(snippet)
-                if m_ec:
-                    ch_out = m_ec.group(0)
-            return ch_out, br_out
-
-        cit_h, bib_r = _parse_after_close(lead_strip)
-        if cit_h or bib_r:
-            return cit_h, bib_r
-
-        # 2) If interrupted by unbolded parenthetical `（是。）`, scan forward to the closing `”` of the same outer `“...”`
-        scan_lim = min(n, end_idx + 2800)
-        k = end_idx
-        while k < scan_lim:
-            c_k = full_text[k]
-            if c_k in "“\"「『":
-                # A new outer quote opened before any closing quote -> stop
-                break
-            if c_k in "”\"」』":
-                after_q = full_text[k + 1 : min(n, k + 130)].lstrip(" \t\r\n\u3000.。")
-                c2, b2 = _parse_after_close(after_q)
-                if c2 or b2:
-                    return c2, b2
-                break
-            k += 1
-        return "", ""
-
     spans_out: List[Dict] = []
+    standalone_citation = ""
     non_ws_first = len(full_text) - len(full_text.lstrip(" \t\r\n\u3000“\"'‘「『"))
     non_ws_last = len(full_text.rstrip(" \t\r\n\u3000”\"'’」』"))
 
+    def _clean_inner_content(raw_seg: str) -> str:
+        s = re.sub(r"（或作[：:][^）]{1,16}）|\(or\s+[^)]{1,24}\)", "", raw_seg, flags=re.IGNORECASE)
+        s = _TRAILING_CITATION_STRIP_RE.sub("", s)
+        return s.strip()
+
     for s0, e0 in merged_ranges:
-        # Skip inline book-title mentions wrapped directly in `《...》` (e.g. `《话在肉身显现》`)
+        # Skip inline book-title mentions wrapped in black `《...》`
         if s0 > 0 and e0 < n and full_text[s0 - 1] == "《" and full_text[e0] == "》":
             continue
 
-        # Trim outer quotes & whitespace while preserving internal quotes (e.g. 论到“信”)
-        s_trim, e_trim = s0, e0
-        while s_trim < e_trim and (full_text[s_trim].isspace() or full_text[s_trim] in "“\"‘「『«"):
-            s_trim += 1
-        while e_trim > s_trim and (full_text[e_trim - 1].isspace() or full_text[e_trim - 1] in "”\"’」』»"):
-            e_trim -= 1
-        seg = full_text[s_trim:e_trim].strip()
-        if seg.startswith("《") and seg.endswith("》") and seg.count("《") == 1 and seg.count("》") == 1:
-            continue
-        # Strip inline Bible translational gloss `（或作：灵魂。下同）` if bridged inside a verse
-        seg = re.sub(r"（或作[：:][^）]{1,16}）|\(or\s+[^)]{1,24}\)", "", seg, flags=re.IGNORECASE).strip()
-        if not seg:
+        block = full_text[s0:e0]
+        # Check if this entire blue block is ONLY a standalone citation / 摘自 line (e.g. `——《话・卷六・怎样追求真理（六）》`)
+        if _PURE_CITATION_SEGMENT_RE.match(block):
+            c_h, _, _ = _parse_citation_and_bible_from_tail(block)
+            if c_h and not standalone_citation:
+                standalone_citation = c_h
             continue
 
-        cit_hint, bible_ref = _scan_quote_tail_metadata(e0)
+        cur = 0
+        b_len = len(block)
+        while cur < b_len:
+            # Skip leading whitespace / stray punctuation between back-to-back segments
+            while cur < b_len and (block[cur].isspace() or block[cur] in "，,。；;"):
+                cur += 1
+            if cur >= b_len:
+                break
 
-        spans_out.append({
-            "text": seg,
-            "raw_start": s_trim,
-            "raw_end": e_trim,
-            "citation_hint": cit_hint,
-            "bible_ref": bible_ref,
-            "starts_at_zero": s0 <= non_ws_first + 2,
-            "ends_at_end": e0 >= non_ws_last - 2,
-        })
+            sub_rem = block[cur:]
+            if _PURE_CITATION_SEGMENT_RE.match(sub_rem):
+                c_h, _, _ = _parse_citation_and_bible_from_tail(sub_rem)
+                if c_h and not standalone_citation:
+                    standalone_citation = c_h
+                break
 
-    return full_text, spans_out
+            # Strip leading speaker introducer (`全能神说：`, `神说：`, `God says: `)
+            after_intro, had_intro = _strip_introducer_prefix(sub_rem)
+            if had_intro:
+                cur += len(sub_rem) - len(after_intro)
+                while cur < b_len and block[cur].isspace():
+                    cur += 1
+                if cur >= b_len:
+                    break
+
+            # Case A: Segment starts with an outer opening quote `“` / `"` / `「` / `『`
+            if block[cur] in '“"「『«':
+                open_ch = block[cur]
+                close_chars = '”"」』»' if open_ch != '"' else '"'
+                q_content_start = cur + 1
+                # Find matching outer closing quote (nested quotes inside use `‘...’`)
+                close_pos = -1
+                k = q_content_start
+                while k < b_len:
+                    if block[k] in close_chars:
+                        close_pos = k
+                        break
+                    k += 1
+
+                if close_pos >= 0:
+                    raw_inner = block[q_content_start:close_pos]
+                    abs_s = s0 + q_content_start
+                    abs_e = s0 + close_pos
+                    cit_h, bib_r, consumed_after = _parse_citation_and_bible_from_tail(block[close_pos + 1 :])
+                    # If citation wasn't blue (colored black right after blue `”`), also inspect `full_text[e0:]`!
+                    if not cit_h and not bib_r and (close_pos + 1 + consumed_after) >= b_len - 1:
+                        cit_h, bib_r, _ = _parse_citation_and_bible_from_tail(full_text[e0 : min(n, e0 + 140)])
+                    clean_seg = _clean_inner_content(raw_inner)
+                    if clean_seg and not _PURE_CITATION_SEGMENT_RE.match(clean_seg):
+                        spans_out.append({
+                            "text": clean_seg,
+                            "raw_start": abs_s,
+                            "raw_end": abs_e,
+                            "citation_hint": cit_h,
+                            "bible_ref": bib_r,
+                            "has_bold": any(bold_mask[abs_s:abs_e]),
+                            "has_attribution": bool(had_intro or cit_h or bib_r),
+                            "unclosed_quote": False,
+                            "continued_quote": False,
+                            "starts_at_zero": s0 <= non_ws_first + 2 and cur == 0,
+                            "ends_at_end": e0 >= non_ws_last - 2 and (close_pos + 1 + consumed_after) >= b_len - 1,
+                        })
+                    cur = close_pos + 1 + consumed_after
+                    continue
+                else:
+                    # Unclosed outer quote running to the end of cell (cross-row split quote Part 1!)
+                    raw_inner = block[q_content_start:]
+                    abs_s = s0 + q_content_start
+                    abs_e = e0
+                    clean_seg = _clean_inner_content(raw_inner)
+                    if clean_seg and not _PURE_CITATION_SEGMENT_RE.match(clean_seg):
+                        spans_out.append({
+                            "text": clean_seg,
+                            "raw_start": abs_s,
+                            "raw_end": abs_e,
+                            "citation_hint": "",
+                            "bible_ref": "",
+                            "has_bold": any(bold_mask[abs_s:abs_e]),
+                            "has_attribution": bool(had_intro),
+                            "unclosed_quote": True,
+                            "continued_quote": False,
+                            "starts_at_zero": s0 <= non_ws_first + 2 and cur == 0,
+                            "ends_at_end": e0 >= non_ws_last - 2,
+                        })
+                    break
+
+            # Case B: Segment does NOT start with an opening quote
+            # (could be a cross-row quote continuation closing with `”《话・...》`, a quote whose opening `“` was black,
+            #  an unquoted hymn stanza `1　一个人活着的价值...`, or an introducer before `“` slightly later)
+            next_open = -1
+            next_close = -1
+            for k in range(cur, b_len):
+                if block[k] in '“「『«' and next_open < 0:
+                    next_open = k
+                elif block[k] in '”」』»' and next_close < 0:
+                    next_close = k
+
+            if next_close >= 0 and (next_open < 0 or next_close < next_open):
+                # Runs up to an unmatched closing `”` (either cross-row continuation or uncolored opening quote)
+                raw_inner = block[cur:next_close]
+                abs_s = s0 + cur
+                abs_e = s0 + next_close
+                cit_h, bib_r, consumed_after = _parse_citation_and_bible_from_tail(block[next_close + 1 :])
+                if not cit_h and not bib_r and (next_close + 1 + consumed_after) >= b_len - 1:
+                    cit_h, bib_r, _ = _parse_citation_and_bible_from_tail(full_text[e0 : min(n, e0 + 140)])
+                clean_seg = _clean_inner_content(raw_inner)
+                is_cont = bool(s0 <= non_ws_first + 2 and cur == 0)
+                if clean_seg and not _PURE_CITATION_SEGMENT_RE.match(clean_seg):
+                    spans_out.append({
+                        "text": clean_seg,
+                        "raw_start": abs_s,
+                        "raw_end": abs_e,
+                        "citation_hint": cit_h,
+                        "bible_ref": bib_r,
+                        "has_bold": any(bold_mask[abs_s:abs_e]),
+                        "has_attribution": bool(cit_h or bib_r),
+                        "unclosed_quote": False,
+                        "continued_quote": is_cont,
+                        "starts_at_zero": is_cont,
+                        "ends_at_end": e0 >= non_ws_last - 2 and (next_close + 1 + consumed_after) >= b_len - 1,
+                    })
+                cur = next_close + 1 + consumed_after
+                continue
+
+            if next_open > cur:
+                # Non-quote prefix before an opening quote `“`
+                prefix_raw = block[cur:next_open]
+                _, is_pure_intro = _strip_introducer_prefix(prefix_raw)
+                if is_pure_intro or len(normalize_cn_loose(prefix_raw)) < 4:
+                    cur = next_open
+                    continue
+                abs_s = s0 + cur
+                abs_e = s0 + next_open
+                clean_seg = _clean_inner_content(prefix_raw)
+                if clean_seg and not _PURE_CITATION_SEGMENT_RE.match(clean_seg):
+                    spans_out.append({
+                        "text": clean_seg,
+                        "raw_start": abs_s,
+                        "raw_end": abs_e,
+                        "citation_hint": "",
+                        "bible_ref": "",
+                        "has_bold": any(bold_mask[abs_s:abs_e]),
+                        "has_attribution": False,
+                        "unclosed_quote": False,
+                        "continued_quote": False,
+                        "starts_at_zero": s0 <= non_ws_first + 2 and cur == 0,
+                        "ends_at_end": False,
+                    })
+                cur = next_open
+                continue
+
+            # Pure unquoted blue block (e.g. hymn stanza `1　一个人活着的价值是什么？...` or unquoted paragraph)
+            raw_inner = block[cur:]
+            abs_s = s0 + cur
+            abs_e = e0
+            # Extract trailing inline citation if any before stripping it
+            cit_h = ""
+            bib_r = ""
+            m_tr_cit = _TRAILING_CITATION_STRIP_RE.search(raw_inner)
+            if m_tr_cit:
+                cit_h, bib_r, _ = _parse_citation_and_bible_from_tail(m_tr_cit.group(0))
+            if not cit_h and not bib_r:
+                cit_h, bib_r, _ = _parse_citation_and_bible_from_tail(full_text[e0 : min(n, e0 + 140)])
+            clean_seg = _clean_inner_content(raw_inner)
+            if clean_seg and not _PURE_CITATION_SEGMENT_RE.match(clean_seg):
+                spans_out.append({
+                    "text": clean_seg,
+                    "raw_start": abs_s,
+                    "raw_end": abs_e,
+                    "citation_hint": cit_h,
+                    "bible_ref": bib_r,
+                    "has_bold": any(bold_mask[abs_s:abs_e]),
+                    "has_attribution": bool(had_intro or cit_h or bib_r),
+                    "unclosed_quote": False,
+                    "continued_quote": False,
+                    "starts_at_zero": s0 <= non_ws_first + 2 and cur == 0,
+                    "ends_at_end": e0 >= non_ws_last - 2,
+                })
+            break
+
+    return full_text, spans_out, standalone_citation
+
+
+# Backward-compatible alias
+_extract_cell_blue_bold_spans = _extract_cell_blue_spans
 
 
 def _is_sermon_header_or_byline_row(
@@ -670,10 +899,11 @@ def _is_sermon_header_or_byline_row(
                 return True
             if len(zh_s) <= 60 and "“" not in zh_s and '"' not in zh_s and "。" not in zh_s:
                 return True
-        if r_idx == 1 and len(zh_s) <= 40 and "。" not in zh_s:
-            if re.match(r"^(?:By\s+|Author\b)", en_s, re.IGNORECASE):
+        if r_idx == 1 and len(zh_s) <= 45 and "。" not in zh_s and "？" not in zh_s and "！" not in zh_s:
+            # Author/region byline row (e.g. `中国黑龙江　周会` / `By An Jing, China` or single-column Chinese byline)
+            if re.match(r"^(?:By\s+|Author\b)", en_s, re.IGNORECASE) or not en_s or len(zh_s) <= 24:
                 return True
-    # Also skip standalone section sub-heading rows inside a sermon (e.g. `尽好本分才能活出人生的价值` — entire cell is short title without quotes or sentence punctuation)
+    # Also skip standalone section/hymn sub-heading rows inside a sermon (e.g. `尽好本分才能活出人生的价值`)
     if (
         len(zh_s) <= 36
         and "\n" not in zh_s
@@ -687,8 +917,13 @@ def _is_sermon_header_or_byline_row(
 
 def extract_sermon_quotes(docx_path: Path) -> Dict:
     """
-    Extract all quoted Blue+Bold God's words from a sermon `.docx` (2-column `[中文 | 英文]` or standalone).
-    Returns `{'sermon_title': str, 'docx_path': str, 'quotes': List[Dict]}`.
+    Extract all Blue text segments from a sermon/script `.docx` (skipping title & author byline rows,
+    and stripping `全能神说：“` / `”《话・……》` / `——《……》` wrappers & 摘自 attributions).
+    Returns:
+      - `sermon_title`: str
+      - `docx_path`: str
+      - `quotes`: List[Dict] (paired `[zh_quote, en_quote]` items for Master Library matching)
+      - `zh_blue_items`: List[str] (all clean Chinese blue text segments in reading order for standalone export)
     """
     p = Path(docx_path).resolve()
     with zipfile.ZipFile(p, "r") as zf:
@@ -704,7 +939,7 @@ def extract_sermon_quotes(docx_path: Path) -> Dict:
     style_map = _build_style_rpr_map(styles_bytes)
     body = root.find("w:body", NS)
     if body is None:
-        return {"sermon_title": p.stem, "docx_path": str(p), "quotes": []}
+        return {"sermon_title": p.stem, "docx_path": str(p), "quotes": [], "zh_blue_items": []}
 
     top_heading = ""
     for ch in body:
@@ -744,17 +979,33 @@ def extract_sermon_quotes(docx_path: Path) -> Dict:
                 tcs = tr.findall("w:tc", NS)
                 if not tcs:
                     continue
-                zh_full, zh_spans = _extract_cell_blue_bold_spans(tcs[0], style_map)
-                en_full, en_spans = (
-                    _extract_cell_blue_bold_spans(tcs[1], style_map)
+                zh_full, zh_spans, zh_standalone_cit = _extract_cell_blue_spans(tcs[0], style_map)
+                en_full, en_spans, _ = (
+                    _extract_cell_blue_spans(tcs[1], style_map)
                     if len(tcs) >= 2
-                    else ("", [])
+                    else ("", [], "")
                 )
                 if t_idx == 0 and _is_sermon_header_or_byline_row(r_idx, zh_full, en_full, title_norms):
                     continue
-                # Filter out tiny noise (< 4 Chinese/alnum chars)
-                zh_spans = [s for s in zh_spans if len(normalize_cn_loose(s["text"])) >= 4]
-                en_spans = [s for s in en_spans if len(re.sub(r"\W+", "", s["text"])) >= 6]
+
+                # If this row was ONLY a standalone citation (`——《话・卷六・怎样追求真理（六）》`),
+                # propagate `zh_standalone_cit` backward to immediately preceding unattributed rows (e.g. hymn stanzas)!
+                if not zh_spans and zh_standalone_cit:
+                    for prev_item in reversed(raw_row_items):
+                        if prev_item["tbl_idx"] != t_idx or (r_idx - prev_item["row_idx"]) > 6:
+                            break
+                        updated_any = False
+                        for sp_prev in prev_item["zh_spans"]:
+                            if not sp_prev["citation_hint"]:
+                                sp_prev["citation_hint"] = zh_standalone_cit
+                                sp_prev["has_attribution"] = True
+                                updated_any = True
+                        if not updated_any:
+                            break
+                    continue
+
+                zh_spans = [s for s in zh_spans if len(normalize_cn_loose(s["text"])) >= 2]
+                en_spans = [s for s in en_spans if len(re.sub(r"\W+", "", s["text"])) >= 3]
                 if not zh_spans:
                     continue
                 raw_row_items.append({
@@ -766,23 +1017,38 @@ def extract_sermon_quotes(docx_path: Path) -> Dict:
                     "en_spans": en_spans,
                 })
     else:
-        # Fallback for single-column paragraphs if a sermon has no table
-        fake_tc = ET.Element(f"{W}tc")
-        for ch_p in body.findall("w:p", NS)[1 if top_heading else 0 :]:
+        # Single-column non-table sermon/script `.docx`: skip title (p0) and author byline (p1 if short)
+        all_ps = body.findall("w:p", NS)
+        start_pi = 1 if top_heading else 0
+        if start_pi < len(all_ps):
+            p1_txt = "".join(t.text or "" for t in all_ps[start_pi].findall(".//w:t", NS)).strip()
+            if p1_txt and len(p1_txt) <= 28 and not any(ch in p1_txt for ch in "。？！；：“”"):
+                start_pi += 1
+        for pi_idx, ch_p in enumerate(all_ps[start_pi:], start=start_pi):
+            fake_tc = ET.Element(f"{W}tc")
             fake_tc.append(copy.deepcopy(ch_p))
-        zh_full, zh_spans = _extract_cell_blue_bold_spans(fake_tc, style_map)
-        zh_spans = [s for s in zh_spans if len(normalize_cn_loose(s["text"])) >= 4]
-        if zh_spans:
-            raw_row_items.append({
-                "tbl_idx": 0,
-                "row_idx": 1,
-                "zh_full": zh_full,
-                "en_full": "",
-                "zh_spans": zh_spans,
-                "en_spans": [],
-            })
+            zh_full, zh_spans, zh_standalone_cit = _extract_cell_blue_spans(fake_tc, style_map)
+            if not zh_spans and zh_standalone_cit:
+                for prev_item in reversed(raw_row_items):
+                    if (pi_idx - prev_item["row_idx"]) > 6:
+                        break
+                    for sp_prev in prev_item["zh_spans"]:
+                        if not sp_prev["citation_hint"]:
+                            sp_prev["citation_hint"] = zh_standalone_cit
+                            sp_prev["has_attribution"] = True
+                continue
+            zh_spans = [s for s in zh_spans if len(normalize_cn_loose(s["text"])) >= 2]
+            if zh_spans:
+                raw_row_items.append({
+                    "tbl_idx": 0,
+                    "row_idx": pi_idx,
+                    "zh_full": zh_full,
+                    "en_full": "",
+                    "zh_spans": zh_spans,
+                    "en_spans": [],
+                })
 
-    quotes: List[Dict] = []
+    raw_quotes: List[Dict] = []
     for item in raw_row_items:
         z_list = item["zh_spans"]
         e_list = item["en_spans"]
@@ -797,23 +1063,73 @@ def extract_sermon_quotes(docx_path: Path) -> Dict:
             ]
 
         for sub_i, (z_sp, e_txt) in enumerate(paired):
-            quotes.append({
+            z_txt = z_sp["text"]
+            loose_len = len(normalize_cn_loose(z_txt))
+            is_short_unattributed = bool(
+                loose_len <= 28
+                and not z_sp.get("has_bold", False)
+                and not z_sp.get("has_attribution", False)
+                and not z_sp.get("unclosed_quote", False)
+                and not z_sp.get("continued_quote", False)
+            )
+            raw_quotes.append({
                 "tbl_idx": item["tbl_idx"],
                 "row_idx": item["row_idx"],
                 "sub_idx": sub_i,
-                "zh_quote": z_sp["text"],
+                "zh_quote": z_txt,
                 "en_quote": e_txt,
                 "all_row_en_quotes": [x["text"] for x in e_list],
                 "citation_hint": z_sp["citation_hint"],
                 "bible_ref": z_sp.get("bible_ref", ""),
+                "has_bold": bool(z_sp.get("has_bold", False)),
+                "has_attribution": bool(z_sp.get("has_attribution", False)),
+                "is_short_unattributed": is_short_unattributed,
+                "unclosed_quote": bool(z_sp.get("unclosed_quote", False) and sub_i == len(paired) - 1),
+                "continued_quote": bool(z_sp.get("continued_quote", False) and sub_i == 0),
                 "starts_at_zero": bool(z_sp["starts_at_zero"] and sub_i == 0),
                 "ends_at_end": bool(z_sp["ends_at_end"] and sub_i == len(paired) - 1),
             })
+
+    # Reassemble deterministic cross-row split quotes (`unclosed_quote` at end of Row r + `continued_quote` at start of Row r+1)
+    quotes: List[Dict] = []
+    qi = 0
+    while qi < len(raw_quotes):
+        cur_q = raw_quotes[qi]
+        if (
+            qi + 1 < len(raw_quotes)
+            and cur_q["tbl_idx"] == raw_quotes[qi + 1]["tbl_idx"]
+            and raw_quotes[qi + 1]["row_idx"] == cur_q["row_idx"] + 1
+            and cur_q["unclosed_quote"]
+            and raw_quotes[qi + 1]["continued_quote"]
+        ):
+            nxt_q = raw_quotes[qi + 1]
+            comb_zh = cur_q["zh_quote"] + nxt_q["zh_quote"]
+            comb_en = (cur_q["en_quote"] + " " + nxt_q["en_quote"]).strip()
+            quotes.append({
+                **cur_q,
+                "zh_quote": comb_zh,
+                "en_quote": comb_en,
+                "citation_hint": nxt_q["citation_hint"] or cur_q["citation_hint"],
+                "bible_ref": nxt_q.get("bible_ref") or cur_q.get("bible_ref", ""),
+                "has_bold": cur_q["has_bold"] or nxt_q["has_bold"],
+                "has_attribution": cur_q["has_attribution"] or nxt_q["has_attribution"],
+                "is_short_unattributed": False,
+                "unclosed_quote": False,
+                "continued_quote": False,
+                "ends_at_end": nxt_q["ends_at_end"],
+            })
+            qi += 2
+            continue
+        quotes.append(cur_q)
+        qi += 1
+
+    zh_blue_items = [q["zh_quote"] for q in quotes if q["zh_quote"].strip()]
 
     return {
         "sermon_title": sermon_title,
         "docx_path": str(p),
         "quotes": quotes,
+        "zh_blue_items": zh_blue_items,
     }
 
 
@@ -1538,6 +1854,19 @@ def match_quote_with_ellipsis_support(
             lib_idx,
             all_row_en_quotes=all_row_en_quotes,
         )
+        # Also try stripping leading hymn/list stanza number (e.g. `1　一个人活着的价值是什么？`) if prose paragraph has no number
+        m_stanza = re.match(r"^\s*\d{1,2}[\s\u3000\.．、]+(.+)$", zh_quote or "", flags=re.DOTALL)
+        if m_stanza and (single is None or single["cn_sim"] < 0.96):
+            en_nostanza = re.sub(r"^\s*\d{1,2}[\.\s]+", "", en_quote or "").strip()
+            alt_single = match_quote_to_library(
+                m_stanza.group(1).strip(),
+                en_nostanza,
+                citation_hint,
+                lib_idx,
+                all_row_en_quotes=all_row_en_quotes,
+            )
+            if alt_single is not None and (single is None or alt_single["score"] > single["score"]):
+                single = alt_single
         return [single] if single is not None else []
 
     # First check if the unsplit quote matches a library paragraph that ITSELF contains `……` at the same length
@@ -1750,7 +2079,7 @@ def verify_sermon_spans_with_ai(
         "你是专业的中英神学文献校对与双语对齐核查专家。现在正在执行【讲道稿排查神话】的标色核对任务：\n"
         "每个条目包含：\n"
         "1. `lib_cn` 与 `lib_en`：从中英总库提取出的完整中文段落与完整英文段落（`lib_en` 带有 `you(s)`/`you(pl)` 等标记）；\n"
-        "2. `sermon_quotes`：讲道稿中实际引用的蓝色加粗中英片段（注意：讲道稿中的英文可能是旧版译文，与总库新版英译措辞/语序存在改译差异）；\n"
+        "2. `sermon_quotes`：讲道稿中实际引用的蓝色中英片段（注意：讲道稿中的英文可能是旧版译文，与总库新版英译措辞/语序存在改译差异）；\n"
         "3. `draft_spans`：本地算法初筛出的总库标色片段（`zh_shaded` 为拟标色的总库中文，`en_shaded` 为拟标色的总库英文）。\n\n"
         "请你逐条严格核对 `draft_spans` 是否 **100% 精准**：\n"
         "【核心核对准则】\n"
@@ -1758,7 +2087,7 @@ def verify_sermon_spans_with_ai(
         "   - 绝不能因为旧版译文首尾换词而漏标总库对应英文句子的开头或结尾（例如中文从句首开始引用，即使旧译 `In their belief...` 改译为 `What people pursue in their belief...`，英文也必须从 `What people pursue` 完整开始标色；旧译 `position?` 改译为 `attitude?`，英文结尾必须包含 `attitude?`）；\n"
         "   - 绝不能把未引用的前一句或后一句误吸进标色范围！\n"
         "2. **省略号跳过内容严禁标色**：若讲道稿引用了同一段的前后两处、中间未引用（用 `……` 省略），总库中被省略的中间句子在中英文里都绝不能标色，必须保持为分开的多段 `spans`。\n"
-        "3. **会众括号答话过滤**：总库中的括号答话如 `（是。）`、`（不是。）`、`（触及到人的利益了。）` / `(Yes.)` 等，若 `sermon_quotes` 中并未包含该答话，则保持不标色。\n"
+        "3. **会众括号答话同步规则**：总库中的括号答话如 `（是。）`、`（不是。）`、`（触及到人的利益了。）` / `(Yes.)` 等，若 `sermon_quotes` 中包含了该括号答话，则总库中英文对应的括号答话也必须一并连续标色；仅当 `sermon_quotes` 中省略未包含该答话时才保持不标色。\n"
         "4. **返回格式**：\n"
         "   - 若某条目的所有 `draft_spans` 中英文首尾边界已 100% 精准无误，设 `verdict = \"exact\"`，`spans` 返回空数组 `[]` 即可；\n"
         "   - 若有任何一处中文或英文首尾多标/漏标，设 `verdict = \"adjusted\"`，并在 `spans` 中按顺序列出该段所有应标色区间，每个区间必须**原封不动逐字复制** `lib_cn` 中的开头 8~18 个字 (`zh_start`) 与结尾 8~18 个字 (`zh_end`)，以及 `lib_en` 中的开头 5~10 个词 (`en_start`) 与结尾 5~10 个词含句末标点 (`en_end`，保留原文的 `you(s)`/`you(pl)`)。"
@@ -1910,7 +2239,7 @@ def rescue_unmatched_quote_with_ai(
         return None
 
     sys_p = (
-        "你是神学文献查证专家。请判断讲道稿中的这段蓝色加粗引文是否出自候选的《话在肉身显现》总库段落之一（注意：出书版总库可能对旧版讲道稿引文做过较大字词修订），"
+        "你是神学文献查证专家。请判断讲道稿中的这段蓝色引文是否出自候选的《话在肉身显现》总库段落之一（注意：出书版总库可能对旧版讲道稿引文做过较大字词修订），"
         "还是属于《圣经》经文或总库未收录内容。\n"
         "- 若确认出自某个候选段落，设 `matched_candidate_id` 为其编号（0~4）、`is_bible_verse=false`，并逐字原样复制该候选段 `cn_text` 中对应句子开头 8~16 字 (`zh_start`) 与结尾 8~16 字 (`zh_end`)，以及 `en_text` 中对应句子开头 5~10 词 (`en_start`) 与结尾 5~10 词 (`en_end`)；\n"
         "- 若均不匹配，设 `matched_candidate_id=-1`，四个锚点填空字符串 `\"\"`，并根据内容判断是否为《圣经》经文 (`is_bible_verse`)。"
@@ -2020,8 +2349,48 @@ def _merge_intervals(spans: Sequence[Tuple[int, int]]) -> List[Tuple[int, int]]:
 # 4. Standard Word 2016+ Bilingual Output & Duplicate Report `.docx` Writer
 # ---------------------------------------------------------------------------
 
+_OFFICE_2024_DARK_TEAL_THEME_XML = (
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n'
+    '<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Office 主题">'
+    '<a:themeElements>'
+    '<a:clrScheme name="Office">'
+    '<a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>'
+    '<a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>'
+    '<a:dk2><a:srgbClr val="0E2841"/></a:dk2>'
+    '<a:lt2><a:srgbClr val="E8E8E8"/></a:lt2>'
+    '<a:accent1><a:srgbClr val="156082"/></a:accent1>'
+    '<a:accent2><a:srgbClr val="E97132"/></a:accent2>'
+    '<a:accent3><a:srgbClr val="196B24"/></a:accent3>'
+    '<a:accent4><a:srgbClr val="0F9ED5"/></a:accent4>'
+    '<a:accent5><a:srgbClr val="A02B93"/></a:accent5>'
+    '<a:accent6><a:srgbClr val="4EA72E"/></a:accent6>'
+    '<a:hlink><a:srgbClr val="467886"/></a:hlink>'
+    '<a:folHlink><a:srgbClr val="96607D"/></a:folHlink>'
+    '</a:clrScheme>'
+    '<a:fontScheme name="Office">'
+    '<a:majorFont><a:latin typeface="Aptos Display"/><a:ea typeface=""/><a:cs typeface=""/><a:font script="Hans" typeface="等线 Light"/></a:majorFont>'
+    '<a:minorFont><a:latin typeface="Aptos"/><a:ea typeface=""/><a:cs typeface=""/><a:font script="Hans" typeface="等线"/></a:minorFont>'
+    '</a:fontScheme>'
+    '<a:fmtScheme name="Office">'
+    '<a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill>'
+    '<a:solidFill><a:schemeClr val="phClr"/></a:solidFill>'
+    '<a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:fillStyleLst>'
+    '<a:lnStyleLst>'
+    '<a:ln w="6350" cap="flat" cmpd="sng" algn="ctr"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:prstDash val="solid"/><a:miter lim="800000"/></a:ln>'
+    '<a:ln w="12700" cap="flat" cmpd="sng" algn="ctr"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:prstDash val="solid"/><a:miter lim="800000"/></a:ln>'
+    '<a:ln w="19050" cap="flat" cmpd="sng" algn="ctr"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:prstDash val="solid"/><a:miter lim="800000"/></a:ln>'
+    '</a:lnStyleLst>'
+    '<a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst>'
+    '<a:bgFillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:bgFillStyleLst>'
+    '</a:fmtScheme>'
+    '</a:themeElements>'
+    '<a:objectDefaults/><a:extraClrSchemeLst/>'
+    '</a:theme>'
+).encode("utf-8")
+
+
 def _write_standard_word_package(out_path: Path, doc_root: ET.Element) -> Path:
-    """Write a 100% OPC-valid Word 2016+ `.docx` package (passes python-docx, .NET OPC & 网传)."""
+    """Write a 100% OPC-valid Word 2016+/2024 `.docx` package (passes python-docx, .NET OPC & 网传)."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     doc_bytes = docx_xml_utils.serialize_document_xml_with_standard_ns(doc_root)
     ft_bytes = docx_xml_utils.synthesize_font_table_xml(doc_root)
@@ -2037,6 +2406,7 @@ def _write_standard_word_package(out_path: Path, doc_root: ET.Element) -> Path:
         '<Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>'
         '<Override PartName="/word/webSettings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.webSettings+xml"/>'
         '<Override PartName="/word/fontTable.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.fontTable+xml"/>'
+        '<Override PartName="/word/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>'
         '<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>'
         '<Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>'
         "</Types>"
@@ -2058,6 +2428,7 @@ def _write_standard_word_package(out_path: Path, doc_root: ET.Element) -> Path:
         '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/>'
         '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/webSettings" Target="webSettings.xml"/>'
         '<Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/fontTable" Target="fontTable.xml"/>'
+        '<Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/>'
         "</Relationships>"
     ).encode("utf-8")
 
@@ -2120,19 +2491,25 @@ def _write_standard_word_package(out_path: Path, doc_root: ET.Element) -> Path:
         "</Properties>"
     ).encode("utf-8")
 
-    with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("[Content_Types].xml", ct_xml)
-        zf.writestr("_rels/.rels", root_rels_xml)
-        zf.writestr("word/document.xml", doc_bytes)
-        zf.writestr("word/_rels/document.xml.rels", doc_rels_xml)
-        zf.writestr("word/styles.xml", styles_xml)
-        zf.writestr("word/settings.xml", settings_xml)
-        zf.writestr("word/webSettings.xml", web_settings_xml)
-        zf.writestr("word/fontTable.xml", ft_bytes)
-        zf.writestr("docProps/core.xml", core_xml)
-        zf.writestr("docProps/app.xml", app_xml)
-
-    return out_path
+    target_p = out_path
+    for attempt in range(1, 20):
+        try:
+            with zipfile.ZipFile(target_p, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("[Content_Types].xml", ct_xml)
+                zf.writestr("_rels/.rels", root_rels_xml)
+                zf.writestr("word/document.xml", doc_bytes)
+                zf.writestr("word/_rels/document.xml.rels", doc_rels_xml)
+                zf.writestr("word/styles.xml", styles_xml)
+                zf.writestr("word/settings.xml", settings_xml)
+                zf.writestr("word/webSettings.xml", web_settings_xml)
+                zf.writestr("word/fontTable.xml", ft_bytes)
+                zf.writestr("word/theme/theme1.xml", _OFFICE_2024_DARK_TEAL_THEME_XML)
+                zf.writestr("docProps/core.xml", core_xml)
+                zf.writestr("docProps/app.xml", app_xml)
+            return target_p
+        except PermissionError:
+            target_p = out_path.with_name(f"{out_path.stem}_新{attempt if attempt > 1 else ''}{out_path.suffix}")
+    raise PermissionError(f"无法写入文档（目标文件可能正在 Word 中打开）：{out_path}")
 
 
 def _make_article_heading_paragraph(title_text: str, space_before: int = 160) -> ET.Element:
@@ -2214,11 +2591,11 @@ def _make_shaded_cell(
         hl_tuples = [(s, e, USED_SHD_MARK) for s, e in used_spans if e > s]
         if hl_tuples:
             docx_xml_utils.apply_highlights_to_col3_cell(tc, hl_tuples)
-            # Also add themeFill="accent5" themeFillTint="33" onto <w:shd> so Word's Paint Bucket picker highlights the exact swatch
+            # Also add themeFill="accent1" themeFillTint="33" onto <w:shd> ("底纹：深青，个性色 1，淡色 80%")
             for shd_el in tc.findall(f".//{W}rPr/{W}shd"):
                 if (shd_el.attrib.get(f"{W}fill") or "").upper() == USED_SHD_HEX:
-                    shd_el.attrib[f"{W}themeFill"] = "accent5"
-                    shd_el.attrib[f"{W}themeFillTint"] = "33"
+                    shd_el.attrib[f"{W}themeFill"] = USED_SHD_THEME_FILL
+                    shd_el.attrib[f"{W}themeFillTint"] = USED_SHD_THEME_TINT
 
     return tc
 
@@ -2260,13 +2637,95 @@ def _append_landscape_sectpr(body: ET.Element) -> None:
     )
 
 
+def _append_portrait_sectpr(body: ET.Element) -> None:
+    sectPr = ET.SubElement(body, f"{W}sectPr")
+    ET.SubElement(sectPr, f"{W}pgSz", {f"{W}w": "11906", f"{W}h": "16838"})
+    ET.SubElement(
+        sectPr,
+        f"{W}pgMar",
+        {
+            f"{W}top": "1440",
+            f"{W}right": "1440",
+            f"{W}bottom": "1440",
+            f"{W}left": "1440",
+            f"{W}header": "850",
+            f"{W}footer": "992",
+            f"{W}gutter": "0",
+        },
+    )
+
+
+def render_chinese_blue_text_docx(
+    sermon_blue_records: Sequence[Dict],
+    out_path: Path,
+) -> Path:
+    """
+    Render standalone Chinese Blue-Text compilation `.docx` organized sermon by sermon:
+      - Heading per sermon (`sermon_title`);
+      - Clean Chinese blue body content (`#0000FF`, 宋体 12pt) with NO author byline,
+        NO `全能神说：“` introducers, NO outer quotes `“”`, and NO `《话・……》` / `摘自` citations.
+    """
+    doc_root = ET.Element(f"{W}document")
+    body = ET.SubElement(doc_root, f"{W}body")
+
+    blue_rPr = ET.Element(f"{W}rPr")
+    ET.SubElement(
+        blue_rPr,
+        f"{W}rFonts",
+        {f"{W}ascii": "宋体", f"{W}hAnsi": "宋体", f"{W}eastAsia": "宋体", f"{W}cs": "宋体"},
+    )
+    ET.SubElement(blue_rPr, f"{W}color", {f"{W}val": "0000FF"})
+    ET.SubElement(blue_rPr, f"{W}sz", {f"{W}val": "24"})
+    ET.SubElement(blue_rPr, f"{W}szCs", {f"{W}val": "24"})
+
+    rendered_any = False
+    for idx_s, s_rec in enumerate(sermon_blue_records):
+        s_title = (s_rec.get("sermon_title") or "").strip() or "未命名讲道稿"
+        items = [x.strip() for x in (s_rec.get("zh_blue_items") or ()) if x and x.strip()]
+        body.append(_make_article_heading_paragraph(s_title, space_before=40 if idx_s == 0 else 240))
+        rendered_any = True
+        if not items:
+            p_empty = ET.Element(f"{W}p")
+            pPr_e = ET.SubElement(p_empty, f"{W}pPr")
+            ET.SubElement(pPr_e, f"{W}spacing", {f"{W}before": "0", f"{W}after": "60", f"{W}line": "400", f"{W}lineRule": "exact"})
+            ET.SubElement(pPr_e, f"{W}ind", {f"{W}firstLine": "480"})
+            p_empty.append(docx_xml_utils.make_run("（本篇未检出中文蓝色正文内容）"))
+            body.append(p_empty)
+            continue
+
+        for item_txt in items:
+            for line_txt in item_txt.split("\n"):
+                ln = line_txt.strip()
+                if not ln:
+                    continue
+                p = ET.Element(f"{W}p")
+                pPr = ET.SubElement(p, f"{W}pPr")
+                ET.SubElement(pPr, f"{W}widowControl", {f"{W}val": "0"})
+                ET.SubElement(
+                    pPr,
+                    f"{W}spacing",
+                    {f"{W}before": "0", f"{W}after": "60", f"{W}line": "400", f"{W}lineRule": "exact"},
+                )
+                ET.SubElement(pPr, f"{W}ind", {f"{W}firstLine": "480"})
+                ET.SubElement(pPr, f"{W}jc", {f"{W}val": "both"})
+                p.append(docx_xml_utils.make_run(ln, base_rPr=blue_rPr))
+                body.append(p)
+
+    if not rendered_any:
+        body.append(_make_article_heading_paragraph("未在所选讲道稿中检出中文蓝色文字", space_before=60))
+
+    body.append(ET.Element(f"{W}p"))
+    _append_portrait_sectpr(body)
+    return _write_standard_word_package(out_path, doc_root)
+
+
 def render_extracted_god_words_docx(
     para_records: Sequence[Dict],
     out_path: Path,
 ) -> Path:
     """
     Render extracted `[中文 | 英文]` library paragraphs grouped by `article_title` (placed outside above
-    each 2-column table), with used portions shaded in Paint-Bucket Light-Blue (`#DEEBF6`).
+    each 2-column table), with used portions shaded in Dark Teal Accent 1 Lighter 80% (`#C1E4F5`).
     """
     doc_root = ET.Element(f"{W}document")
     body = ET.SubElement(doc_root, f"{W}body")
@@ -2310,7 +2769,7 @@ def render_extracted_god_words_docx(
         body.append(tbl)
 
     if not grouped:
-        body.append(_make_article_heading_paragraph("未在所选讲道稿中检出可匹配总库的蓝色加粗神话段落", space_before=60))
+        body.append(_make_article_heading_paragraph("未在所选讲道稿中检出可匹配总库的蓝色神话段落", space_before=60))
 
     body.append(ET.Element(f"{W}p"))
     _append_landscape_sectpr(body)
@@ -2323,24 +2782,27 @@ def render_sermon_dedup_report_docx(
     total_quotes_found: int,
     unique_paras_extracted: int,
     cross_duplicate_records: Sequence[Dict],
-    intra_merged_records: Sequence[Dict],
-    unmatched_quotes: Sequence[Dict],
-    bible_quotes: Sequence[Dict],
-    unmatched_titles: Sequence[str],
+    intra_merged_records: Sequence[Dict] = (),
+    unmatched_quotes: Sequence[Dict] = (),
+    bible_quotes: Sequence[Dict] = (),
+    unmatched_titles: Sequence[str] = (),
     ai_audit_note: str = "",
 ) -> Path:
-    """Render a structured Word `.docx` verification & cross-sermon duplicate-citation report."""
+    """
+    Render a clean Word `.docx` cross-sermon duplicate-citation report:
+      - Intra-sermon repeats within the same script/sermon are NEVER reported (silently merged in extraction);
+      - Only paragraphs shared by >= 2 distinct sermons/scripts are reported, and each sermon is listed ONCE per paragraph.
+    """
     doc_root = ET.Element(f"{W}document")
     body = ET.SubElement(doc_root, f"{W}body")
 
-    body.append(_make_article_heading_paragraph("讲道稿排查神话 · 重复引用与排查汇总报告", space_before=40))
+    body.append(_make_article_heading_paragraph("讲道稿排查神话 · 跨篇重复引用与排查报告", space_before=40))
 
     summary_lines = (
         f"排查讲道稿篇数：{len(sermon_summaries)} 篇  ｜  "
         f"识别七卷书神话引用：{total_quotes_found} 处  ｜  "
         f"去重摘取总库唯一段落：{unique_paras_extracted} 段  ｜  "
-        f"跨篇重复引用段落：{len(cross_duplicate_records)} 段  ｜  "
-        f"单篇内多句合并段落：{len(intra_merged_records)} 段"
+        f"不同篇目重复引用段落：{len(cross_duplicate_records)} 段"
     )
     if ai_audit_note:
         summary_lines += f"\n核对模式：{ai_audit_note}"
@@ -2358,13 +2820,13 @@ def render_sermon_dedup_report_docx(
             pu.append(docx_xml_utils.make_run(f"• {ut}"))
             body.append(pu)
 
-    def _append_dup_table(records: Sequence[Dict], is_cross_sermon: bool):
+    def _append_cross_dup_table(records: Sequence[Dict]):
         col_w = (900, 2800, 5100, 5770)  # Total = 14570 dxa
         tbl = _make_bordered_table(col_w)
         hdr_tr = ET.SubElement(tbl, f"{W}tr")
         for w_c, h_txt in zip(
             col_w,
-            ("序号", "总库来源篇目名", "涉及讲道稿篇名及各自引用内容", "总库完整段落（浅蓝底纹为合并标色范围）"),
+            ("序号", "总库来源篇目名", "涉及讲道稿篇名及各自引用内容（每篇仅列一次）", "总库完整段落（深青淡色80%底纹为合并标色范围）"),
         ):
             hdr_tr.append(
                 _make_shaded_cell(
@@ -2382,17 +2844,35 @@ def render_sermon_dedup_report_docx(
         for idx, rec in enumerate(records, start=1):
             row = rec["row"]
             occs = rec["occurrences"]
-            unique_spans_set = {occ["zh_span"] for occ in occs}
-            if is_cross_sermon:
-                dup_kind = "【跨篇同段不同句合并】" if len(unique_spans_set) > 1 else "【跨篇相同内容重复引用】"
-            else:
-                dup_kind = "【单篇内同段多处/跳句合并】"
+            # Group occurrences by `sermon_idx` so each sermon/script is reported AT MOST ONCE per paragraph
+            per_sermon_map: Dict[int, Dict] = {}
+            per_sermon_order: List[int] = []
+            for occ in occs:
+                s_id = occ["sermon_idx"]
+                if s_id not in per_sermon_map:
+                    per_sermon_order.append(s_id)
+                    per_sermon_map[s_id] = {
+                        "sermon_title": occ["sermon_title"],
+                        "spans": [],
+                        "quotes": [],
+                    }
+                per_sermon_map[s_id]["spans"].append(occ["zh_span"])
+                q_raw = (occ.get("matched_zh_quote") or occ["zh_quote"] or "").strip()
+                if q_raw and q_raw not in per_sermon_map[s_id]["quotes"]:
+                    per_sermon_map[s_id]["quotes"].append(q_raw)
+
+            per_sermon_merged_spans = {
+                tuple(_merge_intervals(per_sermon_map[s_id]["spans"]))
+                for s_id in per_sermon_order
+            }
+            dup_kind = "【跨篇同段不同句合并】" if len(per_sermon_merged_spans) > 1 else "【跨篇相同内容重复引用】"
             occ_lines = [dup_kind]
-            for o_i, occ in enumerate(occs, start=1):
-                q_prev = occ.get("matched_zh_quote") or occ["zh_quote"]
-                if len(q_prev) > 90:
-                    q_prev = q_prev[:88] + "……"
-                occ_lines.append(f"{o_i}. 讲道稿《{occ['sermon_title']}》：\n   “{q_prev}”")
+            for o_i, s_id in enumerate(per_sermon_order, start=1):
+                entry = per_sermon_map[s_id]
+                joined_q = " …… ".join(entry["quotes"])
+                if len(joined_q) > 110:
+                    joined_q = joined_q[:108] + "……"
+                occ_lines.append(f"{o_i}. 讲道稿《{entry['sermon_title']}》：\n   “{joined_q}”")
 
             tr = ET.SubElement(tbl, f"{W}tr")
             tr.append(_make_shaded_cell(col_w[0], str(idx), [], first_line_indent=0, font_sz_half_pt="21"))
@@ -2409,27 +2889,17 @@ def render_sermon_dedup_report_docx(
             )
         body.append(tbl)
 
-    # Section 1: Multi-sermon cross-article duplicates (the primary requirement from flowchart!)
+    # Section 1: Multi-sermon cross-article duplicates ONLY (single-sermon internal repeats are NOT reported)
     sec1_title = (
-        f"一、多篇讲道稿跨篇重复引用明细（共 {len(cross_duplicate_records)} 段，已自动去重并合并标色）"
+        f"一、不同篇目跨篇重复引用明细（共 {len(cross_duplicate_records)} 段，已自动去重并合并标色）"
         if cross_duplicate_records
-        else f"一、多篇讲道稿跨篇重复引用明细（本次排查的 {len(sermon_summaries)} 篇讲道稿之间无跨篇重复引用的神话段落）"
+        else f"一、不同篇目跨篇重复引用明细（本次排查的 {len(sermon_summaries)} 篇讲道稿之间无跨篇重复引用的神话段落）"
     )
     body.append(_make_article_heading_paragraph(sec1_title, space_before=140))
     if cross_duplicate_records:
-        _append_dup_table(cross_duplicate_records, is_cross_sermon=True)
+        _append_cross_dup_table(cross_duplicate_records)
 
-    # Section 2: Intra-sermon multi-segment merges (e.g. `（是。）` dialogue splits or `……` omissions within 1 sermon)
-    if intra_merged_records:
-        body.append(
-            _make_article_heading_paragraph(
-                f"二、单篇讲道稿内部同段多句/省略号跳句合并说明（共 {len(intra_merged_records)} 段，同一段内已精准分段标色）",
-                space_before=160,
-            )
-        )
-        _append_dup_table(intra_merged_records, is_cross_sermon=False)
-
-    # Section 3: Genuine unmatched quotes vs recognized Bible verses
+    # Section 2: Genuine unmatched quotes vs recognized Bible verses
     if unmatched_quotes:
         body.append(
             _make_article_heading_paragraph(
@@ -2440,7 +2910,7 @@ def render_sermon_dedup_report_docx(
         u_col_w = (900, 3200, 5235, 5235)
         u_tbl = _make_bordered_table(u_col_w)
         u_hdr = ET.SubElement(u_tbl, f"{W}tr")
-        for w_c, h_txt in zip(u_col_w, ("序号", "讲道稿篇名与标注出处", "讲道稿蓝色加粗中文内容", "讲道稿蓝色加粗英文内容")):
+        for w_c, h_txt in zip(u_col_w, ("序号", "讲道稿篇名与标注出处", "讲道稿蓝色中文内容", "讲道稿蓝色英文内容")):
             u_hdr.append(
                 _make_shaded_cell(
                     width_dxa=w_c,
@@ -2465,14 +2935,14 @@ def render_sermon_dedup_report_docx(
         sec_b_prefix = "附二" if unmatched_quotes else "附"
         body.append(
             _make_article_heading_paragraph(
-                f"{sec_b_prefix}：识别到的《圣经》蓝色加粗经文（共 {len(bible_quotes)} 处，非七卷书总库段落，不纳入摘取）",
+                f"{sec_b_prefix}：识别到的《圣经》蓝色经文（共 {len(bible_quotes)} 处，非七卷书总库段落，不纳入摘取）",
                 space_before=160,
             )
         )
         b_col_w = (900, 3200, 5235, 5235)
         b_tbl = _make_bordered_table(b_col_w)
         b_hdr = ET.SubElement(b_tbl, f"{W}tr")
-        for w_c, h_txt in zip(b_col_w, ("序号", "讲道稿篇名与经文出处", "蓝色加粗中文经文", "蓝色加粗英文经文")):
+        for w_c, h_txt in zip(b_col_w, ("序号", "讲道稿篇名与经文出处", "蓝色中文经文", "蓝色英文经文")):
             b_hdr.append(
                 _make_shaded_cell(
                     width_dxa=w_c,
@@ -2522,9 +2992,10 @@ def run_sermon_god_words_pipeline(
     Execute the complete 讲道稿排查神话 pipeline:
       - Resolves sermon `.docx` files via title search and/or direct paths;
       - Indexes the 2-column `[中文 | 英文]` master library;
-      - Extracts Blue+Bold God's words (splitting `……` omissions into exact segments & tagging Bible verses);
-      - Matches full library paragraphs & calibrates Chinese + English `#DEEBF6` shading bounds via Gemini AI;
-      - Outputs grouped by `篇目名` and writes the Word Cross-Sermon Duplicate & Verification Report.
+      - Extracts ALL Blue text (regardless of bold), strips `全能神说：“` / `”《话・……》` / `摘自`, skips author byline;
+      - Exports standalone Chinese Blue-Text `.docx` (merged or per-sermon matching `output_mode`);
+      - Matches full library paragraphs & calibrates Chinese + English `#C1E4F5` (深青，个性色1，淡色80%) bounds via Gemini AI;
+      - Outputs grouped by `篇目名` and writes the Word Cross-Sermon Duplicate Report (skipping intra-sermon repeats).
     """
     def _log(msg: str):
         if log_fn:
@@ -2574,6 +3045,7 @@ def run_sermon_god_words_pipeline(
     unmatched_quotes: List[Dict] = []
     bible_quotes: List[Dict] = []
     sermon_summaries: List[Dict] = []
+    sermon_blue_records: List[Dict] = []
     total_quotes_found = 0
 
     def _register_hit(hit_obj: Dict, s_idx: int, s_title: str, s_fname: str, orig_zh_q: str, first_owned_keys: List[str]):
@@ -2600,10 +3072,10 @@ def run_sermon_god_words_pipeline(
             first_owned_keys.append(pkey)
             _log(f"  ✅ 匹配总库《{lib_row['article_title']}》段落（首次摘取）")
         else:
+            existing_sermon_ids = {o["sermon_idx"] for o in para_registry[pkey]["occurrences"]}
             para_registry[pkey]["occurrences"].append(occ_entry)
-            prev_owner_idx = para_registry[pkey]["first_sermon_idx"]
             prev_owner = para_registry[pkey]["first_sermon_title"]
-            if prev_owner_idx != s_idx:
+            if s_idx not in existing_sermon_ids:
                 _log(f"  🔁 检出跨篇重复段落《{lib_row['article_title']}》（已与《{prev_owner}》合并标色，不重复摘取）")
             else:
                 _log(f"  🔗 同篇内同段合并标色：《{lib_row['article_title']}》")
@@ -2646,12 +3118,21 @@ def run_sermon_god_words_pipeline(
                         "en_quote": comb_en,
                         "citation_hint": nxt_q["citation_hint"] or cur_q["citation_hint"],
                         "bible_ref": nxt_q.get("bible_ref") or cur_q.get("bible_ref", ""),
+                        "is_short_unattributed": False,
                         "pre_matched_list": comb_hits,
                     })
                     qi += 2
                     continue
             merged_q_list.append(cur_q)
             qi += 1
+
+        clean_zh_blue_items = [q["zh_quote"] for q in merged_q_list if q["zh_quote"].strip()]
+        sermon_blue_records.append({
+            "sermon_idx": s_idx,
+            "sermon_title": s_title,
+            "sermon_file": s_path.name,
+            "zh_blue_items": clean_zh_blue_items,
+        })
 
         matched_in_sermon = 0
         first_owned_keys: List[str] = []
@@ -2668,6 +3149,11 @@ def run_sermon_god_words_pipeline(
                     "bible_ref": q_item["bible_ref"],
                 })
                 _log(f"  📖 识别为《圣经》经文（{q_item['bible_ref']}），自动跳过总库摘取")
+                continue
+
+            # Short unbolded unattributed secular proverbs (e.g. `只占便宜不吃亏`) belong in the Chinese Blue-Text
+            # compilation, NOT as Master Library pulls or false unmatched warnings
+            if q_item.get("is_short_unattributed"):
                 continue
 
             hits = q_item.get("pre_matched_list") or match_quote_with_ellipsis_support(
@@ -2714,7 +3200,7 @@ def run_sermon_god_words_pipeline(
                     "en_quote": q_item["en_quote"],
                     "citation_hint": q_item["citation_hint"],
                 })
-                _log(f"  ⚠️ 未在总库匹配到蓝色加粗片段：“{q_item['zh_quote'][:45]}……”")
+                _log(f"  ⚠️ 未在总库匹配到蓝色片段：“{q_item['zh_quote'][:45]}……”")
                 continue
 
             matched_in_sermon += 1
@@ -2726,6 +3212,7 @@ def run_sermon_god_words_pipeline(
             "sermon_title": s_title,
             "sermon_file": s_path.name,
             "quotes_count": len(merged_q_list),
+            "blue_items_count": len(clean_zh_blue_items),
             "matched_count": matched_in_sermon,
             "first_owned_keys": first_owned_keys,
         })
@@ -2774,9 +3261,36 @@ def run_sermon_god_words_pipeline(
             ai_audit_note = "AI 接口暂时受限，已自动使用高精度本地中英句界对齐结果"
 
     saved_files: List[str] = []
+    blue_text_files: List[str] = []
     mode_norm = (output_mode or "merged").strip().lower()
 
-    _prog(86.0, "正在生成神话摘取标色文档...")
+    _prog(84.0, "正在生成中文蓝色文字整理文档...")
+    if mode_norm in ("merged", "both"):
+        if len(sermon_blue_records) == 1:
+            s_lbl = docx_xml_utils.sanitize_filename_part(sermon_blue_records[0]["sermon_title"], fallback="讲道稿", max_len=80)
+            blue_merged_name = f"中文蓝色文字_{s_lbl}_{eff_date}.docx"
+        else:
+            blue_merged_name = f"讲道稿中文蓝色文字汇总_共{len(sermon_blue_records)}篇_{eff_date}.docx"
+        blue_merged_path = docx_xml_utils.safe_join_output_file(out_d, blue_merged_name)
+        blue_merged_path = render_chinese_blue_text_docx(sermon_blue_records, blue_merged_path)
+        blue_text_files.append(str(blue_merged_path))
+        saved_files.append(str(blue_merged_path))
+        total_blue_cnt = sum(len(r["zh_blue_items"]) for r in sermon_blue_records)
+        _log(f"\n🟦 已生成中文蓝色文字整理文档：{blue_merged_path.name}（共提取 {total_blue_cnt} 段中文蓝字）")
+
+    if mode_norm in ("per_sermon", "both"):
+        blue_per_dir = (out_d / "单篇中文蓝色文字") if mode_norm == "both" else out_d
+        blue_per_dir.mkdir(parents=True, exist_ok=True)
+        for b_rec in sermon_blue_records:
+            s_lbl = docx_xml_utils.sanitize_filename_part(b_rec["sermon_title"], fallback="讲道稿", max_len=90)
+            b_out_name = f"中文蓝色文字_{s_lbl}_{eff_date}.docx"
+            b_out_p = docx_xml_utils.safe_join_output_file(blue_per_dir, b_out_name)
+            b_out_p = render_chinese_blue_text_docx([b_rec], b_out_p)
+            blue_text_files.append(str(b_out_p))
+            saved_files.append(str(b_out_p))
+            _log(f"  🟦 已生成单篇中文蓝字文档：{b_out_p.name}（提取 {len(b_rec['zh_blue_items'])} 段）")
+
+    _prog(89.0, "正在生成神话摘取标色文档...")
     if mode_norm in ("merged", "both"):
         if len(sermon_summaries) == 1:
             s_lbl = docx_xml_utils.sanitize_filename_part(sermon_summaries[0]["sermon_title"], fallback="讲道稿", max_len=80)
@@ -2784,9 +3298,9 @@ def run_sermon_god_words_pipeline(
         else:
             merged_name = f"讲道稿神话摘取汇总_共{len(sermon_summaries)}篇_{eff_date}.docx"
         merged_path = docx_xml_utils.safe_join_output_file(out_d, merged_name)
-        render_extracted_god_words_docx(all_unique_records, merged_path)
+        merged_path = render_extracted_god_words_docx(all_unique_records, merged_path)
         saved_files.append(str(merged_path))
-        _log(f"\n📘 已生成神话摘取汇总文档：{merged_path.name}（共去重摘取 {len(all_unique_records)} 段）")
+        _log(f"📘 已生成神话摘取汇总文档：{merged_path.name}（共去重摘取 {len(all_unique_records)} 段）")
 
     if mode_norm in ("per_sermon", "both"):
         per_dir = (out_d / "单篇神话摘取") if mode_norm == "both" else out_d
@@ -2799,31 +3313,31 @@ def run_sermon_god_words_pipeline(
                 continue
             s_out_name = f"神话摘取_{s_lbl}_{eff_date}.docx"
             s_out_p = docx_xml_utils.safe_join_output_file(per_dir, s_out_name)
-            render_extracted_god_words_docx(owned_recs, s_out_p)
+            s_out_p = render_extracted_god_words_docx(owned_recs, s_out_p)
             saved_files.append(str(s_out_p))
             _log(f"  📄 已生成单篇摘取文档：{s_out_p.name}（摘取 {len(owned_recs)} 段）")
 
-    _prog(94.0, "正在生成重复引用与排查汇总报告...")
+    _prog(95.0, "正在生成跨篇重复引用报告...")
     rep_name = f"讲道稿排查神话_重复引用报告_{eff_date}.docx"
     rep_path = docx_xml_utils.safe_join_output_file(out_d, rep_name)
-    render_sermon_dedup_report_docx(
+    rep_path = render_sermon_dedup_report_docx(
         report_path=rep_path,
         sermon_summaries=sermon_summaries,
         total_quotes_found=total_quotes_found,
         unique_paras_extracted=len(all_unique_records),
         cross_duplicate_records=cross_duplicate_records,
-        intra_merged_records=intra_merged_records,
         unmatched_quotes=unmatched_quotes,
         bible_quotes=bible_quotes,
         unmatched_titles=unmatched_titles,
         ai_audit_note=ai_audit_note,
     )
     saved_files.append(str(rep_path))
-    _log(f"📋 已生成排查与重复引用报告：{rep_path.name}")
+    _log(f"📋 已生成跨篇重复引用报告：{rep_path.name}")
 
     _prog(100.0, f"排查完成：共摘取 {len(all_unique_records)} 段唯一神话，跨篇重复 {len(cross_duplicate_records)} 段！")
     return {
         "saved_files": saved_files,
+        "blue_text_files": blue_text_files,
         "report_path": str(rep_path),
         "sermon_count": len(sermon_summaries),
         "total_quotes_found": total_quotes_found,

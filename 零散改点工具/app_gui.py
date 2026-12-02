@@ -139,7 +139,7 @@ try:
 except ImportError:
     _updater_mod = None
 
-RAW_APP_VERSION = "2.0.1"
+RAW_APP_VERSION = "2.0.2"
 APP_VERSION = f"v{RAW_APP_VERSION}"
 check_for_updates = getattr(_updater_mod, "check_for_updates", None)
 download_and_apply_update = getattr(_updater_mod, "download_and_apply_update", None)
@@ -4639,7 +4639,7 @@ class ScatteredRevisionApp:
         # 2. Directories & Output Mode Frame
         cfg_frame = ttk.LabelFrame(
             upper,
-            text=" 2. 讲道稿搜索目录、中英神话总库与输出方式（对照中英总库定位蓝色加粗神话，浅蓝油漆桶标出使用部分并跨篇去重） ",
+            text=" 2. 讲道稿搜索目录、中英神话总库与输出方式（提取全部蓝色字并单独导出中文蓝字稿，总库使用部分标记深青淡色80%底纹） ",
             padding=8,
         )
         cfg_frame.pack(side=tk.TOP, fill=tk.X, pady=(0, 6))
@@ -4745,7 +4745,7 @@ class ScatteredRevisionApp:
         ).pack(side=tk.RIGHT)
         ttk.Label(
             log_top,
-            text="讲道稿检索定位、蓝色加粗神话识别、中英总库段落匹配、同段多句合并标色与重复报告详情：",
+            text="讲道稿检索定位、蓝色文字提取导出、中英总库段落匹配、深青淡色80%底纹标色与跨篇重复报告详情：",
             foreground="#475569",
         ).pack(side=tk.LEFT)
         log_body = ttk.Frame(log_frame)
@@ -4753,7 +4753,7 @@ class ScatteredRevisionApp:
         self.sm_log_text = self._create_styled_log_text(log_body, height=5)
         self.sm_log_text.insert(
             tk.END,
-            "提示：可在上方粘贴需要排查的讲道稿文章名字并指定「讲道稿所在文件夹」，也可直接将中英讲道稿 .docx 拖入窗口；相同段落或同一段不同句子会自动去重合并标记浅蓝油漆桶底色并生成 Word 报告。\n",
+            "提示：自动提取讲道稿全部蓝色文字（剥离“全能神说”与摘自出处、跳过作者署名），同步导出「中文蓝色文字整理稿」与「中英总库神话摘取稿（深青个性色1淡色80%底纹）」，仅不同篇目重复引用同一段时才写入重复报告。\n",
             "dim",
         )
 
@@ -7659,8 +7659,8 @@ class ScatteredRevisionApp:
 
                 files_str = "\n".join(saved[:14]) + (f"\n...（其余 {len(saved) - 14} 份见输出目录）" if len(saved) > 14 else "")
                 summary = (
-                    f"排查完成！共排查 {s_cnt} 篇讲道稿，识别神话引用 {q_cnt} 处，"
-                    f"去重摘取总库唯一段落 {u_cnt} 段（跨篇重复 {d_cnt} 段，单篇内合并 {intra_cnt} 段"
+                    f"排查完成！共排查 {s_cnt} 篇讲道稿，导出中文蓝字稿并去重摘取总库唯一段落 {u_cnt} 段"
+                    f"（不同篇目跨篇重复 {d_cnt} 段"
                     + (f"，AI 校准边界 {ai_adj} 段）" if effective_enable_ai else "）")
                 )
                 extra = []
@@ -7725,8 +7725,8 @@ def _run_frozen_self_test() -> int:
     from ai_client import format_friendly_api_error as _ai_friendly_err
     from ai_client import local_align_col3_spans
 
-    if RAW_APP_VERSION != "2.0.1":
-        raise RuntimeError(f"RAW_APP_VERSION expected '2.0.1', got {RAW_APP_VERSION!r}")
+    if RAW_APP_VERSION != "2.0.2":
+        raise RuntimeError(f"RAW_APP_VERSION expected '2.0.2', got {RAW_APP_VERSION!r}")
 
     is_frozen = bool(getattr(sys, "frozen", False))
     if is_frozen and hasattr(sys, "_MEIPASS"):
@@ -7895,7 +7895,7 @@ def _run_frozen_self_test() -> int:
             raise RuntimeError("pipeline.resolve_sc1_input_docx_list missing in self-test")
 
         upd_ver = str(getattr(_upd_test, "APP_VERSION", "")).lstrip("vV")
-        expected_vers = ("2.0.1",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0", "2.0.1")
+        expected_vers = ("2.0.2",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0", "2.0.1", "2.0.2")
         if upd_ver not in expected_vers:
             raise RuntimeError(f"updater.APP_VERSION mismatch: {getattr(_upd_test, 'APP_VERSION', None)!r}")
         _ft_test_bytes = docx_xml_utils.synthesize_font_table_xml(_test_doc)
@@ -7905,8 +7905,12 @@ def _run_frozen_self_test() -> int:
         if b'xmlns:r=' not in _doc_ns_bytes or b'standalone="yes"' not in _doc_ns_bytes:
             raise RuntimeError("docx_xml_utils.serialize_document_xml_with_standard_ns self-test failed")
         import sermon_checker as _sm_test
-        if not callable(getattr(_sm_test, "run_sermon_god_words_pipeline", None)):
-            raise RuntimeError("sermon_checker.run_sermon_god_words_pipeline missing in self-test")
+        if (
+            not callable(getattr(_sm_test, "run_sermon_god_words_pipeline", None))
+            or not callable(getattr(_sm_test, "render_chinese_blue_text_docx", None))
+            or getattr(_sm_test, "USED_SHD_HEX", "") != "C1E4F5"
+        ):
+            raise RuntimeError("sermon_checker v2.0.2 symbols/shading self-test failed")
         if not callable(getattr(step2_render_final, "split_translator_docx_into_up_and_rv", None)):
             raise RuntimeError("step2_render_final.split_translator_docx_into_up_and_rv missing in self-test")
         _ = _fap_test._resolve_master_cache_path(Path.cwd())
