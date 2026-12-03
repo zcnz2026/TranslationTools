@@ -963,7 +963,7 @@ class IngestTabPanel:
         model = self.app._get_model_id() if hasattr(self.app, "_get_model_id") else "gemini-3.5-flash-lite"
         api_mode = self.app._get_api_mode_code() if hasattr(self.app, "_get_api_mode_code") else "auto"
         rot_mode = self.app._get_rotation_mode_code() if hasattr(self.app, "_get_rotation_mode_code") else "round_robin"
-        pool = ApiKeyPool(keys, rotation_mode=rot_mode) if (pr_sources and keys) else ""
+        pool = ApiKeyPool(keys, rotation_mode=rot_mode) if keys else ""
         try:
             bsz = max(1, int(self.rev_batch_size_var.get().strip() or "10"))
         except ValueError:
@@ -993,16 +993,22 @@ class IngestTabPanel:
                     log_fn=self._append_log,
                     progress_fn=self._set_progress,
                 )
+                nbr_cnt = int(res.get("neighbor_anomalies_count", 0) or 0)
+                nbr_extra = (
+                    f"\n⚠️ 改点前后邻句一致性告警：{nbr_cnt} 处（详见验收报告专项表及痕迹验收稿批注！）"
+                    if nbr_cnt > 0
+                    else ""
+                )
                 pr_extra = (
                     f"\n通读定稿表：精确替换 {res.get('proofread_applied', 0)} 条 | 需复核/未替换汇报 {res.get('proofread_report_count', 0)} 条"
                     if pr_sources
                     else ""
                 )
                 summary = (
-                    f"完成！总库不一致 {res['mismatches_count']} 处，回稿异常 {res['anomalies_count']} 处。{pr_extra}"
+                    f"完成！总库不一致 {res['mismatches_count']} 处，回稿异常 {res['anomalies_count']} 处。{nbr_extra}{pr_extra}"
                     if check_only
                     else f"入库完成！已更新 {res['updated_chapters']} 篇（{res['updated_rows']} 段），原总库未作任何改动。\n"
-                         f"总库不一致：{res['mismatches_count']} 处 | 回稿异常：{res['anomalies_count']} 处{pr_extra}"
+                         f"总库不一致：{res['mismatches_count']} 处 | 回稿异常：{res['anomalies_count']} 处{nbr_extra}{pr_extra}"
                 )
                 self.parent.after(0, lambda: self._subtab_needs_autoclear.add(0))
                 self.parent.after(0, lambda: messagebox.showinfo("改点入库完成", summary))

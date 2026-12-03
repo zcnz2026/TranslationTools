@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import sys
 
-APP_VERSION = "2.0.2"
+APP_VERSION = "2.0.3"
 TOOL_DIR_NAME = "\u96f6\u6563\u6539\u70b9\u5de5\u5177"  # 零散改点工具
 APP_BUNDLE_FINAL_NAME = "\u96f6\u6563\u6539\u70b9\u6574\u7406\u5de5\u5177.app"  # 零散改点整理工具.app
 DOC_MANUAL_NAME = "\u4f7f\u7528\u8bf4\u660e.md"  # 使用说明.md
@@ -215,6 +215,8 @@ def main() -> None:
         "--hidden-import",
         "full_article_processor",
         "--hidden-import",
+        "recolor_sync",
+        "--hidden-import",
         "dedup_checker",
         "--hidden-import",
         "sheets_reader",
@@ -226,6 +228,8 @@ def main() -> None:
         "ingest_tab_ui",
         "--hidden-import",
         "sermon_checker",
+        "--hidden-import",
+        "typeset_registrar",
         "--hidden-import",
         "updater",
     ]

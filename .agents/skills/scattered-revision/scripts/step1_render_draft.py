@@ -22,6 +22,7 @@ from docx_xml_utils import (
     compute_precision_yellow_cn,
     count_msword_cn_units,
     count_msword_en_words,
+    enforce_col2_western_fonts_in_cell,
     extract_cell_comment_anchors,
     get_cell_template_ppr,
     get_clean_col2_base_rpr,
@@ -40,6 +41,7 @@ from docx_xml_utils import (
     promote_dense_cn_sentence_runs_to_cyan,
     promote_dense_sentence_runs_to_cyan,
     reanchor_comments_to_cell,
+    remove_rows_and_prune_empty_tables,
     remove_rpr_child,
     save_docx_xml,
     should_promote_cn_region_to_cyan,
@@ -237,6 +239,8 @@ def export_raw_trilingual_docx(
             src_styles_root=s_styles,
             ensure_cjk_songti=False,
         )
+        if not bilingual_2col:
+            enforce_col2_western_fonts_in_cell(r_tcs[1], styles_root=s_styles, fallback_tc=s_tcs[1])
         if not bilingual_2col and len(r_tcs) >= 3 and len(s_tcs) >= 3:
             _populate_clean_library_cell(
                 src_tc=s_tcs[2],
@@ -249,19 +253,23 @@ def export_raw_trilingual_docx(
                 ensure_cjk_songti=False,
             )
 
-    for sr in manifest.get("skipped_rows", []):
-        body_el = raw_body[sr["body_idx"]]
-        trs = body_el.findall("w:tr", NS)
-        if 0 <= sr["row_idx"] < len(trs):
-            r_tcs = trs[sr["row_idx"]].findall("w:tc", NS)
-            if len(r_tcs) >= min_cols:
-                accept_all_revisions_in_cell(r_tcs[0])
-                strip_all_highlights_in_cell(r_tcs[0])
-                if bilingual_2col:
-                    populate_skipped_col3_cell(r_tcs[1], fallback_tc=r_tcs[0])
-                else:
-                    strip_all_highlights_in_cell(r_tcs[1])
-                    populate_skipped_col3_cell(r_tcs[2], fallback_tc=r_tcs[1])
+    raw_matched_coords = {(int(rm["body_idx"]), int(rm["row_idx"])) for rm in manifest.get("rows", [])}
+    raw_skip_coords = [(int(sr["body_idx"]), int(sr["row_idx"])) for sr in manifest.get("skipped_rows", [])]
+    if raw_skip_coords:
+        remove_rows_and_prune_empty_tables(
+            raw_body,
+            row_coords_to_remove=raw_skip_coords,
+            remove_skipped_marker_rows=True,
+            valid_matched_coords=raw_matched_coords,
+        )
+
+    if not bilingual_2col:
+        orig_inp = Path(manifest.get("original_input_docx") or inp_path)
+        raw_inp_styles = load_docx_styles_xml(orig_inp if orig_inp.is_file() else inp_path)
+        for tr_r in raw_body.findall(".//w:tbl/w:tr", NS):
+            tcs_r = tr_r.findall("w:tc", NS)
+            if len(tcs_r) >= 3:
+                enforce_col2_western_fonts_in_cell(tcs_r[1], styles_root=raw_inp_styles)
 
     balance_trilingual_table_widths(raw_root)
 
@@ -368,6 +376,8 @@ def main():
             decisions = json.load(f)
 
     inp_path = Path(manifest["input_docx"])
+    orig_inp_path = Path(manifest.get("original_input_docx") or inp_path)
+    inp_styles = load_docx_styles_xml(orig_inp_path if orig_inp_path.is_file() else inp_path)
     root, _, ns_pairs = load_docx_xml(inp_path)
     orig_comments_root = load_docx_comments_xml(inp_path)
     inp_had_comments = orig_comments_root is not None
@@ -435,16 +445,25 @@ def main():
         tc2_comment_anchors = extract_cell_comment_anchors(tc_diff, working_comments_root)
 
         # 3. Rebuild diff cell (Col 1 Chinese in 2-col mode; Col 2 English in 3-col mode)
-        base_rPr = get_clean_col2_base_rpr(tc_diff, fallback_tc=s_tcs[0] if bilingual_2col else tcs[0])
         if bilingual_2col:
+            base_rPr = get_clean_col2_base_rpr(tc_diff, fallback_tc=s_tcs[0], styles_root=inp_styles)
             rf_el = base_rPr.find("w:rFonts", NS)
             if rf_el is None:
                 rf_el = ET.Element(f"{W}rFonts", {f"{W}ascii": "Georgia", f"{W}eastAsia": "宋体", f"{W}hAnsi": "Georgia"})
                 insert_rpr_child_ordered(base_rPr, rf_el)
             else:
                 rf_el.set(f"{W}eastAsia", "宋体")
+            col2_w_font = ""
+        else:
+            base_rPr = get_clean_col2_base_rpr(
+                tc_diff,
+                fallback_tc=s_tcs[1] if len(s_tcs) >= 2 else None,
+                styles_root=inp_styles,
+            )
+            rf_el = base_rPr.find("w:rFonts", NS)
+            col2_w_font = (rf_el.attrib.get(f"{W}ascii") if rf_el is not None else "") or "Georgia"
         orig_pPrs = [
-            clean_col2_ppr(p_item.find("w:pPr", NS))
+            clean_col2_ppr(p_item.find("w:pPr", NS), western_font=col2_w_font)
             for p_item in tc_diff.findall("w:p", NS)
         ]
 
@@ -614,17 +633,25 @@ def main():
         if tc2_comment_anchors:
             reanchor_comments_to_cell(tc_diff, tc2_comment_anchors, working_comments_root, id_allocator)
 
-    # 4. Populate skipped rows: write red `【未在总库匹配到原文，已跳过】` into target Foreign column
+    # 4. Directly remove unmatched/skipped rows (and any emptied tables + orphan section titles)
     skipped_list = manifest.get("skipped_rows", [])
-    for sr in skipped_list:
-        body_el = body[sr["body_idx"]]
-        trs = body_el.findall("w:tr", NS)
-        if 0 <= sr["row_idx"] < len(trs):
-            tcs = trs[sr["row_idx"]].findall("w:tc", NS)
-            if bilingual_2col and len(tcs) >= 2:
-                populate_skipped_col3_cell(tcs[1], fallback_tc=tcs[0])
-            elif len(tcs) >= 3:
-                populate_skipped_col3_cell(tcs[2], fallback_tc=tcs[1])
+    matched_coords = {(int(rm["body_idx"]), int(rm["row_idx"])) for rm in manifest.get("rows", [])}
+    skip_coords = [(int(sr["body_idx"]), int(sr["row_idx"])) for sr in skipped_list]
+    rem_rows_cnt, rem_tbls_cnt = 0, 0
+    if skip_coords:
+        rem_rows_cnt, rem_tbls_cnt = remove_rows_and_prune_empty_tables(
+            body,
+            row_coords_to_remove=skip_coords,
+            remove_skipped_marker_rows=True,
+            valid_matched_coords=matched_coords,
+        )
+
+    # Ensure every surviving Col 2 English run explicitly carries a genuine non-CJK Western font
+    if not bilingual_2col:
+        for tr_rem in body.findall(".//w:tbl/w:tr", NS):
+            tcs_rem = tr_rem.findall("w:tc", NS)
+            if len(tcs_rem) >= 3:
+                enforce_col2_western_fonts_in_cell(tcs_rem[1], styles_root=inp_styles)
 
     final_comments_root = (
         working_comments_root
@@ -645,7 +672,7 @@ def main():
     print(f"Step 1 Draft saved to: {out_path}")
     print(f"Provisional counts (pending human review): UP = {up_words} words, RV = {rv_words} words")
     if skipped_list:
-        print(f"Skipped unmatched rows marked in Col 3: {len(skipped_list)}")
+        print(f"Removed unmatched rows from draft: {rem_rows_cnt} row(s), {rem_tbls_cnt} empty table(s)")
 
 
 if __name__ == "__main__":

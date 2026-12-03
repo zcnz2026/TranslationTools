@@ -61,6 +61,16 @@ MAX_HTTP_BYTES = 25 * 1024 * 1024  # 25 MiB cap for sheet downloads
 _GSHEET_ID_RE = re.compile(r"/spreadsheets/(?:u/\d+/)?d/([a-zA-Z0-9_-]{15,})")
 _GSHEET_GID_RE = re.compile(r"(?:[?#&]|#)gid=(\d+)")
 _CELL_REF_COL_RE = re.compile(r"^([A-Za-z]+)")
+_THAI_CHAR_RE = re.compile(r"[\u0E00-\u0E7F]")
+_THAI_HINT_RE = re.compile(
+    r"(?:泰语|泰文|中英泰|\bthai\b|(?:^|[\s_\-\[\]()/\\])th(?:$|[\s_\-\[\]().]))",
+    re.IGNORECASE,
+)
+
+
+def has_thai_chars(text: str) -> bool:
+    """Return True if `text` contains any Thai script character (`U+0E00..U+0E7F`)."""
+    return bool(text and _THAI_CHAR_RE.search(str(text)))
 
 DEFAULT_COLUMN_ALIASES: Dict[str, List[str]] = {
     "cn": ["中文原文", "Chinese", "中文", "原文", "CN"],
@@ -140,12 +150,17 @@ def _norm_header(s: str) -> str:
     return re.sub(r"[\s\u3000_:：\-—()（）【】\[\]]+", "", (s or "").strip()).lower()
 
 
-def clean_cell_spaces(text: str) -> str:
-    """Normalize redundant spaces inside a spreadsheet cell without collapsing intentional newlines."""
+def clean_cell_spaces(text: str, preserve_double_spaces: bool = False) -> str:
+    """Normalize redundant spaces inside a spreadsheet cell without collapsing intentional newlines (or Thai double spaces)."""
     if not text:
         return ""
-    lines = str(text).replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    cleaned = [re.sub(r"[ \t\u00A0]{2,}", " ", ln).strip() for ln in lines]
+    raw = str(text)
+    keep_dbl = preserve_double_spaces or has_thai_chars(raw)
+    lines = raw.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    if keep_dbl:
+        cleaned = [ln.replace("\u00A0", " ").strip(" \t") for ln in lines]
+    else:
+        cleaned = [re.sub(r"[ \t\u00A0]{2,}", " ", ln).strip() for ln in lines]
     return "\n".join(cleaned).strip()
 
 
@@ -964,10 +979,11 @@ def load_proofread_table(
     col_config: Optional[ColumnMappingConfig] = None,
     oauth: Optional[GoogleOAuthManager] = None,
     sheet_name: Optional[str] = None,
+    lang_code: str = "",
 ) -> ParsedSheetData:
     """
     Load either a Google Sheets URL (strictly by `gid`) or a local `.xlsx`/`.csv` file,
-    clean redundant spaces, and return structured `ParsedSheetData`.
+    clean redundant spaces (strictly preserving double spaces for Thai `TH`), and return structured `ParsedSheetData`.
     """
     src = (source or "").strip()
     if is_google_sheet_url(src):
@@ -976,12 +992,31 @@ def load_proofread_table(
         sh_name, raw_rows = read_xlsx_rows(Path(src), sheet_name=sheet_name)
 
     hdr_idx, col_map = detect_sheet_columns(raw_rows, col_config=col_config)
+    hdr_row = raw_rows[hdr_idx] if 0 <= hdr_idx < len(raw_rows) else []
+    tgt_hdr = hdr_row[col_map["target"]] if ("target" in col_map and col_map["target"] < len(hdr_row)) else ""
+
+    is_thai_sheet = bool(
+        (lang_code or "").strip().upper() == "TH"
+        or _THAI_HINT_RE.search(src)
+        or _THAI_HINT_RE.search(sh_name)
+        or _THAI_HINT_RE.search(str(tgt_hdr))
+    )
+    if not is_thai_sheet:
+        for r_probe in raw_rows[hdr_idx + 1 : min(len(raw_rows), hdr_idx + 40)]:
+            for k_probe in ("target", "changes", "final"):
+                ci_p = col_map.get(k_probe)
+                if ci_p is not None and ci_p < len(r_probe) and has_thai_chars(r_probe[ci_p]):
+                    is_thai_sheet = True
+                    break
+            if is_thai_sheet:
+                break
 
     def _cell(row: Sequence[str], key: str) -> str:
         ci = col_map.get(key)
         if ci is None or ci >= len(row):
             return ""
-        return clean_cell_spaces(row[ci])
+        keep_dbl = is_thai_sheet and key in ("target", "changes", "final")
+        return clean_cell_spaces(row[ci], preserve_double_spaces=keep_dbl)
 
     parsed_rows: List[ProofreadRow] = []
     for r_i in range(hdr_idx + 1, len(raw_rows)):

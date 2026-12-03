@@ -64,7 +64,9 @@ from sheets_reader import (  # noqa: E402
     ColumnMappingConfig,
     GoogleOAuthManager,
     ProofreadRow,
+    _THAI_HINT_RE,
     clean_cell_spaces,
+    has_thai_chars,
     load_proofread_table,
     parse_title_link_table,
 )
@@ -78,8 +80,11 @@ _PERIOD_END_RE = re.compile(r'[.。]["”’\'」』）\)]*$')
 _FIRST_LETTER_RE = re.compile(r'^[“"‘\'(\[（【\s]*([A-Za-zÀ-ÖØ-öø-ÿ])')
 
 
-def _norm_ws_text(s: str) -> str:
-    return re.sub(r"\s+", " ", (s or "").replace("\u00A0", " ")).strip()
+def _norm_ws_text(s: str, preserve_double_spaces: bool = False) -> str:
+    raw = (s or "").replace("\u00A0", " ")
+    if preserve_double_spaces or has_thai_chars(raw):
+        return re.sub(r"[ \t]*[\r\n]+[ \t]*", " ", raw).strip(" \t\r\n")
+    return re.sub(r"\s+", " ", raw).strip()
 
 
 def _match_library_file_by_title(
@@ -282,8 +287,13 @@ def _write_full_comparison_revision_docx(
     en_doc_merged: str,
     f_table_merged: str,
     f_doc_merged: str,
+    preserve_target_double_spaces: bool = False,
 ) -> Path:
     """Write a clean 2-section revision `.docx` showing exact diffs between merged sheet vs `改后` doc."""
+    en_t_norm = _norm_ws_text(en_table_merged)
+    en_d_norm = _norm_ws_text(en_doc_merged)
+    f_t_norm = _norm_ws_text(f_table_merged, preserve_double_spaces=preserve_target_double_spaces)
+    f_d_norm = _norm_ws_text(f_doc_merged, preserve_double_spaces=preserve_target_double_spaces)
     # Create a base report skeleton first, then populate diff cells with native track changes
     _write_simple_report_docx(
         out_path=out_path,
@@ -293,24 +303,24 @@ def _write_full_comparison_revision_docx(
         ],
         headers=["核对列", "合并比对修订痕迹（删除线=通读表合并内容，下划线=改后文档内容）"],
         rows_data=[
-            ["第 2 列（英文全篇合并）", "一致" if _norm_ws_text(en_table_merged) == _norm_ws_text(en_doc_merged) else "存在差异"],
-            ["第 3 列（目标语全篇合并）", "一致" if _norm_ws_text(f_table_merged) == _norm_ws_text(f_doc_merged) else "存在差异"],
+            ["第 2 列（英文全篇合并）", "一致" if en_t_norm == en_d_norm else "存在差异"],
+            ["第 3 列（目标语全篇合并）", "一致" if f_t_norm == f_d_norm else "存在差异"],
         ],
     )
     root, _, ns_pairs = docx_xml_utils.load_docx_xml(out_path)
     trs = root.findall(".//w:tbl/w:tr", NS)
     rev_ctr = [300]
-    if len(trs) >= 2 and _norm_ws_text(en_table_merged) != _norm_ws_text(en_doc_merged):
+    if len(trs) >= 2 and en_t_norm != en_d_norm:
         tcs = trs[1].findall("w:tc", NS)
         if len(tcs) >= 2:
             render_diff_track_changes_into_cell(
-                tcs[1], _norm_ws_text(en_table_merged), _norm_ws_text(en_doc_merged), author="全篇核对", rev_id_counter=rev_ctr
+                tcs[1], en_t_norm, en_d_norm, author="全篇核对", rev_id_counter=rev_ctr
             )
-    if len(trs) >= 3 and _norm_ws_text(f_table_merged) != _norm_ws_text(f_doc_merged):
+    if len(trs) >= 3 and f_t_norm != f_d_norm:
         tcs = trs[2].findall("w:tc", NS)
         if len(tcs) >= 2:
             render_diff_track_changes_into_cell(
-                tcs[1], _norm_ws_text(f_table_merged), _norm_ws_text(f_doc_merged), author="全篇核对", rev_id_counter=rev_ctr
+                tcs[1], f_t_norm, f_d_norm, author="全篇核对", rev_id_counter=rev_ctr
             )
     docx_xml_utils.save_docx_xml(out_path, out_path, root, ns_pairs)
     return out_path
@@ -327,6 +337,7 @@ def run_proofread_ingestion_pipeline(
     model: str = "gemini-3.5-flash-lite",
     api_mode: str = "auto",
     date_str: str = "",
+    lang_code: str = "",
     log_fn: Optional[Callable[[str], None]] = None,
     progress_fn: Optional[Callable[[float, str], None]] = None,
 ) -> dict:
@@ -353,6 +364,14 @@ def run_proofread_ingestion_pipeline(
         progress_fn(3.0, "正在加载三语总库索引...")
     ensure_library_index(str(lib_p), log_fn=log_fn)
     lib_index = library_index.get_library_index(lib_p)
+
+    rel_keys_probe = list(getattr(lib_index, "files_map", {}).keys()) or []
+    is_thai_lib = bool(
+        (lang_code or "").strip().upper() == "TH"
+        or _THAI_HINT_RE.search(str(lib_p))
+        or any(_THAI_HINT_RE.search(str(rk)) for rk in rel_keys_probe[:30])
+    )
+    eff_lang_code = "TH" if is_thai_lib else (lang_code or "").strip().upper()
 
     before_dir = out_d / "改前"
     after_dir = out_d / "改后"
@@ -420,7 +439,7 @@ def run_proofread_ingestion_pipeline(
 
         for s_idx, src in enumerate(sources):
             try:
-                parsed = load_proofread_table(src, col_config=col_config, oauth=oauth)
+                parsed = load_proofread_table(src, col_config=col_config, oauth=oauth, lang_code=eff_lang_code)
                 if log_fn:
                     log_fn(f"  [读取表格] 第 {s_idx + 1}/{len(sources)} 个表格（{parsed.sheet_name}，共 {len(parsed.rows)} 行）")
             except Exception as ex:
@@ -437,6 +456,10 @@ def run_proofread_ingestion_pipeline(
                     log_fn(f"  ❌ 读取表格失败：{src} -> {ex}")
                 continue
 
+            row_has_thai = is_thai_lib or any(
+                has_thai_chars(r.target) or has_thai_chars(r.final) or has_thai_chars(r.changes)
+                for r in parsed.rows[:40]
+            )
             all_group_rows.extend(parsed.rows)
             rep_items, blocked_5col = evaluate_proofread_sheet_rows(
                 parsed=parsed,
@@ -445,6 +468,7 @@ def run_proofread_ingestion_pipeline(
                 api_key=api_key,
                 model=model,
                 api_mode=api_mode,
+                preserve_double_spaces=row_has_thai,
             )
             five_col_report_rows.extend(blocked_5col)
             for b_row in blocked_5col:
@@ -466,7 +490,9 @@ def run_proofread_ingestion_pipeline(
                 if warns:
                     warn_joined = "；".join(warns)
                     five_col_report_rows.append(
-                        make_proofread_5col_row(item["source_pos"], "改后异常提醒：" + warn_joined, pr_obj)
+                        make_proofread_5col_row(
+                            item["source_pos"], "改后异常提醒：" + warn_joined, pr_obj, preserve_double_spaces=row_has_thai
+                        )
                     )
                     all_qa_alerts.append({
                         "chapter": ch_title,
@@ -481,7 +507,7 @@ def run_proofread_ingestion_pipeline(
                 if en_clean:
                     merged_sheet_en_parts.append(en_clean)
                 # Only use accepted new text if row passed `改动列 == 定稿列` consistency check; otherwise keep `target`
-                fin_clean = accepted_by_row_id.get(id(pr)) or clean_cell_spaces(pr.target)
+                fin_clean = accepted_by_row_id.get(id(pr)) or clean_cell_spaces(pr.target, preserve_double_spaces=row_has_thai)
                 if fin_clean:
                     merged_sheet_final_parts.append(fin_clean)
 
@@ -522,8 +548,9 @@ def run_proofread_ingestion_pipeline(
             replaced_ok = 0
             multi_hit_cnt = 0
 
+            is_thai_doc = is_thai_lib or _THAI_HINT_RE.search(lib_file.name) is not None
             for pr, new_text in chapter_edits:
-                old_exact = clean_cell_spaces(pr.target)
+                old_exact = clean_cell_spaces(pr.target, preserve_double_spaces=is_thai_doc)
                 hits: List[Tuple[int, ET.Element, str]] = []
                 for r_i, tr in enumerate(trs_after):
                     tc3 = tr.findall("w:tc", NS)[2]
@@ -566,7 +593,7 @@ def run_proofread_ingestion_pipeline(
                 for tr in trs_after:
                     tcs = tr.findall("w:tc", NS)
                     c2_t = clean_cell_spaces(docx_xml_utils.get_cell_plain_text(tcs[1]))
-                    c3_t = clean_cell_spaces(docx_xml_utils.get_cell_plain_text(tcs[2]))
+                    c3_t = clean_cell_spaces(docx_xml_utils.get_cell_plain_text(tcs[2]), preserve_double_spaces=is_thai_doc)
                     if c2_t:
                         doc_en_parts.append(c2_t)
                     if c3_t:
@@ -574,8 +601,8 @@ def run_proofread_ingestion_pipeline(
 
                 sheet_en_all = _norm_ws_text(" ".join(merged_sheet_en_parts))
                 doc_en_all = _norm_ws_text(" ".join(doc_en_parts))
-                sheet_f_all = _norm_ws_text(" ".join(merged_sheet_final_parts))
-                doc_f_all = _norm_ws_text(" ".join(doc_f_parts))
+                sheet_f_all = _norm_ws_text(" ".join(merged_sheet_final_parts), preserve_double_spaces=is_thai_doc)
+                doc_f_all = _norm_ws_text(" ".join(doc_f_parts), preserve_double_spaces=is_thai_doc)
 
                 en_differs = bool(sheet_en_all and sheet_en_all != doc_en_all)
                 f_differs = bool(sheet_f_all and sheet_f_all != doc_f_all)
@@ -590,6 +617,7 @@ def run_proofread_ingestion_pipeline(
                         en_doc_merged=doc_en_all,
                         f_table_merged=sheet_f_all,
                         f_doc_merged=doc_f_all,
+                        preserve_target_double_spaces=is_thai_doc,
                     )
                     verify_rev_files.append(str(rev_p))
                     if log_fn:
@@ -603,10 +631,10 @@ def run_proofread_ingestion_pipeline(
             if log_fn:
                 log_fn(f"  ⚠️ [步骤 3] 改前不一致未替换：{len(remaining_unmatched_edits)} 条（详见检查报告 5 列明细）。")
             for pr, _ in remaining_unmatched_edits.values():
-                old_exact = clean_cell_spaces(pr.target)
+                old_exact = clean_cell_spaces(pr.target, preserve_double_spaces=is_thai_lib)
                 pos_lbl = f"{ch_title} [{pr.sheet_name or Path(pr.source_label).name}] 第{pr.row_number}行"
                 five_col_report_rows.append(
-                    make_proofread_5col_row(pos_lbl, "未替换：改前内容与文档不完全一致", pr)
+                    make_proofread_5col_row(pos_lbl, "未替换：改前内容与文档不完全一致", pr, preserve_double_spaces=is_thai_lib)
                 )
                 all_replace_logs.append({
                     "chapter": ch_title,

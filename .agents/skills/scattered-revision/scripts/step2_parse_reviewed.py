@@ -22,35 +22,50 @@ def extract_col2_spans(tc2):
     [{'hl_group': 'up'|'rv'|None, 'old_en': str, 'new_en': str}, ...]
     """
     raw_items = []
+
+    def _run_text(r_el, tag_name: str) -> str:
+        parts = []
+        for sub in r_el:
+            sloc = sub.tag.split("}")[-1]
+            if sloc == tag_name and sub.text:
+                parts.append(sub.text)
+            elif tag_name == "t" and sloc in ("tab", "br", "cr"):
+                parts.append(" ")
+        return "".join(parts)
+
+    def _walk_p_children(container, mode: str = "eq"):
+        for ch in container:
+            local = ch.tag.split("}")[-1]
+            if local in ("pPr", "rPrChange", "pPrChange", "tcPrChange"):
+                continue
+            if local in ("ins", "moveTo"):
+                _walk_p_children(ch, mode="ins")
+            elif local in ("del", "moveFrom"):
+                _walk_p_children(ch, mode="del")
+            elif local == "r":
+                hl_el = ch.find("./w:rPr/w:highlight", NS)
+                hval = hl_el.attrib.get(f"{W}val") if hl_el is not None else None
+                grp = "rv" if hval in RV_HIGHLIGHT_VALS else ("up" if hval in UP_HIGHLIGHT_VALS else None)
+                if mode == "del":
+                    txt = _run_text(ch, "delText")
+                    if txt:
+                        raw_items.append((grp, txt, ""))
+                elif mode == "ins":
+                    txt = _run_text(ch, "t")
+                    if txt:
+                        raw_items.append((grp, "", txt))
+                else:
+                    txt = _run_text(ch, "t")
+                    if txt:
+                        raw_items.append((grp, txt, txt))
+            elif local in ("hyperlink", "smartTag", "customXml", "sdt", "sdtContent", "fldSimple"):
+                _walk_p_children(ch, mode=mode)
+
     paragraphs = tc2.findall("w:p", NS)
     for p_i, p in enumerate(paragraphs):
         if p_i > 0:
             raw_items.append((None, "\n", "\n"))
-        for ch in p:
-            local = ch.tag.split("}")[-1]
-            if local == "r":
-                hl_el = ch.find("./w:rPr/w:highlight", NS)
-                hval = hl_el.attrib.get(f"{W}val") if hl_el is not None else None
-                txt = "".join(t.text or "" for t in ch.findall("w:t", NS))
-                if txt:
-                    grp = "rv" if hval in RV_HIGHLIGHT_VALS else ("up" if hval in UP_HIGHLIGHT_VALS else None)
-                    raw_items.append((grp, txt, txt))
-            elif local == "ins":
-                for r in ch.findall(".//w:r", NS):
-                    hl_el = r.find("./w:rPr/w:highlight", NS)
-                    hval = hl_el.attrib.get(f"{W}val") if hl_el is not None else None
-                    txt = "".join(t.text or "" for t in r.findall("w:t", NS))
-                    if txt:
-                        grp = "rv" if hval in RV_HIGHLIGHT_VALS else ("up" if hval in UP_HIGHLIGHT_VALS else None)
-                        raw_items.append((grp, "", txt))
-            elif local == "del":
-                for r in ch.findall(".//w:r", NS):
-                    hl_el = r.find("./w:rPr/w:highlight", NS)
-                    hval = hl_el.attrib.get(f"{W}val") if hl_el is not None else None
-                    txt = "".join(t.text or "" for t in r.findall("w:delText", NS))
-                    if txt:
-                        grp = "rv" if hval in RV_HIGHLIGHT_VALS else ("up" if hval in UP_HIGHLIGHT_VALS else None)
-                        raw_items.append((grp, txt, ""))
+        _walk_p_children(p, mode="eq")
 
     merged = []
     for grp, old_t, new_t in raw_items:
@@ -126,6 +141,7 @@ def main():
                     segments = extract_col2_spans(tcs[1])
                 is_full_cell_rv = _is_full_cell_rv_segments(segments)
                 old_en_full = "".join(seg["old_en"] for seg in segments)
+                new_en_full = "".join(seg["new_en"] for seg in segments)
                 spans_to_align = []
                 char_cursor = 0
 
@@ -137,6 +153,9 @@ def main():
 
                     if seg["hl_group"] in ("up", "rv"):
                         stripped_old = raw_old.strip()
+                        stripped_new = seg["new_en"].strip()
+                        if not stripped_old and not stripped_new:
+                            continue
                         if stripped_old:
                             lead_ws = len(raw_old) - len(raw_old.lstrip())
                             trail_ws = len(raw_old) - len(raw_old.rstrip())
@@ -154,7 +173,7 @@ def main():
                             "old_en_in_col3": stripped_old,
                             "old_en_char_start": c_start,
                             "old_en_char_end": c_end,
-                            "new_en": seg["new_en"].strip(),
+                            "new_en": stripped_new,
                             "left_old_context": left_ctx,
                             "right_old_context": right_ctx,
                         })
@@ -169,6 +188,7 @@ def main():
                         "col1_text": col1_text,
                         "col3_text": col3_text,
                         "old_en_full": old_en_full,
+                        "new_en_full": new_en_full,
                         "is_full_cell_rv": is_full_cell_rv,
                         "spans": spans_to_align,
                     })

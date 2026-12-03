@@ -48,8 +48,12 @@ from pipeline import (  # noqa: E402
     _run_module_main,
     _script_supports_cli_flag,
     _strip_all_highlights_in_root,
+    count_docx_col2_up_rv,
+    emit_neighbor_report_if_needed,
+    emit_unmatched_report_if_needed,
     ensure_library_index,
     resolve_highlight_mode,
+    run_neighbor_consistency_check,
 )
 from word_counter import (  # noqa: E402
     balance_trilingual_table_widths,
@@ -1155,6 +1159,11 @@ def _extract_standalone_article_docx(
 
     _strip_master_shading_and_highlights(root)
     ensure_three_column_tables_and_landscape(root)
+    master_styles = docx_xml_utils.load_docx_styles_xml(master_p)
+    for tr_m in body.findall(".//w:tbl/w:tr", NS):
+        tcs_m = tr_m.findall("w:tc", NS)
+        if len(tcs_m) >= 3:
+            docx_xml_utils.enforce_col2_western_fonts_in_cell(tcs_m[1], styles_root=master_styles)
 
     en_title = (
         extract_full_article_en_title(root)
@@ -1163,7 +1172,7 @@ def _extract_standalone_article_docx(
         or "Article"
     )
 
-    restore_info: Optional[Tuple[int, str]] = None
+    restore_info: Optional[Tuple[int, str, str]] = None
     qual_cn = str(article.get("qualified_cn_title") or "").strip()
     raw_cn = str(article.get("cn_title") or "").strip()
     if qual_cn and raw_cn and qual_cn != raw_cn:
@@ -1173,7 +1182,7 @@ def _extract_standalone_article_docx(
                 if ptxt == raw_cn:
                     t_nodes = ch.findall(".//w:t", NS)
                     if t_nodes:
-                        restore_info = (idx_b, ptxt)
+                        restore_info = (idx_b, ptxt, qual_cn)
                         t_nodes[0].text = qual_cn
                         for extra_t in t_nodes[1:]:
                             extra_t.text = ""
@@ -1185,15 +1194,36 @@ def _extract_standalone_article_docx(
     return en_title, restore_info
 
 
-def _restore_heading_in_docx(docx_path: Path, restore_heading: Optional[Tuple[int, str]]) -> None:
+def _restore_heading_in_docx(docx_path: Path, restore_heading: Optional[tuple]) -> None:
     if restore_heading is None or not docx_path.is_file():
         return
-    p_idx_restore, orig_ptxt = restore_heading
+    if len(restore_heading) == 3:
+        p_idx_restore, orig_ptxt, qual_cn = restore_heading
+    else:
+        p_idx_restore, orig_ptxt = restore_heading
+        qual_cn = ""
     d_root, _, d_ns = docx_xml_utils.load_docx_xml(docx_path)
     d_cmts = docx_xml_utils.load_docx_comments_xml(docx_path)
     d_body = d_root.find("w:body", NS)
-    if d_body is not None and p_idx_restore < len(d_body):
-        t_els = d_body[p_idx_restore].findall(".//w:t", NS)
+    if d_body is None:
+        return
+    target_p = None
+    if qual_cn:
+        for ch in d_body:
+            loc = ch.tag.split("}")[-1]
+            if loc == "tbl":
+                break
+            if loc == "p":
+                ptxt = "".join(t.text or "" for t in ch.findall(".//w:t", NS)).strip()
+                if ptxt == qual_cn:
+                    target_p = ch
+                    break
+    if target_p is None and p_idx_restore < len(d_body) and d_body[p_idx_restore].tag.split("}")[-1] == "p":
+        ptxt_idx = "".join(t.text or "" for t in d_body[p_idx_restore].findall(".//w:t", NS)).strip()
+        if not qual_cn or ptxt_idx == qual_cn:
+            target_p = d_body[p_idx_restore]
+    if target_p is not None:
+        t_els = target_p.findall(".//w:t", NS)
         if t_els:
             t_els[0].text = orig_ptxt
             for et in t_els[1:]:
@@ -1256,13 +1286,21 @@ def _repair_skipped_title_rows_in_manifest(
                 if r_idx < len(inp_trs) and r_idx < len(s_trs):
                     inp_tcs = inp_trs[r_idx].findall("w:tc", NS)
                     s_tcs = s_trs[r_idx].findall("w:tc", NS)
-                    if len(inp_tcs) >= 2 and len(s_tcs) >= min_src_cols and docx_xml_utils.get_cell_plain_text(s_tcs[tgt_src_idx]).strip():
-                        _, inp_cn_core = split_title_prefix_and_core(docx_xml_utils.get_cell_plain_text(inp_tcs[0]))
+                    has_src_en_ok = bilingual_2col or bool(docx_xml_utils.get_cell_plain_text(s_tcs[1]).strip()) if len(s_tcs) >= 2 else False
+                    if (
+                        len(inp_tcs) >= 2
+                        and len(s_tcs) >= min_src_cols
+                        and has_src_en_ok
+                        and docx_xml_utils.get_cell_plain_text(s_tcs[tgt_src_idx]).strip()
+                    ):
+                        raw_inp_c0 = docx_xml_utils.get_cell_plain_text(inp_tcs[0]).strip()
+                        _, inp_cn_core = split_title_prefix_and_core(raw_inp_c0)
                         _, src_cn_core = split_title_prefix_and_core(docx_xml_utils.get_cell_plain_text(s_tcs[0]))
-                        inp_cn = _WS_RE.sub("", inp_cn_core or docx_xml_utils.get_cell_plain_text(inp_tcs[0]))
+                        inp_cn = _WS_RE.sub("", inp_cn_core or raw_inp_c0)
                         src_cn = _WS_RE.sub("", src_cn_core or docx_xml_utils.get_cell_plain_text(s_tcs[0]))
+                        is_title_like = len(inp_cn) <= 60 and "。" not in raw_inp_c0
                         same_appendix_r0 = (r_idx == 0 and inp_cn.startswith("附篇") and src_cn.startswith("附篇"))
-                        if inp_cn and (inp_cn == src_cn or inp_cn in src_cn or src_cn in inp_cn or same_appendix_r0):
+                        if is_title_like and inp_cn and (inp_cn == src_cn or inp_cn in src_cn or src_cn in inp_cn or same_appendix_r0):
                             if bilingual_2col:
                                 inp_txt0 = docx_xml_utils.get_cell_plain_text(inp_tcs[0])
                                 src_txt0 = docx_xml_utils.get_cell_plain_text(s_tcs[0])
@@ -1713,6 +1751,7 @@ def run_full_article_pipeline(
     yellow_gap_words: int = 3,
     cn_en_master_dir: Union[str, Path] = "",
     split_up_rv: bool = False,
+    exclude_blue_font: bool = False,
 ) -> dict:
     """
     Process full articles independently (`输出结果一篇一篇独立导出`) with v1.8 upgrades:
@@ -1769,6 +1808,7 @@ def run_full_article_pipeline(
     supports_full_diff_flag = _script_supports_cli_flag(
         step1_extract_and_diff, "--force-full-diff", "format_up_rv_count_tag"
     )
+    supports_src_doc = _script_supports_cli_flag(step1_extract_and_diff, "--source-doc-name")
     supports_ygap = _script_supports_cli_flag(step1_render_draft, "--yellow-gap-words")
     supports_no_hl1 = _script_supports_cli_flag(step1_render_draft, "--no-highlight-colors")
     supports_raw_tri = _script_supports_cli_flag(step1_render_draft, "--raw-trilingual-output")
@@ -1778,6 +1818,7 @@ def run_full_article_pipeline(
     supports_no_hl2 = _script_supports_cli_flag(step2_render_final, "--no-highlight-colors")
     supports_no_col1 = _script_supports_cli_flag(step2_render_final, "--no-col1-highlights")
     supports_keep_row0 = _script_supports_cli_flag(step2_render_final, "--keep-first-title-row")
+    supports_excl_blue = _script_supports_cli_flag(step2_render_final, "--exclude-blue-font")
     step2_native_v17 = supports_no_bal and callable(getattr(docx_xml_utils, "format_up_rv_count_tag", None))
 
     total_arts = len(articles_list)
@@ -1793,6 +1834,9 @@ def run_full_article_pipeline(
     article_results: List[dict] = []
     unchanged_articles: List[dict] = []
     duplicate_reports: List[str] = []
+    all_unmatched_rows: List[dict] = []
+    all_neighbor_warnings: List[dict] = []
+    last_doc_label = "Article"
     final_lang_code = (lang or "AUTO").strip().upper()
 
     en_title_counts: Dict[str, int] = {}
@@ -1848,6 +1892,7 @@ def run_full_article_pipeline(
                 )
             else:
                 used_doc_labels[lbl_key] = 1
+            last_doc_label = doc_label
 
             # 1. Step 1a: Extract & full-chapter diff
             argv1 = [
@@ -1860,6 +1905,8 @@ def run_full_article_pipeline(
                 argv1.extend(["--lang", final_lang_code])
             if supports_full_diff_flag:
                 argv1.append("--force-full-diff")
+            if supports_src_doc:
+                argv1.extend(["--source-doc-name", str(cn_disp)])
 
             _run_module_main(step1_extract_and_diff.main, argv1, log_fn=log_fn)
 
@@ -1871,6 +1918,17 @@ def run_full_article_pipeline(
                 manifest = json.load(f)
             with open(review_items_path, "r", encoding="utf-8") as f:
                 review_items = json.load(f)
+
+            art_skipped = manifest.get("skipped_rows") or []
+            for sk in art_skipped:
+                if isinstance(sk, dict):
+                    sk["source_doc_name"] = str(cn_disp)
+                    if not sk.get("article_title"):
+                        sk["article_title"] = str(cn_disp)
+            if art_skipped:
+                all_unmatched_rows.extend(art_skipped)
+                if log_fn:
+                    log_fn(f"  ⚠️ 《{cn_disp}》检出 {len(art_skipped)} 段总库英文未匹配（已从改点稿直接剔除，并汇总写入未找到段落报告）")
 
             det_lang = manifest.get("lang_code") or (
                 final_lang_code if final_lang_code and final_lang_code != "AUTO" else "XX"
@@ -1966,7 +2024,7 @@ def run_full_article_pipeline(
                     "query_prefix": query_prefix,
                     "master_rel_path": str(art.get("master_rel_path") or Path(art["master_file"]).name),
                     "matched_rows": len(manifest.get("rows") or []),
-                    "skipped_rows": len(manifest.get("skipped_rows") or []),
+                    "skipped_rows": len(art_skipped),
                 }
                 unchanged_articles.append(unchanged_entry)
                 article_results.append({
@@ -1983,7 +2041,7 @@ def run_full_article_pipeline(
                     "full_up_words": 0,
                     "full_rv_words": 0,
                     "changed_rows": 0,
-                    "skipped_count": len(manifest.get("skipped_rows") or []),
+                    "skipped_count": len(art_skipped),
                     "dedup_removed_count": 0,
                     "dedup_report_path": "",
                 })
@@ -2028,6 +2086,21 @@ def run_full_article_pipeline(
             alignments_path = workdir / "step2_alignments.json"
             alignments_path.write_text(json.dumps(alignments, ensure_ascii=False, indent=2), encoding="utf-8")
 
+            if highlight_colors and alignments:
+                art_nb_warnings = run_neighbor_consistency_check(
+                    tasks_data=tasks_data,
+                    alignments=alignments,
+                    source_doc_name=str(cn_disp),
+                    api_key=pool_or_keys,
+                    model=model,
+                    api_mode=api_mode,
+                    rotation_mode=eff_rot,
+                    enable_ai=effective_ai,
+                    log_fn=log_fn,
+                )
+                if art_nb_warnings:
+                    all_neighbor_warnings.extend(art_nb_warnings)
+
             # 4A. Deliverable 1: 整篇完整留底版 `{LANG}_{DOC_LABEL}_{COUNT_TAG}_{DATE}.docx` (inside `完整留底版/`)
             full_label = doc_label
             argv_full = [
@@ -2045,6 +2118,8 @@ def run_full_article_pipeline(
                 argv_full.append("--no-highlight-colors")
             elif highlight_colors and not highlight_col1 and supports_no_col1:
                 argv_full.append("--no-col1-highlights")
+            if exclude_blue_font and supports_excl_blue:
+                argv_full.append("--exclude-blue-font")
             out_full_txt = _run_module_main(step2_render_final.main, argv_full, log_fn=log_fn)
             m_full = re.search(r"Final Document Saved:\s*(.+)", out_full_txt)
             if not m_full:
@@ -2060,6 +2135,7 @@ def run_full_article_pipeline(
                 step2_native_v17=step2_native_v17,
                 highlight_colors=bool(highlight_colors),
                 step2_supports_no_hl=supports_no_hl2,
+                exclude_blue_font=bool(exclude_blue_font),
             )
             saved_files.append(str(full_final_path))
 
@@ -2082,6 +2158,8 @@ def run_full_article_pipeline(
                     argv_trans.append("--no-highlight-colors")
                 elif highlight_colors and not highlight_col1 and supports_no_col1:
                     argv_trans.append("--no-col1-highlights")
+                if exclude_blue_font and supports_excl_blue:
+                    argv_trans.append("--exclude-blue-font")
                 out_trans_txt = _run_module_main(step2_render_final.main, argv_trans, log_fn=log_fn)
                 m_trans = re.search(r"Final Document Saved:\s*(.+)", out_trans_txt)
                 if not m_trans:
@@ -2096,12 +2174,14 @@ def run_full_article_pipeline(
                     step2_native_v17=step2_native_v17,
                     highlight_colors=bool(highlight_colors),
                     step2_supports_no_hl=supports_no_hl2,
+                    exclude_blue_font=bool(exclude_blue_font),
                 )
                 chk_root, _, _ = docx_xml_utils.load_docx_xml(trans_path)
                 kept_chg_rows = _count_changed_body_rows_in_root(chk_root, col2_up, col2_rv)
             else:
                 trans_root, _, trans_ns = docx_xml_utils.load_docx_xml(full_final_path)
                 trans_cmts = docx_xml_utils.load_docx_comments_xml(full_final_path)
+                trans_styles = docx_xml_utils.load_docx_styles_xml(full_final_path)
                 kept_chg_rows = _filter_full_article_to_translator_version(trans_root, col2_up, col2_rv)
                 if balance_columns:
                     balance_trilingual_table_widths(trans_root)
@@ -2110,12 +2190,28 @@ def run_full_article_pipeline(
                     _strip_all_highlights_in_root(trans_root)
                     trans_up, trans_rv = 0, 0
                 else:
-                    trans_up, trans_rv = docx_xml_utils.compute_col2_up_rv_words(
-                        trans_root, up_color=col2_up, rv_color=col2_rv
+                    trans_up, trans_rv, _ = count_docx_col2_up_rv(
+                        trans_root,
+                        styles_root=trans_styles,
+                        exclude_blue_font=bool(exclude_blue_font),
+                        up_color=col2_up,
+                        rv_color=col2_rv,
                     )
-                    update_top_highlight_instruction_lines(
-                        trans_root, has_up=(trans_up > 0), has_rv=(trans_rv > 0)
-                    )
+                    if exclude_blue_font:
+                        raw_tu, raw_tr, _ = count_docx_col2_up_rv(
+                            trans_root,
+                            styles_root=trans_styles,
+                            exclude_blue_font=False,
+                            up_color=col2_up,
+                            rv_color=col2_rv,
+                        )
+                        update_top_highlight_instruction_lines(
+                            trans_root, has_up=(raw_tu > 0), has_rv=(raw_tr > 0)
+                        )
+                    else:
+                        update_top_highlight_instruction_lines(
+                            trans_root, has_up=(trans_up > 0), has_rv=(trans_rv > 0)
+                        )
 
                 trans_name = format_counted_docx_name(
                     lang_code=det_lang,
@@ -2143,8 +2239,19 @@ def run_full_article_pipeline(
                 )
                 dedup_removed = int(d_res.get("duplicate_count", 0))
                 dedup_rep = str(d_res.get("report_path") or "")
-                trans_up = int(d_res.get("up_words", trans_up)) if highlight_colors else 0
-                trans_rv = int(d_res.get("rv_words", trans_rv)) if highlight_colors else 0
+                if highlight_colors and exclude_blue_font and trans_path.is_file():
+                    tr_re_root, _, _ = docx_xml_utils.load_docx_xml(trans_path)
+                    tr_re_st = docx_xml_utils.load_docx_styles_xml(trans_path)
+                    trans_up, trans_rv, _ = count_docx_col2_up_rv(
+                        tr_re_root,
+                        styles_root=tr_re_st,
+                        exclude_blue_font=True,
+                        up_color=col2_up,
+                        rv_color=col2_rv,
+                    )
+                else:
+                    trans_up = int(d_res.get("up_words", trans_up)) if highlight_colors else 0
+                    trans_rv = int(d_res.get("rv_words", trans_rv)) if highlight_colors else 0
                 if dedup_rep:
                     duplicate_reports.append(dedup_rep)
                 if dedup_removed > 0:
@@ -2164,14 +2271,25 @@ def run_full_article_pipeline(
 
             split_trans_paths: List[Path] = []
             if split_up_rv and highlight_colors and callable(getattr(step2_render_final, "split_translator_docx_into_up_and_rv", None)):
-                split_items = step2_render_final.split_translator_docx_into_up_and_rv(
-                    translator_docx_path=trans_path,
-                    lang_code=det_lang,
-                    doc_label=doc_label,
-                    date_yyyymmdd=final_date,
-                    keep_first_title_row=True,
-                    balance_columns=bool(balance_columns),
-                )
+                try:
+                    split_items = step2_render_final.split_translator_docx_into_up_and_rv(
+                        translator_docx_path=trans_path,
+                        lang_code=det_lang,
+                        doc_label=doc_label,
+                        date_yyyymmdd=final_date,
+                        keep_first_title_row=True,
+                        balance_columns=bool(balance_columns),
+                        exclude_blue_font=bool(exclude_blue_font),
+                    )
+                except TypeError:
+                    split_items = step2_render_final.split_translator_docx_into_up_and_rv(
+                        translator_docx_path=trans_path,
+                        lang_code=det_lang,
+                        doc_label=doc_label,
+                        date_yyyymmdd=final_date,
+                        keep_first_title_row=True,
+                        balance_columns=bool(balance_columns),
+                    )
                 if split_items:
                     for sp_it in split_items:
                         sp_p = Path(sp_it["path"])
@@ -2207,12 +2325,37 @@ def run_full_article_pipeline(
                 "full_up_words": int(full_up),
                 "full_rv_words": int(full_rv),
                 "changed_rows": kept_chg_rows,
-                "skipped_count": len(manifest.get("skipped_rows") or []),
+                "skipped_count": len(art_skipped),
                 "dedup_removed_count": dedup_removed,
                 "dedup_report_path": dedup_rep,
             })
         finally:
             shutil.rmtree(tmp_root, ignore_errors=True)
+
+    rep_lang_code = final_lang_code if final_lang_code != "AUTO" else "XX"
+    rep_doc_label = last_doc_label if total_arts == 1 else f"全篇对比{total_arts}篇"
+
+    unmatched_report_path = emit_unmatched_report_if_needed(
+        skipped_rows=all_unmatched_rows,
+        out_dir=out_d,
+        lang_code=rep_lang_code,
+        doc_label=rep_doc_label,
+        date_str=final_date,
+        log_fn=log_fn,
+    )
+    if unmatched_report_path:
+        saved_files.append(unmatched_report_path)
+
+    neighbor_report_path = emit_neighbor_report_if_needed(
+        warnings=all_neighbor_warnings,
+        out_dir=out_d,
+        lang_code=rep_lang_code,
+        doc_label=rep_doc_label,
+        date_str=final_date,
+        log_fn=log_fn,
+    )
+    if neighbor_report_path:
+        saved_files.append(neighbor_report_path)
 
     unchanged_report_path = ""
     if unchanged_articles:
@@ -2222,7 +2365,7 @@ def run_full_article_pipeline(
             report_path=rep_p,
             unchanged_articles=unchanged_articles,
             total_processed=total_arts,
-            lang_code=final_lang_code if final_lang_code != "AUTO" else "XX",
+            lang_code=rep_lang_code,
             date_str=final_date,
         )
         unchanged_report_path = str(rep_p)
@@ -2244,7 +2387,12 @@ def run_full_article_pipeline(
         "unchanged_count": len(unchanged_articles),
         "unchanged_report_path": unchanged_report_path,
         "zero_change_report_path": unchanged_report_path,
-        "lang_code": final_lang_code if final_lang_code != "AUTO" else "XX",
+        "unmatched_report_path": unmatched_report_path,
+        "unmatched_count": len(all_unmatched_rows),
+        "skipped_rows": all_unmatched_rows,
+        "neighbor_report_path": neighbor_report_path,
+        "neighbor_warnings": all_neighbor_warnings,
+        "lang_code": rep_lang_code,
         "duplicate_reports": duplicate_reports,
         "used_subfolders": use_subfolders,
     }

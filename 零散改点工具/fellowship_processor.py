@@ -984,7 +984,10 @@ def _is_all_empty_row(tr: ET.Element) -> bool:
     tcs = tr.findall(f"{W}tc")
     if not tcs:
         return True
-    return all(not _get_tc_text(tc).strip() for tc in tcs)
+    return all(
+        all(_is_effectively_empty_paragraph(p) for p in tc.findall(f"{W}p"))
+        for tc in tcs
+    )
 
 
 def _is_section_heading_row(tr: ET.Element) -> bool:
@@ -1273,7 +1276,7 @@ def clean_body_header_and_extract_title(
     trailing_ps = [el for el in post_els[last_tbl_idx + 1 :] if _local_tag(el) == "p"]
     if len(trailing_ps) > 1:
         for extra_p in trailing_ps[1:]:
-            if not _get_p_text(extra_p).strip():
+            if _is_effectively_empty_paragraph(extra_p):
                 body.remove(extra_p)
 
     return base_title, part_num, kept_p
@@ -1326,6 +1329,18 @@ def set_clean_top_title_paragraph(p: ET.Element, title_text: str):
 
 # ---------------- Step 3: Cell Trailing Spaces / Empty Paragraphs & Smart Curly Quotes ----------------
 
+_EMPTY_PARA_WS_CHARS = (
+    " \t\r\n\x0b\x0c"
+    "\u00a0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u200b\u200c\u200d"
+    "\u2028\u2029\u202f\u205f\u2060"
+    "\u3000\ufeff"
+)
+_EMPTY_PARA_WS_RE = re.compile(f"[{re.escape(_EMPTY_PARA_WS_CHARS)}]+")
+_MARKER_REF_RUN_TAGS = frozenset({"commentReference", "annotationRef", "footnoteReference", "endnoteReference"})
+
+
 def _p_has_drawing_or_object(p: ET.Element) -> bool:
     for el in p.iter():
         if _local_tag(el) in ("drawing", "pict", "object"):
@@ -1333,22 +1348,124 @@ def _p_has_drawing_or_object(p: ET.Element) -> bool:
     return False
 
 
+def _is_effectively_empty_paragraph(p: ET.Element) -> bool:
+    """Return True if <w:p> has no drawings/objects and its concatenated text is empty after stripping all spaces/zero-width chars."""
+    if _p_has_drawing_or_object(p):
+        return False
+    for br in p.findall(f".//{W}br"):
+        if br.attrib.get(f"{W}type", "") in ("page", "column"):
+            return False
+    raw = _get_p_text(p)
+    if not raw:
+        return True
+    return _EMPTY_PARA_WS_RE.sub("", raw) == ""
+
+
+def _is_zero_width_marker_run(r: ET.Element) -> bool:
+    non_rpr = [c for c in r if _local_tag(c) != "rPr"]
+    return bool(non_rpr) and all(_local_tag(c) in _MARKER_REF_RUN_TAGS for c in non_rpr)
+
+
+def _relocate_markers_before_removing_empty_p(empty_p: ET.Element, target_p: ET.Element, at_start: bool) -> None:
+    """Preserve any comment anchors or user bookmarks inside `empty_p` by moving them onto adjacent `target_p`."""
+    if empty_p is target_p:
+        return
+    preserved: List[ET.Element] = []
+    for ch in list(empty_p):
+        lt = _local_tag(ch)
+        if lt in ("commentRangeStart", "commentRangeEnd"):
+            empty_p.remove(ch)
+            preserved.append(ch)
+        elif lt == "bookmarkStart":
+            if not ch.attrib.get(f"{W}name", "").startswith("_"):
+                empty_p.remove(ch)
+                preserved.append(ch)
+        elif lt == "bookmarkEnd":
+            empty_p.remove(ch)
+            preserved.append(ch)
+        elif lt == "r" and _is_zero_width_marker_run(ch):
+            empty_p.remove(ch)
+            preserved.append(ch)
+    if not preserved:
+        return
+    if at_start:
+        ppr = target_p.find(f"{W}pPr")
+        ins_idx = 1 if (ppr is not None and len(target_p) > 0 and target_p[0] is ppr) else 0
+        for off, el in enumerate(preserved):
+            target_p.insert(ins_idx + off, el)
+    else:
+        for el in preserved:
+            target_p.append(el)
+
+
+def _clear_empty_paragraph_runs(p: ET.Element) -> None:
+    """Clean an intentionally kept empty <w:p> (in a blank separator row or empty cell) so no stray whitespace runs remain."""
+    for ch in list(p):
+        lt = _local_tag(ch)
+        if lt == "pPr":
+            for inner_sect in list(ch.findall(f"{W}sectPr")):
+                ch.remove(inner_sect)
+            continue
+        if lt in ("commentRangeStart", "commentRangeEnd", "bookmarkStart", "bookmarkEnd"):
+            continue
+        if lt == "r" and _is_zero_width_marker_run(ch):
+            continue
+        p.remove(ch)
+
+
 def strip_trailing_spaces_in_paragraph(p: ET.Element) -> int:
-    """Strip trailing spaces (' ', '\\t', '\\u3000', '\\u00a0') and trailing soft <w:br/> from <w:p>."""
+    """Strip leading soft breaks/newlines and trailing spaces (' ', '\\t', '\\r', '\\n', '\\u3000', '\\u00a0', '\\u200b', '\\ufeff') & soft <w:br/>/<w:cr/>/<w:tab/> from <w:p>."""
     removed_chars = 0
-    # Strip trailing soft <w:br/> inside last run(s) when no text follows
+    _unwrap_inline_wrappers_in_p(p)
+
+    # 1. Strip leading soft <w:br/> / <w:cr/> or leading \r\n before the first visible text run
     while True:
-        runs = p.findall(f"{W}r")
-        if not runs:
+        content_runs = [r for r in p.findall(f"{W}r") if not _is_zero_width_marker_run(r)]
+        if not content_runs:
             break
-        last_r = runs[-1]
+        first_r = content_runs[0]
+        non_rpr = [c for c in first_r if _local_tag(c) != "rPr"]
+        if not non_rpr:
+            p.remove(first_r)
+            continue
+        first_child = non_rpr[0]
+        flt = _local_tag(first_child)
+        if (flt == "br" and first_child.attrib.get(f"{W}type", "") not in ("page", "column")) or flt == "cr":
+            first_r.remove(first_child)
+            removed_chars += 1
+            if not [c for c in first_r if _local_tag(c) != "rPr"]:
+                p.remove(first_r)
+            continue
+        if flt == "t":
+            orig0 = first_child.text or ""
+            trimmed0 = orig0.lstrip("\r\n\u200b\ufeff")
+            if len(trimmed0) < len(orig0):
+                removed_chars += len(orig0) - len(trimmed0)
+                first_child.text = trimmed0
+                if trimmed0.startswith(" ") or trimmed0.endswith(" "):
+                    first_child.attrib[XML_SPACE] = "preserve"
+                else:
+                    first_child.attrib.pop(XML_SPACE, None)
+            if trimmed0 == "" and orig0 != "":
+                first_r.remove(first_child)
+                if not [c for c in first_r if _local_tag(c) != "rPr"]:
+                    p.remove(first_r)
+                continue
+        break
+
+    # 2. Strip trailing whitespace, invisible chars, <w:tab/>, <w:cr/>, and soft <w:br/> at end of paragraph
+    while True:
+        content_runs = [r for r in p.findall(f"{W}r") if not _is_zero_width_marker_run(r)]
+        if not content_runs:
+            break
+        last_r = content_runs[-1]
         non_rpr = [c for c in last_r if _local_tag(c) != "rPr"]
         if not non_rpr:
             p.remove(last_r)
             continue
         last_child = non_rpr[-1]
         lt = _local_tag(last_child)
-        if lt == "br" and last_child.attrib.get(f"{W}type", "") not in ("page", "column"):
+        if (lt == "br" and last_child.attrib.get(f"{W}type", "") not in ("page", "column")) or lt in ("cr", "tab"):
             last_r.remove(last_child)
             removed_chars += 1
             if not [c for c in last_r if _local_tag(c) != "rPr"]:
@@ -1356,7 +1473,7 @@ def strip_trailing_spaces_in_paragraph(p: ET.Element) -> int:
             continue
         if lt == "t":
             orig = last_child.text or ""
-            trimmed = orig.rstrip(" \t\u3000\u00a0")
+            trimmed = orig.rstrip(_EMPTY_PARA_WS_CHARS)
             if len(trimmed) < len(orig):
                 removed_chars += len(orig) - len(trimmed)
                 last_child.text = trimmed
@@ -1370,13 +1487,31 @@ def strip_trailing_spaces_in_paragraph(p: ET.Element) -> int:
                     p.remove(last_r)
                 continue
         break
+
+    # Also trim trailing whitespace on trailing <w:hyperlink> if it is the last visible inline element in <w:p>
+    inline_els = [
+        ch for ch in p
+        if _local_tag(ch) in ("r", "hyperlink") and not (_local_tag(ch) == "r" and _is_zero_width_marker_run(ch))
+    ]
+    if inline_els and _local_tag(inline_els[-1]) == "hyperlink":
+        hl_ts = inline_els[-1].findall(f".//{W}t")
+        if hl_ts:
+            orig_hl = hl_ts[-1].text or ""
+            trim_hl = orig_hl.rstrip(_EMPTY_PARA_WS_CHARS)
+            if len(trim_hl) < len(orig_hl):
+                removed_chars += len(orig_hl) - len(trim_hl)
+                hl_ts[-1].text = trim_hl
+
     return removed_chars
 
 
-def clean_table_trailing_spaces_and_empty_paragraphs(tbl: ET.Element) -> Tuple[int, int]:
-    """In every non-empty table cell: strip trailing spaces on each paragraph, and remove trailing empty <w:p>s
-    at the bottom of the cell, while keeping intentional whole-row blank separator rows (['', '', '']).
+def clean_table_trailing_spaces_and_empty_paragraphs(tbl: Optional[ET.Element]) -> Tuple[int, int]:
+    """In every non-empty table cell: strip trailing spaces on each paragraph, and thoroughly remove all
+    leading, trailing, and internal empty <w:p>s (including '\\u00a0', '\\u3000', '\\u200b', '\\ufeff' blank
+    paragraphs), while keeping intentional whole-row blank separator rows (['', '', '']) with 1 clean <w:p> per cell.
     """
+    if tbl is None:
+        return 0, 0
     stripped_p_cnt = 0
     removed_empty_p_cnt = 0
 
@@ -1386,21 +1521,51 @@ def clean_table_trailing_spaces_and_empty_paragraphs(tbl: ET.Element) -> Tuple[i
             # Intentional blank separator row: keep row, ensure exactly 1 clean empty <w:p> per cell
             for tc in tcs:
                 ps = tc.findall(f"{W}p")
-                for p in ps:
-                    strip_trailing_spaces_in_paragraph(p)
-                while len(ps) > 1:
-                    tc.remove(ps.pop())
+                if not ps:
+                    ET.SubElement(tc, f"{W}p")
+                    continue
+                keep_p = ps[0]
+                for extra_p in ps[1:]:
+                    _relocate_markers_before_removing_empty_p(extra_p, keep_p, at_start=False)
+                    tc.remove(extra_p)
                     removed_empty_p_cnt += 1
+                _clear_empty_paragraph_runs(keep_p)
             continue
 
         for tc in tcs:
             ps = tc.findall(f"{W}p")
+            if not ps:
+                ET.SubElement(tc, f"{W}p")
+                continue
             for p in ps:
                 if strip_trailing_spaces_in_paragraph(p) > 0:
                     stripped_p_cnt += 1
-            # Remove trailing empty <w:p> elements at bottom of cell (always keeping >= 1 <w:p> for valid OOXML)
-            while len(ps) > 1 and not _get_p_text(ps[-1]).strip() and not _p_has_drawing_or_object(ps[-1]):
-                tc.remove(ps.pop())
+
+            non_empty_idxs = [idx for idx, p in enumerate(ps) if not _is_effectively_empty_paragraph(p)]
+            if not non_empty_idxs:
+                # This cell is empty inside a row where another column has content: keep 1 clean <w:p> for valid OOXML
+                keep_p = ps[0]
+                for extra_p in ps[1:]:
+                    _relocate_markers_before_removing_empty_p(extra_p, keep_p, at_start=False)
+                    tc.remove(extra_p)
+                    removed_empty_p_cnt += 1
+                _clear_empty_paragraph_runs(keep_p)
+                continue
+
+            # Non-empty cell: remove all leading, internal, and trailing empty <w:p>s!
+            first_ne_idx = non_empty_idxs[0]
+            first_ne_p = ps[first_ne_idx]
+            last_kept_ne_p = first_ne_p
+            non_empty_set = set(non_empty_idxs)
+            for idx, p in enumerate(ps):
+                if idx in non_empty_set:
+                    last_kept_ne_p = p
+                    continue
+                if idx < first_ne_idx:
+                    _relocate_markers_before_removing_empty_p(p, first_ne_p, at_start=True)
+                else:
+                    _relocate_markers_before_removing_empty_p(p, last_kept_ne_p, at_start=False)
+                tc.remove(p)
                 removed_empty_p_cnt += 1
 
     return stripped_p_cnt, removed_empty_p_cnt
@@ -1760,8 +1925,10 @@ _CITATION_KEYWORDS_RE = re.compile(
 
 _SHORT_RESPONSE_EXCLUSION_RE = re.compile(
     r"^(?:pl|s|yes|no|right|amen|true|false|correct|ok|okay|it\s+is|they\s+are|we\s+do|we\s+cannot|we\s+can"
+    r"|mengerti|kami\s+mengerti|kami\s+tahu|benar|betul|amin|ya|tidak|bisa|memang|memang\s+demikian"
+    r"|amém|sim|não|certo|vero|evet|hayır|đúng|vâng|oo|hindi|sawa"
     r"|eny|tsia|ndiyo|hapana|la|sí|si|oui|non|ja|nein|да|нет|так|ні|jest|nie|zgadza\s+się|हाँ|नहीं|ใช่|ไม่ใช่"
-    r"|是|不是|对|不对|没有|有|能|不能|行|不行|好|阿们|阿們|实际|不实际|可以|不可以|算|不算|重要|可怕)[.。!！?？\s]*$",
+    r"|是|不是|对|不对|没有|有|能|不能|行|不行|好|明白了|明白|阿们|阿們|实际|不实际|可以|不可以|算|不算|重要|可怕)[.。!！?？\s]*$",
     re.I,
 )
 

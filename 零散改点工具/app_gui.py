@@ -88,8 +88,33 @@ _ext_record_recent_language = getattr(_lang_reg_mod, "record_recent_language", N
 import pipeline as _pipeline_mod
 
 run_oneclick_pipeline = getattr(_pipeline_mod, "run_oneclick_pipeline", None)
+run_step2_pipeline = getattr(_pipeline_mod, "run_step2_pipeline", None)
 resolve_sc1_input_docx_list = getattr(_pipeline_mod, "resolve_sc1_input_docx_list", None)
 ensure_library_index = getattr(_pipeline_mod, "ensure_library_index", None)
+
+try:
+    import recolor_sync as _recolor_mod
+except ImportError:
+    _recolor_mod = None
+
+run_recolor_sync = getattr(_recolor_mod, "run_recolor_sync", None)
+
+
+def _ensure_recolor_mod() -> None:
+    global _recolor_mod, run_recolor_sync
+    if _recolor_mod is None or not callable(run_recolor_sync):
+        try:
+            import importlib
+
+            if _recolor_mod is None:
+                import recolor_sync as _rc_loaded
+
+                _recolor_mod = _rc_loaded
+            else:
+                _recolor_mod = importlib.reload(_recolor_mod)
+            run_recolor_sync = getattr(_recolor_mod, "run_recolor_sync", None)
+        except ImportError:
+            pass
 
 try:
     import master_sync as _master_sync_mod
@@ -135,11 +160,38 @@ parse_sermon_titles_multiline = getattr(_sermon_mod, "parse_sermon_titles_multil
 load_bilingual_library_index = getattr(_sermon_mod, "load_bilingual_library_index", None)
 
 try:
+    import typeset_registrar as _typeset_mod
+except ImportError:
+    _typeset_mod = None
+
+pair_typeset_folders = getattr(_typeset_mod, "pair_typeset_folders", None)
+run_typeset_registration_pipeline = getattr(_typeset_mod, "run_typeset_registration_pipeline", None)
+
+
+def _ensure_typeset_mod() -> None:
+    global _typeset_mod, pair_typeset_folders, run_typeset_registration_pipeline
+    if _typeset_mod is None or not callable(run_typeset_registration_pipeline) or not callable(pair_typeset_folders):
+        try:
+            import importlib
+
+            if _typeset_mod is None:
+                import typeset_registrar as _ts_loaded
+
+                _typeset_mod = _ts_loaded
+            else:
+                _typeset_mod = importlib.reload(_typeset_mod)
+            pair_typeset_folders = getattr(_typeset_mod, "pair_typeset_folders", None)
+            run_typeset_registration_pipeline = getattr(_typeset_mod, "run_typeset_registration_pipeline", None)
+        except ImportError:
+            pass
+
+
+try:
     import updater as _updater_mod
 except ImportError:
     _updater_mod = None
 
-RAW_APP_VERSION = "2.0.2"
+RAW_APP_VERSION = "2.0.3"
 APP_VERSION = f"v{RAW_APP_VERSION}"
 check_for_updates = getattr(_updater_mod, "check_for_updates", None)
 download_and_apply_update = getattr(_updater_mod, "download_and_apply_update", None)
@@ -2039,19 +2091,21 @@ class SoftwareUpdateDialog(tk.Toplevel):
 class ScatteredRevisionApp:
     _SECTION_TITLES: dict[str, str] = {
         "main": "零散改点整理",
+        "recolor": "同步标记目标语颜色",
         "fa": "全篇改点整理",
         "dd": "改点稿查重",
         "ingest": "改点入库与通读定稿",
         "wc": "英文字数统计",
         "fel": "分part稿整理/合并",
         "sermon": "讲道稿排查神话",
+        "typeset": "排版组登记改点（改前/改后对比 · 五号字与九类栏目分类 · 双方案登记表 · 黄底对比稿 · 闭环自检）",
         "settings": "系统设置",
     }
 
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title(
-            f"多语种整理工作台 {APP_VERSION}  (零散改点 · 全篇对比 · 改点查重 · 改点入库 · 字数统计 · 分part合并 · 讲道稿排查神话)"
+            f"多语种整理工作台 {APP_VERSION}  (零散改点 · 同步标色 · 全篇对比 · 改点查重 · 改点入库 · 字数统计 · 分part合并 · 讲道稿排查神话 · 排版组登记改点)"
         )
 
         self.log_queue: queue.Queue = queue.Queue()
@@ -2069,6 +2123,7 @@ class ScatteredRevisionApp:
         self._syncing_key_var: bool = False
         self._syncing_settings_editor: bool = False
         self.settings_key_editor: tk.Text | None = None
+        self.rc_files: list[str] = []
         self.dd_files: list[str] = []
         self.wc_files: list[str] = []
         self.fel_files: list[str] = []
@@ -2206,12 +2261,34 @@ class ScatteredRevisionApp:
         self.sc1_highlight_mode_var = tk.StringVar(value="all_three")
         self.sc1_export_raw_var = tk.BooleanVar(value=True)
         self.sc1_enable_ai_var = tk.BooleanVar(value=True)
+        self.sc1_exclude_blue_var = tk.BooleanVar(value=False)
         self.sc1_enable_dedup_var = tk.BooleanVar(value=False)
         self.sc1_dedup_dir_var = tk.StringVar(value="")
 
         self.progress_var = tk.DoubleVar(value=0.0)
         self.stage_var = tk.StringVar(value="状态：就绪（请选择文档与目录后点击「一键输出定稿」）")
         self.pct_timer_var = tk.StringVar(value="0%")
+
+        # Tab Recolor: Sync Target Language Colors (同步标记目标语颜色) — exclude_blue always defaults False
+        self._rc_batch_completed = False
+        self.rc_output_dir_var = tk.StringVar(value="")
+        self.rc_lang_var = tk.StringVar(value=AUTO_COMBO_LABEL)
+        self.rc_date_var = tk.StringVar(value=datetime.now().strftime("%Y%m%d"))
+        self.rc_col1_underline_var = tk.BooleanVar(value=True)
+        self.rc_highlight_mode_var = tk.StringVar(value="all_three")
+        self.rc_enable_ai_var = tk.BooleanVar(value=True)
+        self.rc_balance_cols_var = tk.BooleanVar(value=True)
+        self.rc_dual_outputs_var = tk.BooleanVar(value=False)
+        self.rc_exclude_blue_var = tk.BooleanVar(value=False)
+        self.rc_summary_var = tk.StringVar(
+            value="当前待同步列表共 0 份文档  |  支持拖入已人工调整第 2 列修订或黄/青高亮的 .docx 或文件夹"
+        )
+        self.rc_progress_var = tk.DoubleVar(value=0.0)
+        self.rc_stage_var = tk.StringVar(
+            value="状态：就绪（拖入人工修改过第 2 列修订或高亮的三语改点稿后点击开始）"
+        )
+        self.rc_pct_timer_var = tk.StringVar(value="0%")
+        self.btn_rc_run = None
 
         # Tab 2: Full-Article Revision (全篇改点整理)
         self.fa_use_titles_var = tk.BooleanVar(value=True)
@@ -2228,6 +2305,7 @@ class ScatteredRevisionApp:
         self.fa_col1_underline_var = tk.BooleanVar(value=True)
         self.fa_highlight_mode_var = tk.StringVar(value="all_three")
         self.fa_enable_ai_var = tk.BooleanVar(value=True)
+        self.fa_exclude_blue_var = tk.BooleanVar(value=False)
         self.fa_title_count_var = tk.StringVar(value="当前共输入 0 个待提取篇目标题")
 
         self.fa_progress_var = tk.DoubleVar(value=0.0)
@@ -2255,6 +2333,7 @@ class ScatteredRevisionApp:
         self.wc_naming_mode_var = tk.StringVar(value="keep")
         self.wc_keyword_var = tk.StringVar(value="")
         self.wc_update_headers_var = tk.BooleanVar(value=False)
+        self.wc_exclude_blue_var = tk.BooleanVar(value=False)
         self.wc_save_mode_var = tk.StringVar(value="inplace")
         self.wc_copy_dir_var = tk.StringVar(value="")
         self.wc_summary_var = tk.StringVar(
@@ -2297,6 +2376,23 @@ class ScatteredRevisionApp:
         self.btn_sm_run = None
         self.btn_sm_refresh_lib = None
 
+        # Tab 8: Typesetting Group Revision Registrar (排版组登记改点) — all task inputs start empty on fresh launch
+        self.ts_before_dir_var = tk.StringVar(value="")
+        self.ts_after_dir_var = tk.StringVar(value="")
+        self.ts_output_dir_var = tk.StringVar(value="")
+        self.ts_scheme_var = tk.StringVar(value="scheme1")
+        self.ts_date_var = tk.StringVar(value=datetime.now().strftime("%Y%m%d"))
+        self.ts_summary_var = tk.StringVar(
+            value="当前尚未选入文件夹  ｜  支持同时拖入「改前 + 改后」文件夹，或直接拖入包含两者的上级总文件夹"
+        )
+        self.ts_progress_var = tk.DoubleVar(value=0.0)
+        self.ts_stage_var = tk.StringVar(value="状态：就绪（请拖入或选择「改前文件夹」与「改后文件夹」后点击开始）")
+        self.ts_pct_timer_var = tk.StringVar(value="0%")
+        self.btn_ts_run = None
+        self._ts_summary_after_id: str | None = None
+
+        self.ts_before_dir_var.trace_add("write", self._ts_schedule_summary_refresh)
+        self.ts_after_dir_var.trace_add("write", self._ts_schedule_summary_refresh)
         self.api_key_var.trace_add("write", self._on_key_entry_changed)
 
     def _on_key_entry_changed(self, *_args):
@@ -2390,6 +2486,7 @@ class ScatteredRevisionApp:
         vals = self._get_combo_values()
         pairs = [
             (getattr(self, "lang_cb", None), self.lang_var),
+            (getattr(self, "rc_lang_cb", None), self.rc_lang_var),
             (getattr(self, "fa_lang_cb", None), self.fa_lang_var),
             (getattr(self, "wc_lang_cb", None), self.wc_lang_var),
             (getattr(self, "fel_lang_cb", None), self.fel_lang_var),
@@ -2439,6 +2536,9 @@ class ScatteredRevisionApp:
 
     def _get_selected_lang_code(self) -> str:
         return _resolve_combo_code(self.lang_var.get(), self.languages)
+
+    def _get_rc_lang_code(self) -> str:
+        return _resolve_combo_code(self.rc_lang_var.get(), self.languages)
 
     def _get_fa_lang_code(self) -> str:
         return _resolve_combo_code(self.fa_lang_var.get(), self.languages)
@@ -2571,6 +2671,16 @@ class ScatteredRevisionApp:
 
                 self.dd_export_deduped_var.set(bool(cfg.get("dd_export_deduped", True)))
                 self.dd_balance_cols_var.set(bool(cfg.get("dd_balance_cols", True)))
+                self.rc_enable_ai_var.set(bool(cfg.get("rc_enable_ai", True)))
+                self.rc_balance_cols_var.set(bool(cfg.get("rc_balance_cols", True)))
+                self.rc_dual_outputs_var.set(bool(cfg.get("rc_dual_outputs", False)))
+                self.rc_col1_underline_var.set(True)
+                self._sync_rc_hl_mode_vars()
+                # Blue-font exclusion checkboxes MUST ALWAYS default to False on startup
+                self.sc1_exclude_blue_var.set(False)
+                self.fa_exclude_blue_var.set(False)
+                self.wc_exclude_blue_var.set(False)
+                self.rc_exclude_blue_var.set(False)
                 self.fel_enable_ai_var.set(bool(cfg.get("fel_enable_ai", True)))
                 self.sm_enable_ai_var.set(bool(cfg.get("sm_enable_ai", True)))
             except Exception:
@@ -2614,6 +2724,13 @@ class ScatteredRevisionApp:
         self._sync_fa_hl_mode_vars()
         self._save_settings()
 
+    def _sync_rc_hl_mode_vars(self):
+        self.rc_highlight_mode_var.set("all_three" if self.rc_col1_underline_var.get() else "en_foreign")
+
+    def _sync_rc_hl_mode_and_save(self):
+        self._sync_rc_hl_mode_vars()
+        self._save_settings()
+
     def _save_settings(self):
         raw_to_store = self._pool_multiline_text.strip() or "\n".join(self._get_all_keys_list())
         enc_token = ""
@@ -2626,6 +2743,7 @@ class ScatteredRevisionApp:
         gap_val = self._get_yellow_gap_words()
         self._sync_sc1_hl_mode_vars()
         self._sync_fa_hl_mode_vars()
+        self._sync_rc_hl_mode_vars()
         self._refresh_top_status_summary()
 
         # Persist ONLY global settings (API keys, model/channel, favorites/recents, OAuth, column aliases);
@@ -2645,6 +2763,9 @@ class ScatteredRevisionApp:
             "sc1_balance_cols": self.sc1_balance_cols_var.get(),
             "sc1_export_raw": self.sc1_export_raw_var.get(),
             "sc1_enable_ai": self.sc1_enable_ai_var.get(),
+            "rc_enable_ai": self.rc_enable_ai_var.get(),
+            "rc_balance_cols": self.rc_balance_cols_var.get(),
+            "rc_dual_outputs": self.rc_dual_outputs_var.get(),
             "fa_use_titles": self.fa_use_titles_var.get(),
             "fa_balance_cols": self.fa_balance_cols_var.get(),
             "fa_split_up_rv": self.fa_split_up_rv_var.get(),
@@ -2783,6 +2904,7 @@ class ScatteredRevisionApp:
 
         self._create_sidebar_group_header("核心改点与查重", first=True)
         self.nav_btn_main = self._create_sidebar_tab(key="main", title="零散改点整理")
+        self.nav_btn_recolor = self._create_sidebar_tab(key="recolor", title="同步标记目标语颜色")
         self.nav_btn_fa = self._create_sidebar_tab(key="fa", title="全篇改点整理")
         self.nav_btn_dd = self._create_sidebar_tab(key="dd", title="改点稿查重")
         self.nav_btn_ingest = self._create_sidebar_tab(key="ingest", title="改点入库与通读定稿")
@@ -2791,6 +2913,7 @@ class ScatteredRevisionApp:
         self.nav_btn_wc = self._create_sidebar_tab(key="wc", title="英文字数统计")
         self.nav_btn_fel = self._create_sidebar_tab(key="fel", title="分part稿整理/合并")
         self.nav_btn_sermon = self._create_sidebar_tab(key="sermon", title="讲道稿排查神话")
+        self.nav_btn_typeset = self._create_sidebar_tab(key="typeset", title="排版组登记改点")
 
         self._create_sidebar_group_header("全局配置", first=False)
         self.nav_btn_settings = self._create_sidebar_tab(key="settings", title="系统设置")
@@ -2891,26 +3014,41 @@ class ScatteredRevisionApp:
         )
         self.update_banner_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-        # Row 2: 7 Tab Frames
+        # Row 2: Tab Frames
         self.tab_main = ttk.Frame(self.content_area)
+        self.tab_recolor = ttk.Frame(self.content_area)
         self.tab_fa = ttk.Frame(self.content_area)
         self.tab_dd = ttk.Frame(self.content_area)
         self.tab_ingest = ttk.Frame(self.content_area)
         self.tab_wc = ttk.Frame(self.content_area)
         self.tab_fel = ttk.Frame(self.content_area)
         self.tab_sermon = ttk.Frame(self.content_area)
+        self.tab_typeset = ttk.Frame(self.content_area)
         self.tab_settings = ttk.Frame(self.content_area)
 
-        for tf in (self.tab_main, self.tab_fa, self.tab_dd, self.tab_ingest, self.tab_wc, self.tab_fel, self.tab_sermon, self.tab_settings):
+        for tf in (
+            self.tab_main,
+            self.tab_recolor,
+            self.tab_fa,
+            self.tab_dd,
+            self.tab_ingest,
+            self.tab_wc,
+            self.tab_fel,
+            self.tab_sermon,
+            self.tab_typeset,
+            self.tab_settings,
+        ):
             tf.grid(row=2, column=0, sticky=tk.NSEW)
 
         self._build_tab1_pipeline(self.tab_main)
+        self._build_tab_recolor(self.tab_recolor)
         self._build_tab2_full_article(self.tab_fa)
         self._build_tab3_dedup(self.tab_dd)
         self.ingest_panel = IngestTabPanel(self, self.tab_ingest) if IngestTabPanel is not None else None
         self._build_tab4_word_counter(self.tab_wc)
         self._build_tab5_part_merge(self.tab_fel)
         self._build_tab7_sermon_checker(self.tab_sermon)
+        self._build_tab8_typeset_registrar(self.tab_typeset)
         self._build_tab6_settings(self.tab_settings)
 
         self._switch_tab("main")
@@ -2987,6 +3125,7 @@ class ScatteredRevisionApp:
             self.sc1_master_path_var.set("")
             self.sc1_enable_dedup_var.set(False)
             self.sc1_dedup_dir_var.set("")
+            self.sc1_exclude_blue_var.set(False)
             self.lang_var.set(AUTO_COMBO_LABEL)
             self.sc1_naming_mode_var.set("scattered")
             self.sc1_keyword_var.set("")
@@ -2996,6 +3135,20 @@ class ScatteredRevisionApp:
             self.stage_var.set("状态：就绪（上次任务记录已自动清空，请选择新文档与目录）")
             if getattr(self, "log_text", None) is not None:
                 self._clear_log_widget(self.log_text)
+        elif tab_key == "recolor":
+            self.rc_files.clear()
+            self._rc_batch_completed = False
+            self.rc_output_dir_var.set("")
+            self.rc_lang_var.set(AUTO_COMBO_LABEL)
+            self.rc_date_var.set(today_str)
+            self.rc_exclude_blue_var.set(False)
+            if hasattr(self, "rc_tree"):
+                self._rc_refresh_tree()
+            self.rc_progress_var.set(0.0)
+            self.rc_pct_timer_var.set("0%")
+            self.rc_stage_var.set("状态：就绪（上次任务记录已自动清空，请拖入人工调整后的三语改点稿）")
+            if getattr(self, "rc_log_text", None) is not None:
+                self._clear_log_widget(self.rc_log_text)
         elif tab_key == "fa":
             if getattr(self, "fa_titles_text", None) is not None:
                 self.fa_titles_text.configure(state=tk.NORMAL)
@@ -3007,6 +3160,7 @@ class ScatteredRevisionApp:
             self.fa_output_dir_var.set("")
             self.fa_enable_dedup_var.set(False)
             self.fa_dedup_dir_var.set("")
+            self.fa_exclude_blue_var.set(False)
             self.fa_lang_var.set(AUTO_COMBO_LABEL)
             self.fa_date_var.set(today_str)
             self._fa_update_title_count()
@@ -3040,6 +3194,9 @@ class ScatteredRevisionApp:
             self.wc_keyword_var.set("")
             self.wc_save_mode_var.set("inplace")
             self.wc_copy_dir_var.set("")
+            self.wc_exclude_blue_var.set(False)
+            if getattr(self, "wc_log_text", None) is not None:
+                self._clear_log_widget(self.wc_log_text)
             if hasattr(self, "wc_tree"):
                 self._wc_refresh_previews()
         elif tab_key == "fel":
@@ -3073,6 +3230,18 @@ class ScatteredRevisionApp:
             self.sm_stage_var.set("状态：就绪（上次任务记录已自动清空，请设定讲道稿与中英总库后开始排查）")
             if getattr(self, "sm_log_text", None) is not None:
                 self._clear_log_widget(self.sm_log_text)
+        elif tab_key == "typeset":
+            self.ts_before_dir_var.set("")
+            self.ts_after_dir_var.set("")
+            self.ts_output_dir_var.set("")
+            self.ts_scheme_var.set("scheme1")
+            self.ts_date_var.set(today_str)
+            self._ts_refresh_summary()
+            self.ts_progress_var.set(0.0)
+            self.ts_pct_timer_var.set("0%")
+            self.ts_stage_var.set("状态：就绪（上次任务记录已自动清空，请拖入或选择「改前 / 改后」文件夹）")
+            if getattr(self, "ts_log_text", None) is not None:
+                self._clear_log_widget(self.ts_log_text)
 
     def _consume_tab_autoclear(self, tab_key: str) -> bool:
         """If `tab_key` completed a previous run, reset all its fields cleanly before accepting new inputs."""
@@ -3094,12 +3263,14 @@ class ScatteredRevisionApp:
         self.active_section_title_var.set(self._SECTION_TITLES.get(key, "多语种整理工作台"))
         tab_map = {
             "main": self.tab_main,
+            "recolor": self.tab_recolor,
             "fa": self.tab_fa,
             "dd": self.tab_dd,
             "ingest": self.tab_ingest,
             "wc": self.tab_wc,
             "fel": self.tab_fel,
             "sermon": self.tab_sermon,
+            "typeset": self.tab_typeset,
             "settings": self.tab_settings,
         }
         for k, frame in tab_map.items():
@@ -3391,10 +3562,16 @@ class ScatteredRevisionApp:
         opt_row3.grid(row=8, column=0, columnspan=4, sticky=tk.EW, pady=(1, 0))
         ttk.Checkbutton(
             opt_row3,
-            text="使用 AI 辅助分级与中/外双列精准对齐（若未填 Key 或额度受限，自动切换本地位置估算标色）",
+            text="使用 AI 辅助分级与中/外精准对齐（无 Key 或受限自动切换本地估算标色）",
             variable=self.sc1_enable_ai_var,
             command=self._save_settings,
-        ).pack(side=tk.LEFT)
+        ).pack(side=tk.LEFT, padx=(0, 14))
+        self.chk_sc1_exclude_blue = ttk.Checkbutton(
+            opt_row3,
+            text="算字数时排除英文列蓝色字体",
+            variable=self.sc1_exclude_blue_var,
+        )
+        self.chk_sc1_exclude_blue.pack(side=tk.LEFT)
 
         # 2. One-Click Primary Action & Determinate Progress Frame
         act_frame = ttk.LabelFrame(
@@ -3474,11 +3651,224 @@ class ScatteredRevisionApp:
             target_tab="main",
         )
 
+    # ---------------- Tab Recolor: 同步标记目标语颜色 ----------------
+
+    def _build_tab_recolor(self, parent: ttk.Frame):
+        _pw, upper, lower = _make_vertical_paned(
+            parent, upper_weight=1, lower_weight=1, min_top=265, min_bottom=145
+        )
+
+        cfg_frame = ttk.LabelFrame(
+            upper,
+            text=" 1. 待同步改点稿与标色参数（人工调整第 2 列英文修订或黄/青高亮后 · 自动洗净旧色并重新同步第 3 列标色与字数） ",
+            padding=8,
+        )
+        cfg_frame.pack(side=tk.TOP, fill=tk.X, pady=(0, 6))
+
+        self.rc_drop_zone = self._make_interactive_drop_zone(
+            cfg_frame,
+            "直接拖入已人工调整第 2 列英文修订或黄/青高亮的三语 .docx 文档或文件夹即可载入（点击此处也可选择文件）",
+            self._rc_add_files,
+        )
+        self.rc_drop_zone.pack(fill=tk.X, pady=(0, 6))
+
+        btn_bar = ttk.Frame(cfg_frame)
+        btn_bar.pack(fill=tk.X, pady=(0, 6))
+        ttk.Button(
+            btn_bar,
+            text="选择改点稿 (.docx)...",
+            style="Action.TButton",
+            command=self._rc_add_files,
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(
+            btn_bar,
+            text="选择文件夹批量载入...",
+            style="Action.TButton",
+            command=self._rc_add_folder,
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(btn_bar, text="移除选中", command=self._rc_remove_selected).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(btn_bar, text="清空列表", command=self._rc_clear_all).pack(side=tk.LEFT, padx=(0, 12))
+        ttk.Label(
+            btn_bar,
+            textvariable=self.rc_summary_var,
+            font=(UI_FONT_FAMILY, _ui_pt(9), "bold"),
+            foreground="#1d4ed8",
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        paths_grid = ttk.Frame(cfg_frame)
+        paths_grid.pack(fill=tk.X)
+        paths_grid.columnconfigure(1, weight=1)
+
+        self.lbl_rc_out_dir = ttk.Label(paths_grid, text="输出保存目录：")
+        self.lbl_rc_out_dir.grid(row=0, column=0, sticky=tk.W, pady=2)
+        self.ent_rc_out_dir = ttk.Entry(paths_grid, textvariable=self.rc_output_dir_var)
+        self.ent_rc_out_dir.grid(row=0, column=1, sticky=tk.EW, pady=2, padx=4)
+        rc_out_btns = ttk.Frame(paths_grid)
+        rc_out_btns.grid(row=0, column=2, columnspan=2, sticky=tk.W)
+        ttk.Button(rc_out_btns, text="浏览...", style="Compact.TButton", command=self._rc_browse_out_dir).pack(
+            side=tk.LEFT, padx=2
+        )
+        ttk.Button(rc_out_btns, text="打开目录", style="Compact.TButton", command=self._rc_open_out_dir).pack(
+            side=tk.LEFT, padx=2
+        )
+
+        opt_row1 = ttk.Frame(cfg_frame)
+        opt_row1.pack(fill=tk.X, pady=(4, 1))
+        ttk.Label(opt_row1, text="目标语种：").pack(side=tk.LEFT)
+        self.rc_lang_cb = ttk.Combobox(
+            opt_row1,
+            textvariable=self.rc_lang_var,
+            values=self._get_combo_values(),
+            width=28,
+        )
+        self.rc_lang_cb.pack(side=tk.LEFT, padx=(4, 6))
+        self.rc_lang_cb.bind("<<ComboboxSelected>>", self._on_rc_lang_selected)
+        ttk.Button(opt_row1, text="管理语种...", style="Compact.TButton", command=self._open_lang_manager).pack(
+            side=tk.LEFT, padx=(0, 14)
+        )
+        ttk.Label(opt_row1, text="日期(YYYYMMDD)：").pack(side=tk.LEFT)
+        ttk.Entry(opt_row1, textvariable=self.rc_date_var, width=10).pack(side=tk.LEFT, padx=(4, 14))
+        ttk.Checkbutton(
+            opt_row1,
+            text="三语列宽自动拉齐",
+            variable=self.rc_balance_cols_var,
+            command=self._save_settings,
+        ).pack(side=tk.LEFT, padx=(0, 12))
+        ttk.Checkbutton(
+            opt_row1,
+            text="同时导出完整留底版（发译者仅改点版 + 完整版）",
+            variable=self.rc_dual_outputs_var,
+            command=self._save_settings,
+        ).pack(side=tk.LEFT)
+
+        opt_row2 = ttk.Frame(cfg_frame)
+        opt_row2.pack(fill=tk.X, pady=1)
+        ttk.Label(opt_row2, text="标色范围：").pack(side=tk.LEFT)
+        ttk.Radiobutton(
+            opt_row2,
+            text="三列同步标色（英黄/青 ｜ 外浅蓝底纹/浅灰 ｜ 中文改点下划线）",
+            value="all_three",
+            variable=self.rc_highlight_mode_var,
+            command=self._save_settings,
+        ).pack(side=tk.LEFT, padx=(4, 14))
+        ttk.Radiobutton(
+            opt_row2,
+            text="仅英外标色（中文不标下划线）",
+            value="en_foreign",
+            variable=self.rc_highlight_mode_var,
+            command=self._save_settings,
+        ).pack(side=tk.LEFT)
+
+        opt_row3 = ttk.Frame(cfg_frame)
+        opt_row3.pack(fill=tk.X, pady=(1, 0))
+        ttk.Checkbutton(
+            opt_row3,
+            text="使用 AI 精准对齐目标语颜色（复用系统设置密钥池与模型；无 Key 自动本地估算）",
+            variable=self.rc_enable_ai_var,
+            command=self._save_settings,
+        ).pack(side=tk.LEFT, padx=(0, 14))
+        self.chk_rc_exclude_blue = ttk.Checkbutton(
+            opt_row3,
+            text="算字数时排除英文列蓝色字体（含紧贴标点）",
+            variable=self.rc_exclude_blue_var,
+        )
+        self.chk_rc_exclude_blue.pack(side=tk.LEFT)
+
+        tbl_box = ttk.LabelFrame(
+            upper,
+            text=" 2. 待同步标记目标语颜色的 Word 文档队列（双击行可打开所在文件夹） ",
+            padding=6,
+        )
+        tbl_box.pack(side=tk.TOP, fill=tk.BOTH, expand=True, pady=(0, 4))
+
+        cols = ("seq", "filename", "folder", "status")
+        self.rc_tree = ttk.Treeview(tbl_box, columns=cols, show="headings", selectmode="extended", height=4)
+        self.rc_tree.heading("seq", text="序号")
+        self.rc_tree.heading("filename", text="待同步改点稿文档名")
+        self.rc_tree.heading("folder", text="所在目录")
+        self.rc_tree.heading("status", text="状态")
+
+        self.rc_tree.column("seq", width=55, anchor=tk.CENTER)
+        self.rc_tree.column("filename", width=360, anchor=tk.W)
+        self.rc_tree.column("folder", width=360, anchor=tk.W)
+        self.rc_tree.column("status", width=150, anchor=tk.CENTER)
+
+        rc_vsb = ttk.Scrollbar(tbl_box, orient=tk.VERTICAL, command=self.rc_tree.yview)
+        self.rc_tree.configure(yscrollcommand=rc_vsb.set)
+        self.rc_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        rc_vsb.pack(side=tk.RIGHT, fill=tk.Y)
+        self.rc_tree.bind("<Double-1>", self._rc_open_selected_folder)
+
+        act_box = ttk.LabelFrame(
+            lower,
+            text=" 3. 同步标色执行、邻句一致性预警与实时日志（可拖动上方分隔条调节高度） ",
+            padding=8,
+        )
+        act_box.pack(fill=tk.BOTH, expand=True, pady=(2, 0))
+
+        run_row = ttk.Frame(act_box)
+        run_row.pack(side=tk.TOP, fill=tk.X)
+        run_row.columnconfigure(0, weight=1)
+        self.btn_rc_run = _make_primary_btn(
+            run_row,
+            text="开始同步标记目标语颜色",
+            font=(UI_FONT_FAMILY, _ui_pt(10), "bold"),
+            pady=7,
+            command=self._on_run_recolor_sync,
+        )
+        self.btn_rc_run.grid(row=0, column=0, sticky=tk.EW)
+
+        p_info = ttk.Frame(act_box)
+        p_info.pack(side=tk.TOP, fill=tk.X, pady=(6, 2))
+        ttk.Label(
+            p_info,
+            textvariable=self.rc_pct_timer_var,
+            font=("Consolas", 9, "bold"),
+            foreground="#0f172a",
+        ).pack(side=tk.RIGHT, padx=(8, 0))
+        self.rc_stage_lbl = ttk.Label(
+            p_info,
+            textvariable=self.rc_stage_var,
+            font=(UI_FONT_FAMILY, _ui_pt(9), "bold"),
+            foreground="#1d4ed8",
+        )
+        self.rc_stage_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        ttk.Progressbar(
+            act_box,
+            mode="determinate",
+            maximum=100.0,
+            variable=self.rc_progress_var,
+        ).pack(side=tk.TOP, fill=tk.X, pady=(0, 5))
+
+        rc_log_bar = ttk.Frame(act_box)
+        rc_log_bar.pack(side=tk.TOP, fill=tk.X, pady=(0, 3))
+        ttk.Button(
+            rc_log_bar,
+            text="清空日志",
+            style="Compact.TButton",
+            command=lambda: self._clear_log_widget(self.rc_log_text),
+        ).pack(side=tk.RIGHT)
+        ttk.Label(
+            rc_log_bar,
+            text="第 2 列修订与高亮识别、第 3 列旧色清洗与新色对齐、字数重算及邻句核对预警：",
+            foreground="#475569",
+        ).pack(side=tk.LEFT)
+
+        log_wrap = ttk.Frame(act_box)
+        log_wrap.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+        self.rc_log_text = self._create_styled_log_text(log_wrap, height=4)
+        self.rc_log_text.insert(
+            tk.END,
+            "提示：当人工在 Word 中重新修改了第 2 列英文修订或调整了黄/青高亮后，拖入此处即可保留第 2 列修订文字、洗净旧改点底色并重新同步第 3 列目标语颜色、重算字数重命名。\n",
+            "dim",
+        )
+
     # ---------------- Tab 2: 全篇改点整理 ----------------
 
     def _build_tab2_full_article(self, parent: ttk.Frame):
         _pw, upper, lower = _make_vertical_paned(
-            parent, upper_weight=0, lower_weight=1, min_top=300, min_bottom=95
+            parent, upper_weight=0, lower_weight=1, min_top=320, min_bottom=95
         )
 
         # Anchor Step 3 & Step 2 at bottom of `upper` so dragging sash down expands `fa_titles_text` cleanly
@@ -3654,12 +4044,21 @@ class ScatteredRevisionApp:
             variable=self.fa_hl_base_var,
             command=self._sync_fa_hl_mode_and_save,
         ).pack(side=tk.LEFT, padx=(0, 12))
+
+        opt_row3 = ttk.Frame(cfg_frame)
+        opt_row3.grid(row=6, column=0, columnspan=4, sticky=tk.EW, pady=(2, 0))
         ttk.Checkbutton(
-            opt_row2,
+            opt_row3,
             text="使用 AI 辅助分级与精准对齐（无 Key 自动本地标色）",
             variable=self.fa_enable_ai_var,
             command=self._save_settings,
-        ).pack(side=tk.LEFT)
+        ).pack(side=tk.LEFT, padx=(0, 14))
+        self.chk_fa_exclude_blue = ttk.Checkbutton(
+            opt_row3,
+            text="算字数时排除英文列蓝色字体",
+            variable=self.fa_exclude_blue_var,
+        )
+        self.chk_fa_exclude_blue.pack(side=tk.LEFT)
 
         # 1. Mode Switch & Multiline Titles Input Frame (expands when sash is dragged down)
         title_frame = ttk.LabelFrame(
@@ -4072,6 +4471,21 @@ class ScatteredRevisionApp:
             command=self._wc_refresh_previews,
         ).pack(side=tk.LEFT)
 
+        row_blue = ttk.Frame(cfg_frame)
+        row_blue.pack(fill=tk.X, pady=3)
+        self.chk_wc_exclude_blue = ttk.Checkbutton(
+            row_blue,
+            text="排除第 2 列蓝色字体（含紧贴引号/标点）",
+            variable=self.wc_exclude_blue_var,
+            command=self._wc_on_exclude_blue_toggled,
+        )
+        self.chk_wc_exclude_blue.pack(side=tk.LEFT)
+        ttk.Label(
+            row_blue,
+            text="（勾选后立即重算剩余黄/青英文词数并刷新预览文件名，连带剔除蓝字紧贴引号与句末标点；默认不勾选）",
+            foreground="#475569",
+        ).pack(side=tk.LEFT, padx=(6, 0))
+
         row_mode = ttk.Frame(cfg_frame)
         row_mode.pack(fill=tk.X, pady=(3, 0))
 
@@ -4095,13 +4509,26 @@ class ScatteredRevisionApp:
         self.wc_copy_dir_entry = ttk.Entry(row_mode, textvariable=self.wc_copy_dir_var, width=28)
         self.wc_copy_dir_entry.pack(side=tk.LEFT, padx=4, fill=tk.X, expand=True)
 
-        # 3. Preview & Results Treeview (Lower Resizable Pane)
+        # 3. Compact Log + Preview & Results Treeview (Lower Resizable Pane)
+        wc_log_frame = ttk.LabelFrame(
+            lower,
+            text=" 3. 统计与排除蓝字日志提示 ",
+            padding=4,
+        )
+        wc_log_frame.pack(side=tk.BOTTOM, fill=tk.X, pady=(4, 0))
+        self.wc_log_text = self._create_styled_log_text(wc_log_frame, height=3)
+        self.wc_log_text.insert(
+            tk.END,
+            "提示：默认统计第 2 列全部黄(UP)/青(RV)英文单词；若勾选上方「排除第 2 列蓝色字体」，将实时显示每份文档排除的蓝字词数。\n",
+            "dim",
+        )
+
         tbl_box = ttk.LabelFrame(
             lower,
             text=" 2. 第 2 列英文字数统计与新文件名预览（支持拖入文件/文件夹；双击行可打开目录） ",
             padding=8,
         )
-        tbl_box.pack(fill=tk.BOTH, expand=True, pady=(2, 0))
+        tbl_box.pack(side=tk.TOP, fill=tk.BOTH, expand=True, pady=(2, 0))
 
         cols = ("old_name", "lang", "up_words", "rv_words", "new_name", "status")
         self.wc_tree = ttk.Treeview(tbl_box, columns=cols, show="headings", selectmode="extended", height=7)
@@ -4757,6 +5184,178 @@ class ScatteredRevisionApp:
             "dim",
         )
 
+    # ---------------- Tab 8: 排版组登记改点 ----------------
+
+    def _build_tab8_typeset_registrar(self, parent: ttk.Frame):
+        _pw, upper, lower = _make_vertical_paned(
+            parent, upper_weight=0, lower_weight=1, min_top=270, min_bottom=140
+        )
+
+        # 1. Folders & Live Pairing Frame
+        dir_frame = ttk.LabelFrame(
+            upper,
+            text=" 1. 改前 / 改后文件夹与输出目录设置（支持拖入「改前」「改后」目录，或直接拖入包含两者的上级总文件夹一键识别） ",
+            padding=8,
+        )
+        dir_frame.pack(side=tk.TOP, fill=tk.X, pady=(0, 6))
+
+        self.ts_drop_zone = self._make_interactive_drop_zone(
+            dir_frame,
+            "直接拖入「改前」与「改后」文件夹，或拖入同时含 改前/ 与 改后/ 的上级文件夹即可自动配对（点击可浏览选择）",
+            self._ts_browse_smart_or_before,
+        )
+        self.ts_drop_zone.pack(fill=tk.X, pady=(0, 6))
+
+        paths_grid = ttk.Frame(dir_frame)
+        paths_grid.pack(fill=tk.X)
+        paths_grid.columnconfigure(1, weight=1)
+
+        self.lbl_ts_before_dir = ttk.Label(paths_grid, text="改前文件夹：")
+        self.lbl_ts_before_dir.grid(row=0, column=0, sticky=tk.W, pady=2)
+        self.ent_ts_before_dir = ttk.Entry(paths_grid, textvariable=self.ts_before_dir_var)
+        self.ent_ts_before_dir.grid(row=0, column=1, sticky=tk.EW, pady=2, padx=(4, 6))
+        ttk.Button(
+            paths_grid, text="浏览...", style="Compact.TButton", command=self._ts_browse_before_dir
+        ).grid(row=0, column=2, sticky=tk.EW, pady=2, padx=(0, 4))
+        self.btn_ts_swap = ttk.Button(
+            paths_grid, text="⇄ 互换改前/改后", style="Compact.TButton", command=self._ts_swap_dirs
+        )
+        self.btn_ts_swap.grid(row=0, column=3, sticky=tk.EW, pady=2)
+
+        self.lbl_ts_after_dir = ttk.Label(paths_grid, text="改后文件夹：")
+        self.lbl_ts_after_dir.grid(row=1, column=0, sticky=tk.W, pady=2)
+        self.ent_ts_after_dir = ttk.Entry(paths_grid, textvariable=self.ts_after_dir_var)
+        self.ent_ts_after_dir.grid(row=1, column=1, sticky=tk.EW, pady=2, padx=(4, 6))
+        ttk.Button(
+            paths_grid, text="浏览...", style="Compact.TButton", command=self._ts_browse_after_dir
+        ).grid(row=1, column=2, sticky=tk.EW, pady=2, padx=(0, 4))
+        self.btn_ts_refresh_pair = ttk.Button(
+            paths_grid, text="刷新配对", style="Compact.TButton", command=self._ts_refresh_summary
+        )
+        self.btn_ts_refresh_pair.grid(row=1, column=3, sticky=tk.EW, pady=2)
+
+        self.lbl_ts_output_dir = ttk.Label(paths_grid, text="输出保存目录：")
+        self.lbl_ts_output_dir.grid(row=2, column=0, sticky=tk.W, pady=2)
+        self.ent_ts_output_dir = ttk.Entry(paths_grid, textvariable=self.ts_output_dir_var)
+        self.ent_ts_output_dir.grid(row=2, column=1, sticky=tk.EW, pady=2, padx=(4, 6))
+        ttk.Button(
+            paths_grid, text="浏览...", style="Compact.TButton", command=self._ts_browse_output_dir
+        ).grid(row=2, column=2, sticky=tk.EW, pady=2, padx=(0, 4))
+        ttk.Button(
+            paths_grid, text="打开目录", style="Compact.TButton", command=self._ts_open_output_dir
+        ).grid(row=2, column=3, sticky=tk.EW, pady=2)
+
+        sum_row = ttk.Frame(dir_frame)
+        sum_row.pack(fill=tk.X, pady=(5, 0))
+        self.lbl_ts_summary = ttk.Label(
+            sum_row,
+            textvariable=self.ts_summary_var,
+            font=(UI_FONT_FAMILY, _ui_pt(9), "bold"),
+            foreground="#1d4ed8",
+        )
+        self.lbl_ts_summary.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        # 2. Scheme & Date Options Frame
+        opt_frame = ttk.LabelFrame(
+            upper,
+            text=" 2. 登记方案与输出设置（五号字体归类 · 有摘自智能拆分 · 九类栏目备注 · 黄底对比稿 · 100% 闭环替换自检） ",
+            padding=8,
+        )
+        opt_frame.pack(side=tk.TOP, fill=tk.X, pady=(0, 6))
+
+        sch_row1 = ttk.Frame(opt_frame)
+        sch_row1.pack(fill=tk.X, pady=(0, 2))
+        date_box = ttk.Frame(sch_row1)
+        date_box.pack(side=tk.RIGHT)
+        ttk.Label(date_box, text="后缀日期：").pack(side=tk.LEFT)
+        ttk.Entry(date_box, textvariable=self.ts_date_var, width=10).pack(side=tk.LEFT, padx=(4, 0))
+
+        ttk.Label(sch_row1, text="登记方案：", font=(UI_FONT_FAMILY, _ui_pt(9), "bold")).pack(side=tk.LEFT)
+        ttk.Radiobutton(
+            sch_row1,
+            text="方案一：按文档次序登记（仅合并五号字体）+ 输出黄底对比稿",
+            value="scheme1",
+            variable=self.ts_scheme_var,
+        ).pack(side=tk.LEFT, padx=(4, 8))
+
+        sch_row2 = ttk.Frame(opt_frame)
+        sch_row2.pack(fill=tk.X)
+        ttk.Label(sch_row2, text="　　　　　").pack(side=tk.LEFT)
+        ttk.Radiobutton(
+            sch_row2,
+            text="方案二：重复改点全部合并（字数多的排前面）+ 输出黄底对比稿",
+            value="scheme2",
+            variable=self.ts_scheme_var,
+        ).pack(side=tk.LEFT, padx=(4, 8))
+
+        # 3. Primary CTA & Progress Bar
+        run_frame = ttk.Frame(upper)
+        run_frame.pack(side=tk.TOP, fill=tk.X, pady=(2, 2))
+        self.btn_ts_run = _make_primary_btn(
+            run_frame,
+            text="▶ 开始提取登记改点并自检",
+            padx=18,
+            pady=6,
+            command=self._on_run_typeset_registrar,
+        )
+        self.btn_ts_run.pack(side=tk.LEFT, padx=(0, 12))
+
+        prog_right = ttk.Frame(run_frame)
+        prog_right.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        status_top = ttk.Frame(prog_right)
+        status_top.pack(fill=tk.X)
+        self.ts_stage_lbl = ttk.Label(
+            status_top,
+            textvariable=self.ts_stage_var,
+            font=(UI_FONT_FAMILY, _ui_pt(9), "bold"),
+            foreground="#334155",
+        )
+        self.ts_stage_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        ttk.Label(
+            status_top,
+            textvariable=self.ts_pct_timer_var,
+            font=(MONO_FONT_FAMILY, _ui_pt(9), "bold"),
+            foreground="#1d4ed8",
+        ).pack(side=tk.RIGHT)
+        ttk.Progressbar(
+            prog_right,
+            variable=self.ts_progress_var,
+            maximum=100.0,
+            mode="determinate",
+        ).pack(fill=tk.X, pady=(3, 0))
+
+        # 4. Real-Time Log Pane
+        log_frame = ttk.LabelFrame(
+            lower,
+            text=" 3. 排版组改点提取、栏目分类与闭环替换自检实时日志（可拖动上方分隔条调节高度） ",
+            padding=6,
+        )
+        log_frame.pack(fill=tk.BOTH, expand=True, pady=(2, 0))
+        log_top = ttk.Frame(log_frame)
+        log_top.pack(fill=tk.X, pady=(0, 4))
+        ttk.Button(
+            log_top,
+            text="清空日志",
+            style="Compact.TButton",
+            command=lambda: self._clear_log_widget(self.ts_log_text),
+        ).pack(side=tk.RIGHT)
+        ttk.Label(
+            log_top,
+            text="章节配对、五号字/有摘自拆分、九类栏目备注、黄底对比稿生成与闭环替换自检详情：",
+            foreground="#475569",
+        ).pack(side=tk.LEFT)
+        log_body = ttk.Frame(log_frame)
+        log_body.pack(fill=tk.BOTH, expand=True)
+        self.ts_log_text = self._create_styled_log_text(log_body, height=5)
+        self.ts_log_text.insert(
+            tk.END,
+            "提示：\n"
+            "• 方案一 vs 方案二：方案一按文档与段落次序登记（仅自动合并重复的「五号字体」改点）；方案二将全部相同重复改点合并登记并按字数由多到少排序。\n"
+            "• 五号字 / 有摘自规则：纯五号字（10.5pt/10pt）改点归入「五号字体」区块；小四正文后接五号字出处时，若出处未改则自动拆开仅登记正文，若出处亦有改动则保留整体并备注「有摘自」。\n"
+            "• 九类栏目备注、对比稿与闭环自检：自动识别九大固定栏目（圣经中的话/圣经中神的话/末世全能神的话语/相关电影/相关电影片段/相关视频/相关经历见证/相关讲章/相关诗歌）及对应子项标题/脚注备注；仅对有改点的文档导出黄底「对比稿」，并在导出后按登记表逐条模拟替换「改前稿」与「改后原稿」进行 100% 闭环自检。\n",
+            "dim",
+        )
+
     @staticmethod
     def _create_styled_log_text(parent: tk.Misc, height: int = 8) -> tk.Text:
         tw = tk.Text(
@@ -4886,6 +5485,9 @@ class ScatteredRevisionApp:
     def _setup_drag_and_drop(self):
         # Left sidebar navigation buttons
         self.dnd.register_target(self.nav_btn_main, lambda ps: (self._switch_tab("main"), self._handle_tab1_drop(ps)))
+        self.dnd.register_target(
+            self.nav_btn_recolor, lambda ps: (self._switch_tab("recolor"), self._handle_recolor_drop(ps))
+        )
         self.dnd.register_target(self.nav_btn_fa, lambda ps: (self._switch_tab("fa"), self._handle_tab2_drop(ps)))
         self.dnd.register_target(self.nav_btn_dd, lambda ps: (self._switch_tab("dd"), self._handle_tab3_drop(ps)))
         if getattr(self, "ingest_panel", None) is not None:
@@ -4897,6 +5499,7 @@ class ScatteredRevisionApp:
         self.dnd.register_target(self.nav_btn_wc, lambda ps: (self._switch_tab("wc"), self._wc_ingest_paths(ps)))
         self.dnd.register_target(self.nav_btn_fel, lambda ps: (self._switch_tab("fel"), self._fel_ingest_paths(ps)))
         self.dnd.register_target(self.nav_btn_sermon, lambda ps: (self._switch_tab("sermon"), self._handle_sermon_drop(ps)))
+        self.dnd.register_target(self.nav_btn_typeset, lambda ps: (self._switch_tab("typeset"), self._handle_typeset_drop(ps)))
 
         # Tab 1 specific input rows
         for w in (self.lbl_input_docx, self.ent_input_docx):
@@ -4909,6 +5512,14 @@ class ScatteredRevisionApp:
             self.dnd.register_target(w, self._on_drop_sc1_master_path)
         for w in (self.chk_sc1_dedup, self.ent_sc1_dedup_dir):
             self.dnd.register_target(w, self._on_drop_sc1_dedup_dir)
+
+        # Tab Recolor specific input rows
+        for w in (getattr(self, "rc_drop_zone", None), getattr(self, "rc_tree", None)):
+            if w is not None:
+                self.dnd.register_target(w, self._rc_ingest_paths)
+        for w in (getattr(self, "lbl_rc_out_dir", None), getattr(self, "ent_rc_out_dir", None)):
+            if w is not None:
+                self.dnd.register_target(w, self._on_drop_rc_out_dir)
 
         # Tab 2 specific input rows
         self.dnd.register_target(self.fa_titles_text, self._on_drop_fa_titles_file)
@@ -4948,10 +5559,25 @@ class ScatteredRevisionApp:
             if w is not None:
                 self.dnd.register_target(w, self._on_drop_sm_output_dir)
 
+        # Tab 8 (Typeset Registrar) specific targets
+        if getattr(self, "ts_drop_zone", None) is not None:
+            self.dnd.register_target(self.ts_drop_zone, self._handle_typeset_drop)
+        for w in (getattr(self, "lbl_ts_before_dir", None), getattr(self, "ent_ts_before_dir", None)):
+            if w is not None:
+                self.dnd.register_target(w, self._on_drop_ts_before_dir)
+        for w in (getattr(self, "lbl_ts_after_dir", None), getattr(self, "ent_ts_after_dir", None)):
+            if w is not None:
+                self.dnd.register_target(w, self._on_drop_ts_after_dir)
+        for w in (getattr(self, "lbl_ts_output_dir", None), getattr(self, "ent_ts_output_dir", None)):
+            if w is not None:
+                self.dnd.register_target(w, self._on_drop_ts_output_dir)
+
         self.dnd.install()
 
     def _on_drop_fallback(self, paths: list[Path]):
-        if self.active_tab_key == "fa":
+        if self.active_tab_key == "recolor":
+            self._handle_recolor_drop(paths)
+        elif self.active_tab_key == "fa":
             self._handle_tab2_drop(paths)
         elif self.active_tab_key == "dd":
             self._handle_tab3_drop(paths)
@@ -4964,6 +5590,8 @@ class ScatteredRevisionApp:
             self._fel_ingest_paths(paths)
         elif self.active_tab_key == "sermon":
             self._handle_sermon_drop(paths)
+        elif self.active_tab_key == "typeset":
+            self._handle_typeset_drop(paths)
         elif self.active_tab_key == "settings":
             return
         else:
@@ -5622,6 +6250,7 @@ class ScatteredRevisionApp:
         dt_str = self.fa_date_var.get().strip()
         balance_cols = bool(self.fa_balance_cols_var.get())
         split_up_rv = bool(self.fa_split_up_rv_var.get())
+        exclude_blue = bool(self.fa_exclude_blue_var.get())
         pool = ApiKeyPool(keys, rotation_mode=rot_mode) if effective_ai else ""
 
         init_stage = (
@@ -5637,6 +6266,8 @@ class ScatteredRevisionApp:
             mode_desc = f"{hl_label} | AI 辅助（{model} | {len(keys)} 个 Key | 黄标连片 ≤{yellow_gap_words}词）"
         else:
             mode_desc = f"{hl_label} | 本地位置估算模式（免 API Key | 黄标连片 ≤{yellow_gap_words}词）"
+        if exclude_blue:
+            mode_desc += " | 排除英文蓝字算词"
         src_desc = f"按标题提取 {len(titles)} 篇" if use_titles else "现成双文件夹直连对比"
         self._log(
             f"⚡ 启动【全篇改点整理】 | {src_desc} | {mode_desc} | 语种：{lang_code}",
@@ -5720,6 +6351,7 @@ class ScatteredRevisionApp:
                     highlight_mode=highlight_mode,
                     yellow_gap_words=yellow_gap_words,
                     split_up_rv=split_up_rv,
+                    exclude_blue_font=exclude_blue,
                     log_fn=lambda m: self._log(m, target_tab="fa"),
                     progress_fn=self._progress,
                 )
@@ -5748,15 +6380,22 @@ class ScatteredRevisionApp:
                     unch_msg = f"ℹ️ 英文对比无改点篇目：共 {unch_cnt} 篇（已自动跳过单篇导出并归入汇总报告）{rep_note}"
                     self._log(unch_msg, target_tab="fa")
                     extra_lines.append(unch_msg)
+
+                report_alerts, fa_stage_flags = self._format_unmatched_and_neighbor_alerts(pipe_res)
+                for alert_ln in report_alerts:
+                    self._log(alert_ln, target_tab="fa")
+                    extra_lines.append(alert_ln)
+
                 if dup_reports:
                     extra_lines.append(f"🔍 已同步输出未入库查重明细报告：{len(dup_reports)} 份")
                 if unmatched_list:
-                    extra_lines.append(f"⚠️ 未命中项（{len(unmatched_list)} 个）：{', '.join(str(x) for x in unmatched_list)}")
+                    extra_lines.append(f"⚠️ 未命中标题项（{len(unmatched_list)} 个）：{', '.join(str(x) for x in unmatched_list)}")
                 extra_txt = ("\n\n" + "\n".join(extra_lines)) if extra_lines else ""
 
                 unch_tag = f"（含无改点 {len(unchanged_articles)} 篇）" if unchanged_articles else ""
+                fa_flag_suffix = f"（{'，'.join(fa_stage_flags)}）" if fa_stage_flags else ""
                 self._log(
-                    f"🎉 全篇改点整理完成！（{det_disp}）共处理 {len(selected_articles)} 篇{unch_tag}，导出 {len(saved_files)} 份文档：\n{files_str}",
+                    f"🎉 全篇改点整理完成！（{det_disp}）共处理 {len(selected_articles)} 篇{unch_tag}，导出 {len(saved_files)} 份文档{fa_flag_suffix}：\n{files_str}",
                     target_tab="fa",
                 )
                 self.log_queue.put(
@@ -5764,7 +6403,7 @@ class ScatteredRevisionApp:
                         "done",
                         (
                             True,
-                            f"全篇对比完成！共处理 {len(selected_articles)} 篇{unch_tag}，输出 {len(saved_files)} 份文档",
+                            f"全篇对比完成！共处理 {len(selected_articles)} 篇{unch_tag}，输出 {len(saved_files)} 份文档{fa_flag_suffix}",
                             "fa",
                         ),
                     )
@@ -5784,6 +6423,306 @@ class ScatteredRevisionApp:
                 self._log(f"❌ 全篇改点整理出错：{err_msg}", target_tab="fa")
                 self.log_queue.put(("done", (False, f"全篇对比出错：{err_msg}", "fa")))
                 self.log_queue.put(("popup_error", ("全篇改点整理出错", err_msg)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ---- Shared Report Alert Formatter + Tab Recolor (同步标记目标语颜色) Methods ----
+
+    @staticmethod
+    def _format_unmatched_and_neighbor_alerts(res: dict) -> tuple[list[str], list[str]]:
+        """Build prominent log/popup lines and compact stage flags for unmatched rows, neighbor warnings, and excluded blue words."""
+        alert_lines: list[str] = []
+        stage_flags: list[str] = []
+        if not isinstance(res, dict):
+            return alert_lines, stage_flags
+
+        unm_rep = str(res.get("unmatched_report_path") or "").strip()
+        unm_cnt = int(res.get("unmatched_count") or res.get("skipped_count") or 0)
+        if unm_rep or unm_cnt > 0:
+            if unm_rep:
+                cnt_lbl = unm_cnt if unm_cnt > 0 else "若干"
+                alert_lines.append(
+                    f"⚠️ 共有 {cnt_lbl} 个段落未在三语总库找到匹配（已从改点稿剔除），请查看报告：{Path(unm_rep).name}"
+                )
+            else:
+                alert_lines.append(f"⚠️ 共有 {unm_cnt} 个段落未在三语总库找到匹配（已从改点稿剔除）")
+            stage_flags.append(f"未匹配剔除 {unm_cnt} 段" if unm_cnt > 0 else "含未匹配段落报告")
+
+        nb_rep = str(res.get("neighbor_report_path") or "").strip()
+        raw_nw = res.get("neighbor_warnings")
+        nb_cnt = len(raw_nw) if isinstance(raw_nw, (list, tuple)) else int(res.get("neighbor_warning_count") or 0)
+        if nb_rep or nb_cnt > 0:
+            if nb_rep and nb_cnt > 0:
+                alert_lines.append(
+                    f"⚠️ 改点前后邻句一致性预警：共发现 {nb_cnt} 处疑似邻句漏句/重句/错位，请核查预警报告：{Path(nb_rep).name}"
+                )
+            elif nb_rep:
+                alert_lines.append(f"⚠️ 改点前后邻句一致性预警：请核查邻句预警报告：{Path(nb_rep).name}")
+            else:
+                alert_lines.append(f"⚠️ 改点前后邻句一致性预警：共发现 {nb_cnt} 处疑似邻句漏句/重句/错位，请结合运行日志核查")
+            stage_flags.append(f"邻句预警 {nb_cnt} 处" if nb_cnt > 0 else "含邻句预警报告")
+
+        excl_blue = int(res.get("excluded_blue_words") or 0)
+        if excl_blue > 0:
+            alert_lines.append(f"🔵 已按设置排除第 2 列英文蓝色字体（含紧贴标点）共 {excl_blue} words")
+
+        return alert_lines, stage_flags
+
+    def _on_rc_lang_selected(self, _event=None):
+        code = self._get_rc_lang_code()
+        if code and code != "AUTO":
+            self._record_recent_lang_and_refresh(code, save=True)
+        else:
+            self._save_settings()
+
+    def _rc_refresh_tree(self, status_map: dict[str, str] | None = None):
+        if not hasattr(self, "rc_tree") or self.rc_tree is None:
+            return
+        for item in self.rc_tree.get_children():
+            self.rc_tree.delete(item)
+        smap = status_map or {}
+        for idx, fp in enumerate(self.rc_files):
+            p = Path(fp)
+            st = smap.get(os.path.normcase(str(p)), "待同步标色")
+            self.rc_tree.insert(
+                "",
+                tk.END,
+                iid=str(idx),
+                values=(f"#{idx + 1}", p.name, str(p.parent), st),
+            )
+        self.rc_summary_var.set(
+            f"当前待同步列表共 {len(self.rc_files)} 份文档  |  支持拖入已人工调整第 2 列修订或黄/青高亮的 .docx 或文件夹"
+        )
+
+    def _rc_ingest_paths(self, paths: list[Path]):
+        found = [
+            p
+            for p in self._extract_docx_from_paths(paths)
+            if not p.name.startswith(("总库未找到段落报告", "改点前后邻句核对预警报告", "查重结果"))
+        ]
+        if found and (self._rc_batch_completed or "recolor" in self._tab_needs_autoclear):
+            self._reset_tab_state("recolor")
+            self._append_log("🧹 已自动清空上一轮已完成的同步标色记录，载入新一批改点稿。", target_tab="recolor")
+        if not found:
+            messagebox.showinfo("提示", "所选项目中未找到有效的 .docx 改点稿文档。")
+            return
+        existing_norm = {os.path.normcase(str(Path(x).resolve())) for x in self.rc_files}
+        for rp in found:
+            k = os.path.normcase(str(rp))
+            if k not in existing_norm:
+                existing_norm.add(k)
+                self.rc_files.append(str(rp))
+        if not self.rc_output_dir_var.get().strip() and self.rc_files:
+            first_p = Path(self.rc_files[0]).resolve()
+            if len(paths) == 1 and paths[0].exists() and paths[0].resolve().is_dir():
+                d_in = paths[0].resolve()
+                self.rc_output_dir_var.set(str(d_in.parent / "同步标色输出"))
+            else:
+                self.rc_output_dir_var.set(str(first_p.parent / "同步标色输出"))
+        self._rc_refresh_tree()
+        self._append_log(f"📥 已载入待同步标色文档：当前队列共 {len(self.rc_files)} 份。", target_tab="recolor")
+        self.rc_stage_var.set(f"📥 已载入 {len(self.rc_files)} 份待同步改点稿")
+
+    def _rc_add_files(self):
+        ps = filedialog.askopenfilenames(
+            title="选择已人工调整第 2 列修订或黄/青高亮的三语改点 Word 文档（支持多选）",
+            filetypes=[("Word 文档", "*.docx")],
+        )
+        if ps:
+            self._rc_ingest_paths([Path(x) for x in ps])
+
+    def _rc_add_folder(self):
+        d = filedialog.askdirectory(title="选择包含待同步标色 .docx 改点稿的文件夹")
+        if d:
+            self._rc_ingest_paths([Path(d)])
+
+    def _rc_remove_selected(self):
+        sel = self.rc_tree.selection()
+        if not sel:
+            return
+        for idx in sorted((int(i) for i in sel), reverse=True):
+            if 0 <= idx < len(self.rc_files):
+                self.rc_files.pop(idx)
+        self._rc_refresh_tree()
+
+    def _rc_clear_all(self):
+        self.rc_files.clear()
+        self._rc_batch_completed = False
+        self._tab_needs_autoclear.discard("recolor")
+        self._rc_refresh_tree()
+
+    def _rc_browse_out_dir(self):
+        d = filedialog.askdirectory(title="选择同步标记目标语颜色输出保存目录")
+        if d:
+            self._consume_tab_autoclear("recolor")
+            self.rc_output_dir_var.set(str(Path(d).resolve()))
+            self._save_settings()
+
+    def _rc_open_out_dir(self):
+        d = self.rc_output_dir_var.get().strip()
+        p = Path(d).resolve() if d else None
+        if p and p.exists() and p.is_dir():
+            open_path_in_os(p)
+        else:
+            messagebox.showinfo("提示", "请先选择真实存在的输出目录（或执行一次同步标色自动创建目录）。")
+
+    def _rc_open_selected_folder(self, _event=None):
+        sel = self.rc_tree.selection()
+        if not sel:
+            return
+        idx = int(sel[0])
+        if 0 <= idx < len(self.rc_files):
+            p = Path(self.rc_files[idx])
+            if p.parent.exists():
+                open_path_in_os(p.parent)
+
+    def _on_drop_rc_out_dir(self, paths: list[Path]):
+        if not paths:
+            return
+        p = paths[0].resolve()
+        target = p if p.is_dir() else p.parent
+        if target.is_dir():
+            self.rc_output_dir_var.set(str(target))
+            self._append_log(f"📥 已设定【同步标色输出目录】：{target}", target_tab="recolor")
+
+    def _handle_recolor_drop(self, paths: list[Path]):
+        out_dirs = [
+            p.resolve()
+            for p in paths
+            if p.exists() and p.is_dir() and ("输出" in p.name or "output" in p.name.lower()) and not list(p.glob("*.docx"))
+        ]
+        other_paths = [p for p in paths if p.resolve() not in out_dirs]
+        if out_dirs:
+            self.rc_output_dir_var.set(str(out_dirs[0]))
+            self._append_log(f"📥 已识别并设定【同步标色输出目录】：{out_dirs[0]}", target_tab="recolor")
+        if other_paths:
+            self._rc_ingest_paths(other_paths)
+
+    def _on_run_recolor_sync(self):
+        self._save_settings()
+        _ensure_recolor_mod()
+        if not self.rc_files:
+            messagebox.showwarning("提示", "请先选择或拖入已人工调整好第 2 列修订或黄/青高亮的三语改点 .docx 文档。")
+            return
+        out_dir = self.rc_output_dir_var.get().strip()
+        if not out_dir:
+            first_p = Path(self.rc_files[0]).resolve()
+            out_dir = str(first_p.parent / "同步标色输出")
+            self.rc_output_dir_var.set(out_dir)
+        if not callable(run_recolor_sync):
+            messagebox.showerror("组件未就绪", "未找到 recolor_sync.run_recolor_sync 模块，请确认程序文件完整。")
+            return
+
+        files_snapshot = list(self.rc_files)
+        hl_mode = self.rc_highlight_mode_var.get() or "all_three"
+        hl_label = "三列同步标色（含中文改点下划线）" if hl_mode == "all_three" else "仅英外标色（中文不标）"
+        yellow_gap_words = self._get_yellow_gap_words()
+        want_ai = bool(self.rc_enable_ai_var.get())
+        keys = self._get_all_keys_list()
+        effective_ai = bool(want_ai and keys)
+        model = self._get_model_id()
+        api_mode = self._get_api_mode_code()
+        rot_mode = self._get_rotation_mode_code()
+        lang_code = self._get_rc_lang_code()
+        if lang_code and lang_code != "AUTO":
+            self._record_recent_lang_and_refresh(lang_code, save=True)
+        dt_str = self.rc_date_var.get().strip()
+        balance_cols = bool(self.rc_balance_cols_var.get())
+        dual_outputs = bool(self.rc_dual_outputs_var.get())
+        exclude_blue = bool(self.rc_exclude_blue_var.get())
+        pool = ApiKeyPool(keys, rotation_mode=rot_mode) if effective_ai else ""
+
+        ai_desc = (
+            f"AI 精准对齐（{model} | {len(keys)} 个 Key | 黄标连片 ≤{yellow_gap_words}词）"
+            if effective_ai
+            else f"本地位置估算模式（免 API Key | 黄标连片 ≤{yellow_gap_words}词）"
+        )
+        blue_desc = " | 排除英文蓝字算词" if exclude_blue else ""
+        self._set_running(
+            True,
+            final_stage=f"正在同步标记目标语颜色（共 {len(files_snapshot)} 份文档）...",
+            tab_key="recolor",
+        )
+        self._log("=" * 64, target_tab="recolor")
+        self._log(
+            f"⚡ 启动【同步标记目标语颜色】 | 文档数：{len(files_snapshot)} | {hl_label} | {ai_desc}{blue_desc} | 语种：{lang_code}",
+            target_tab="recolor",
+        )
+        if want_ai and not keys:
+            self._log("ℹ️ 未填写 API Key，本次自动使用「本地位置估算模式」同步第 3 列目标语颜色", target_tab="recolor")
+
+        def worker():
+            try:
+                res = _call_compatible(
+                    run_recolor_sync,
+                    input_paths=files_snapshot,
+                    output_dir=out_dir,
+                    api_key=pool,
+                    model=model,
+                    api_mode=api_mode,
+                    rotation_mode=rot_mode,
+                    lang=lang_code,
+                    enable_ai=effective_ai,
+                    highlight_mode=hl_mode,
+                    yellow_gap_words=yellow_gap_words,
+                    exclude_blue_font=exclude_blue,
+                    balance_columns=balance_cols,
+                    dual_outputs=dual_outputs,
+                    date_str=dt_str,
+                    log_fn=lambda m: self._log(m, target_tab="recolor"),
+                    progress_fn=self._progress,
+                )
+                saved_files = list(res.get("saved_files") or [])
+                tot_up = int(res.get("total_up_words", res.get("up_words", 0)) or 0)
+                tot_rv = int(res.get("total_rv_words", res.get("rv_words", 0)) or 0)
+                file_results = list(res.get("file_results") or [])
+
+                det_lang = str(res.get("lang_code") or "").strip()
+                if not det_lang and file_results and isinstance(file_results[0], dict):
+                    det_lang = str(file_results[0].get("lang_code") or file_results[0].get("lang") or "").strip()
+                if det_lang and det_lang.upper() not in ("AUTO", "XX"):
+                    self.log_queue.put(("record_recent_lang", det_lang))
+
+                report_alerts, rc_stage_flags = self._format_unmatched_and_neighbor_alerts(res)
+                for alert_ln in report_alerts:
+                    self._log(alert_ln, target_tab="recolor")
+
+                files_str = "\n".join(saved_files)
+                popup_files_str = (
+                    "\n".join(saved_files[:14]) + f"\n...（其余 {len(saved_files) - 14} 份文件见输出目录）"
+                    if len(saved_files) > 14
+                    else files_str
+                )
+                flag_suffix = f"（{'，'.join(rc_stage_flags)}）" if rc_stage_flags else ""
+                summary_line = (
+                    f"同步标色完成！共输出 {len(saved_files)} 份文档 ｜ 第 2 列合计：RV {tot_rv} words, UP {tot_up} words{flag_suffix}"
+                )
+                self._log(f"🎉 {summary_line}\n{files_str}", target_tab="recolor")
+
+                self.log_queue.put(("rc_mark_done", (tot_rv, tot_up)))
+                self.log_queue.put(("done", (True, summary_line, "recolor")))
+                notes_block = ("\n\n" + "\n".join(report_alerts)) if report_alerts else ""
+                self.log_queue.put(
+                    (
+                        "popup_info",
+                        (
+                            "同步标记目标语颜色完成",
+                            f"已处理输入文档：{len(files_snapshot)} 份\n"
+                            f"第 2 列合计字数：RV {tot_rv} words, UP {tot_up} words\n\n"
+                            f"共输出 {len(saved_files)} 份文档：\n{popup_files_str}{notes_block}",
+                        ),
+                    )
+                )
+            except SystemExit as se:
+                msg = f"同步标色中止（退出码 {se.code}）：若目标文档已在 Word 中打开请先关闭后重试。"
+                self._log(f"❌ {msg}", target_tab="recolor")
+                self.log_queue.put(("done", (False, msg, "recolor")))
+                self.log_queue.put(("popup_error", ("同步标色中止", msg)))
+            except Exception as ex:
+                err_msg = _format_exception_concise(ex, keys=keys)
+                self._log(f"❌ 同步标色出错：{err_msg}", target_tab="recolor")
+                self.log_queue.put(("done", (False, f"同步标色出错：{err_msg}", "recolor")))
+                self.log_queue.put(("popup_error", ("同步标色出错", err_msg)))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -6404,6 +7343,12 @@ class ScatteredRevisionApp:
             if target_dir:
                 open_path_in_os(target_dir)
 
+    def _wc_on_exclude_blue_toggled(self):
+        if self.wc_files:
+            state_lbl = "已开启「排除第 2 列蓝色字体（含紧贴引号/标点）」" if self.wc_exclude_blue_var.get() else "已恢复默认（计入全部第 2 列单词）"
+            self._append_log(f"🔄 {state_lbl}，正在实时刷新字数与目标文件名预览...", target_tab="wc")
+        self._wc_refresh_previews()
+
     def _wc_analyze_one(self, file_path: str) -> dict:
         return _call_compatible(
             analyze_docx_word_count,
@@ -6417,37 +7362,91 @@ class ScatteredRevisionApp:
             naming_mode=self.wc_naming_mode_var.get(),
             scattered_keyword=self.wc_keyword_var.get().strip(),
             update_header_lines=self.wc_update_headers_var.get(),
+            exclude_blue_font=bool(self.wc_exclude_blue_var.get()),
         )
 
     def _wc_refresh_previews(self):
         self._save_settings()
         for item in self.wc_tree.get_children():
             self.wc_tree.delete(item)
+        if getattr(self, "wc_log_text", None) is not None and not self.wc_files:
+            self._clear_log_widget(self.wc_log_text)
+            self.wc_log_text.insert(
+                tk.END,
+                "提示：默认统计第 2 列全部黄(UP)/青(RV)英文单词；若勾选上方「排除第 2 列蓝色字体」，将实时显示每份文档排除的蓝字词数。\n",
+                "dim",
+            )
 
         sum_up = 0
         sum_rv = 0
+        sum_full = 0
+        sum_excl_blue = 0
+        has_any_hl = False
+        has_any_no_hl = False
         upd_hdr = bool(self.wc_update_headers_var.get())
+        excl_blue_on = bool(self.wc_exclude_blue_var.get())
+
+        if getattr(self, "wc_log_text", None) is not None and self.wc_files:
+            self._clear_log_widget(self.wc_log_text)
+
         for idx, fp in enumerate(self.wc_files):
             p = Path(fp)
             try:
                 info = self._wc_analyze_one(fp)
-                sum_up += info["up_words"]
-                sum_rv += info["rv_words"]
+                has_hl = bool(info.get("has_highlights", True))
+                excl_w = int(info.get("excluded_blue_words") or 0)
+                sum_excl_blue += excl_w
+                if has_hl:
+                    has_any_hl = True
+                    sum_up += int(info["up_words"])
+                    sum_rv += int(info["rv_words"])
+                    up_disp = f"{info['up_words']} words"
+                    rv_disp = f"{info['rv_words']} words"
+                else:
+                    has_any_no_hl = True
+                    fw = int(info.get("full_words", info.get("total_words", 0)) or 0)
+                    sum_full += fw
+                    up_disp = "-"
+                    rv_disp = f"全文 {fw} words"
+
+                if excl_blue_on and excl_w > 0:
+                    if has_hl:
+                        self._append_log(
+                            f"ℹ️ 《{p.name}》已排除第 2 列蓝色字体（含紧贴标点）{excl_w} words → 计入 RV {info['rv_words']} words, UP {info['up_words']} words",
+                            target_tab="wc",
+                        )
+                    else:
+                        fw = int(info.get("full_words", info.get("total_words", 0)) or 0)
+                        self._append_log(
+                            f"ℹ️ 《{p.name}》已排除第 2 列蓝色字体（含紧贴标点）{excl_w} words → 全文计入 {fw} words",
+                            target_tab="wc",
+                        )
+
                 if info["old_name"] == info["new_name"]:
                     st = "📝 待同步说明行" if upd_hdr else "✅ 已是最新"
                 elif info["had_word_count"]:
                     st = "🔄 待更新字数"
                 else:
                     st = "➕ 待新增字数"
+                if excl_blue_on and excl_w > 0:
+                    st += f" (排蓝-{excl_w})"
+                lang_disp = (
+                    "-"
+                    if (
+                        str(info.get("lang_code") or "") == "XX"
+                        and not str(info.get("new_name") or "").upper().startswith("XX_")
+                    )
+                    else (info.get("lang_code") or "-")
+                )
                 self.wc_tree.insert(
                     "",
                     tk.END,
                     iid=str(idx),
                     values=(
                         info["old_name"],
-                        info["lang_code"],
-                        f"{info['up_words']} words",
-                        f"{info['rv_words']} words",
+                        lang_disp,
+                        up_disp,
+                        rv_disp,
                         info["new_name"],
                         st,
                     ),
@@ -6461,9 +7460,22 @@ class ScatteredRevisionApp:
                     values=(p.name, "-", "-", "-", f"解析失败：{clean_ex}", "❌ 错误"),
                 )
 
-        self.wc_summary_var.set(
-            f"当前共 {len(self.wc_files)} 份文档  |  第 2 列英文合计：RV {sum_rv} words, UP {sum_up} words"
-        )
+        if has_any_no_hl and not has_any_hl:
+            word_part = f"第 2 列全文合计：{sum_full} words"
+        elif has_any_no_hl and has_any_hl:
+            word_part = f"第 2 列合计：RV {sum_rv} words, UP {sum_up} words ｜ 全文无高亮：{sum_full} words"
+        else:
+            word_part = f"第 2 列英文合计：RV {sum_rv} words, UP {sum_up} words"
+
+        blue_part = ""
+        if excl_blue_on and self.wc_files:
+            blue_part = f"  |  🔵 已排除蓝字：{sum_excl_blue} words"
+            if sum_excl_blue == 0:
+                self._append_log("ℹ️ 当前列表文档第 2 列未检测到需要排除的蓝色字体单词。", target_tab="wc")
+        elif getattr(self, "wc_log_text", None) is not None and self.wc_files:
+            self._append_log(f"✅ 已完成 {len(self.wc_files)} 份文档字数预览（当前未勾选排除蓝色字体）。", target_tab="wc")
+
+        self.wc_summary_var.set(f"当前共 {len(self.wc_files)} 份文档  |  {word_part}{blue_part}")
 
     def _wc_execute_rename(self):
         self._save_settings()
@@ -6486,35 +7498,68 @@ class ScatteredRevisionApp:
         err_msgs = []
         sum_up = 0
         sum_rv = 0
+        sum_full = 0
+        sum_excl_blue = 0
+        has_any_hl = False
+        has_any_no_hl = False
         upd_hdr = bool(self.wc_update_headers_var.get())
+        excl_blue_on = bool(self.wc_exclude_blue_var.get())
 
         for idx, fp in enumerate(list(self.wc_files)):
             p = Path(fp)
             try:
                 info = self._wc_analyze_one(fp)
-                sum_up += info["up_words"]
-                sum_rv += info["rv_words"]
+                has_hl = bool(info.get("has_highlights", True))
+                excl_w = int(info.get("excluded_blue_words") or 0)
+                sum_excl_blue += excl_w
+                if has_hl:
+                    has_any_hl = True
+                    sum_up += int(info["up_words"])
+                    sum_rv += int(info["rv_words"])
+                    up_disp = f"{info['up_words']} words"
+                    rv_disp = f"{info['rv_words']} words"
+                else:
+                    has_any_no_hl = True
+                    fw = int(info.get("full_words", info.get("total_words", 0)) or 0)
+                    sum_full += fw
+                    up_disp = "-"
+                    rv_disp = f"全文 {fw} words"
+
                 final_p, status_txt = _call_compatible(
                     apply_word_count_filename,
                     docx_path=p,
                     new_filename=info["new_name"],
                     copy_to_dir=copy_dir,
                     update_header_lines=upd_hdr,
+                    exclude_blue_font=excl_blue_on,
                 )
+                if excl_blue_on and excl_w > 0:
+                    self._append_log(
+                        f"✅ 《{final_p.name}》已更新（排除第 2 列蓝色字体及紧贴标点 {excl_w} words）",
+                        target_tab="wc",
+                    )
                 if copy_dir is None:
                     self.wc_files[idx] = str(final_p)
-                if info.get("lang_code") and str(info["lang_code"]).upper() not in ("AUTO", "XX"):
+                if info.get("lang_code") and str(info["lang_code"]).upper() not in ("AUTO", "XX", "-"):
                     self._record_recent_lang_and_refresh(str(info["lang_code"]), save=False)
                 ok_cnt += 1
+                lang_disp = (
+                    "-"
+                    if (
+                        str(info.get("lang_code") or "") == "XX"
+                        and not final_p.name.upper().startswith("XX_")
+                    )
+                    else (info.get("lang_code") or "-")
+                )
                 self.wc_tree.insert(
                     "",
                     tk.END,
                     iid=str(idx),
                     values=(
                         info["old_name"],
-                        info["lang_code"],
-                        f"{info['up_words']} words",
-                        f"{info['rv_words']} words",
+                        lang_disp,
+                        up_disp,
+                        rv_disp,
                         final_p.name,
                         status_txt,
                     ),
@@ -6532,9 +7577,14 @@ class ScatteredRevisionApp:
         self._wc_batch_completed = True
         self._tab_needs_autoclear.add("wc")
         self._save_settings()
-        self.wc_summary_var.set(
-            f"处理完成：成功 {ok_cnt}/{len(self.wc_files)} 份  |  合计：RV {sum_rv} words, UP {sum_up} words"
-        )
+        if has_any_no_hl and not has_any_hl:
+            word_part = f"全文合计：{sum_full} words"
+        elif has_any_no_hl and has_any_hl:
+            word_part = f"合计：RV {sum_rv} words, UP {sum_up} words ｜ 全文：{sum_full} words"
+        else:
+            word_part = f"合计：RV {sum_rv} words, UP {sum_up} words"
+        blue_part = f"  |  🔵 已排除蓝字：{sum_excl_blue} words" if (excl_blue_on and sum_excl_blue > 0) else ""
+        self.wc_summary_var.set(f"处理完成：成功 {ok_cnt}/{len(self.wc_files)} 份  |  {word_part}{blue_part}")
         if err_msgs:
             messagebox.showwarning(
                 "部分文档未能处理",
@@ -6542,10 +7592,15 @@ class ScatteredRevisionApp:
             )
         else:
             hdr_note = "\n（已同步更新文档开头高亮说明行）" if upd_hdr else ""
+            blue_note = (
+                f"\n（已排除第 2 列蓝色字体及紧贴标点共 {sum_excl_blue} words）"
+                if (excl_blue_on and sum_excl_blue > 0)
+                else ""
+            )
             messagebox.showinfo(
                 "字数统计与重命名完成",
                 f"已全部处理完成（共 {ok_cnt} 份文档）！\n"
-                f"第 2 列英文总计：RV {sum_rv} words, UP {sum_up} words。{hdr_note}",
+                f"第 2 列英文统计：{word_part}。{blue_note}{hdr_note}",
             )
 
     # ---------------- System Settings & Shared Methods ----------------
@@ -6679,6 +7734,7 @@ class ScatteredRevisionApp:
             if selected_code:
                 disp = self._code_to_combo_display(selected_code)
                 self.lang_var.set(disp)
+                self.rc_lang_var.set(disp)
                 self.fa_lang_var.set(disp)
                 self.wc_lang_var.set(disp)
                 self.fel_lang_var.set(disp)
@@ -6694,6 +7750,8 @@ class ScatteredRevisionApp:
         cur_code = "AUTO"
         if self.active_tab_key == "fel":
             cur_code = self._get_fel_lang_code()
+        elif self.active_tab_key == "recolor":
+            cur_code = self._get_rc_lang_code()
         elif self.active_tab_key == "fa":
             cur_code = self._get_fa_lang_code()
         elif self.active_tab_key == "wc":
@@ -6748,10 +7806,16 @@ class ScatteredRevisionApp:
         except Exception:
             pass
 
-        # Clear inspect cache & reset all 7 task tabs completely to prevent cross-document mixing
+        # Clear inspect cache & reset all task tabs completely to prevent cross-document mixing
         self._fel_inspect_cache.clear()
-        had_files = len(self.fel_files) + len(self.dd_files) + len(self.wc_files) + len(self.sm_direct_files)
-        for tk_reset in ("main", "fa", "dd", "ingest", "wc", "fel", "sermon"):
+        had_files = (
+            len(self.rc_files)
+            + len(self.fel_files)
+            + len(self.dd_files)
+            + len(self.wc_files)
+            + len(self.sm_direct_files)
+        )
+        for tk_reset in ("main", "recolor", "fa", "dd", "ingest", "wc", "fel", "sermon", "typeset"):
             self._reset_tab_state(tk_reset)
         cleared_items.append(f"全部板块输入路径与文档列表 ({had_files} 份)")
 
@@ -6836,10 +7900,12 @@ class ScatteredRevisionApp:
     def _get_tab_status_widgets(self, tab_key: str):
         mapping = {
             "main": (self.progress_var, self.stage_var, self.stage_lbl, self.pct_timer_var),
+            "recolor": (self.rc_progress_var, self.rc_stage_var, self.rc_stage_lbl, self.rc_pct_timer_var),
             "fa": (self.fa_progress_var, self.fa_stage_var, self.fa_stage_lbl, self.fa_pct_timer_var),
             "dd": (self.dd_progress_var, self.dd_stage_var, self.dd_stage_lbl, self.dd_pct_timer_var),
             "fel": (self.fel_progress_var, self.fel_stage_var, self.fel_stage_lbl, self.fel_pct_timer_var),
             "sermon": (self.sm_progress_var, self.sm_stage_var, self.sm_stage_lbl, self.sm_pct_timer_var),
+            "typeset": (self.ts_progress_var, self.ts_stage_var, self.ts_stage_lbl, self.ts_pct_timer_var),
         }
         return mapping.get(tab_key, mapping["main"])
 
@@ -6865,10 +7931,13 @@ class ScatteredRevisionApp:
 
         tab_log_map = {
             "main": getattr(self, "log_text", None),
+            "recolor": getattr(self, "rc_log_text", None),
             "fa": getattr(self, "fa_log_text", None),
             "dd": getattr(self, "dd_log_text", None),
+            "wc": getattr(self, "wc_log_text", None),
             "fel": getattr(self, "fel_log_text", None),
             "sermon": getattr(self, "sm_log_text", None),
+            "typeset": getattr(self, "ts_log_text", None),
         }
         chosen = tab_log_map.get(target_tab or "main") or getattr(self, "log_text", None)
         widgets = [w for w in [chosen] if w is not None]
@@ -6955,6 +8024,11 @@ class ScatteredRevisionApp:
                         st_lbl = "✅ 已完成查重" if dup_cnt == 0 else f"✅ 已查重(共 {dup_cnt} 处重复)"
                         smap = {os.path.normcase(str(Path(x))): st_lbl for x in self.dd_files}
                         self._dd_refresh_tree(status_map=smap)
+                    elif kind == "rc_mark_done":
+                        tot_rv_done, tot_up_done = payload
+                        st_lbl = f"✅ 已同步 (RV {tot_rv_done}, UP {tot_up_done})"
+                        smap = {os.path.normcase(str(Path(x))): st_lbl for x in self.rc_files}
+                        self._rc_refresh_tree(status_map=smap)
                     elif kind == "record_recent_lang":
                         self._record_recent_lang_and_refresh(str(payload), save=True)
                     elif kind == "settings_status":
@@ -7002,9 +8076,12 @@ class ScatteredRevisionApp:
                 self._fel_batch_completed = True
             elif tab_key == "dd":
                 self._dd_batch_completed = True
+            elif tab_key == "recolor":
+                self._rc_batch_completed = True
         state = tk.DISABLED if running else tk.NORMAL
         for b in (
             self.btn_oneclick,
+            self.btn_rc_run,
             self.test_btn,
             self.pool_btn,
             self.btn_refresh_input,
@@ -7018,6 +8095,9 @@ class ScatteredRevisionApp:
             self.fel_pool_btn,
             self.btn_sm_run,
             self.btn_sm_refresh_lib,
+            self.btn_ts_run,
+            getattr(self, "btn_ts_swap", None),
+            getattr(self, "btn_ts_refresh_pair", None),
             self.btn_settings_test,
             self.btn_settings_test_all,
         ):
@@ -7097,7 +8177,11 @@ class ScatteredRevisionApp:
             messagebox.showwarning("提示", "请先在「系统设置」的 API Key 池列表中填入至少 1 个 Gemini 或 Vertex API Key。")
             return
 
-        log_tab = self.active_tab_key if self.active_tab_key in ("main", "fa", "dd", "fel") else "main"
+        log_tab = (
+            self.active_tab_key
+            if self.active_tab_key in ("main", "recolor", "fa", "dd", "fel", "sermon", "typeset")
+            else "main"
+        )
         self.settings_save_status_var.set(f"⏳ 正在测试 {len(keys)} 个 API Key 与模型 {model} ...")
         if hasattr(self, "settings_status_lbl"):
             self.settings_status_lbl.configure(foreground="#1d4ed8")
@@ -7181,6 +8265,7 @@ class ScatteredRevisionApp:
         dual = self.dual_outputs_var.get()
         split_up_rv = bool(self.sc1_split_up_rv_var.get())
         balance_cols = bool(self.sc1_balance_cols_var.get())
+        exclude_blue = bool(self.sc1_exclude_blue_var.get())
 
         auto_no_key_local = False
         if not highlight_colors:
@@ -7201,6 +8286,8 @@ class ScatteredRevisionApp:
             mode_summary = f"{hl_label} | AI 辅助（模型：{model} | 密钥池：{len(keys)} 个 Key | 黄标连片 ≤{yellow_gap_words}词）"
         else:
             mode_summary = f"{hl_label} | 本地位置估算模式（免 API Key | 黄标连片 ≤{yellow_gap_words}词）"
+        if exclude_blue:
+            mode_summary += " | 排除英文蓝字算词"
         name_desc = (
             f"God's words in {sc_kw}"
             if (naming_mode == "scattered" and sc_kw)
@@ -7244,6 +8331,7 @@ class ScatteredRevisionApp:
                     yellow_gap_words=yellow_gap_words,
                     export_raw_trilingual=export_raw_trilingual,
                     split_up_rv=split_up_rv,
+                    exclude_blue_font=exclude_blue,
                     log_fn=lambda m: self._log(m, target_tab="main"),
                     progress_fn=self._progress,
                 )
@@ -7255,7 +8343,6 @@ class ScatteredRevisionApp:
                 if det_lang and str(det_lang).upper() not in ("AUTO", "XX"):
                     self.log_queue.put(("record_recent_lang", str(det_lang)))
                 det_disp = find_lang_display_name(det_lang, self.languages)
-                skipped_count = int(res.get("skipped_count") or 0)
                 used_local_fallback = bool(res.get("used_local_fallback", False))
                 up_words = res.get("up_words")
                 rv_words = res.get("rv_words")
@@ -7282,13 +8369,10 @@ class ScatteredRevisionApp:
                 elif not effective_enable_ai:
                     extra_notes.append("ℹ️ 标色模式：本地位置估算模式（离线大概位置标色）")
 
-                if skipped_count > 0:
-                    skip_note = (
-                        f"⚠️ 总库匹配提醒：共有 {skipped_count} 行未在总库匹配到原文，已优雅跳过"
-                        "（发译者版与无改点版已自动剔除，完整留底版已红字标注）。"
-                    )
-                    self._log(skip_note, target_tab="main")
-                    extra_notes.append(skip_note)
+                report_alerts, rep_stage_flags = self._format_unmatched_and_neighbor_alerts(res)
+                for alert_ln in report_alerts:
+                    self._log(alert_ln, target_tab="main")
+                    extra_notes.append(alert_ln)
 
                 if dup_cnt > 0 or dup_rep:
                     dup_note = f"🔍 未入库包查重：已从发译者版自动剔除 {dup_cnt} 处重复段落" + (
@@ -7314,8 +8398,7 @@ class ScatteredRevisionApp:
                     stage_flags.append("已自动切换本地估算标色")
                 elif not effective_enable_ai:
                     stage_flags.append("本地估算标色")
-                if skipped_count > 0:
-                    stage_flags.append(f"跳过 {skipped_count} 行未匹配")
+                stage_flags.extend(rep_stage_flags)
                 if dup_cnt > 0:
                     stage_flags.append(f"剔除 {dup_cnt} 处重复")
                 if failed_docs:
@@ -7347,6 +8430,13 @@ class ScatteredRevisionApp:
                 self.log_queue.put(("popup_error", ("执行出错", err_msg)))
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _invoke_step2_pipeline(self, **kwargs):
+        """Compatible wrapper around `pipeline.run_step2_pipeline` forwarding `exclude_blue_font`."""
+        if not callable(run_step2_pipeline):
+            raise RuntimeError("pipeline.run_step2_pipeline 未就绪")
+        kwargs.setdefault("exclude_blue_font", bool(self.sc1_exclude_blue_var.get()))
+        return _call_compatible(run_step2_pipeline, **kwargs)
 
     _on_run_all = _on_run_oneclick
 
@@ -7691,10 +8781,528 @@ class ScatteredRevisionApp:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    # ---- Tab 8 (排版组登记改点) Methods & Runner ----
+
+    @staticmethod
+    def _ts_find_before_after_subfolders(parent_dir: Path) -> tuple[Path | None, Path | None]:
+        """If `parent_dir` contains both `改前` (or `旧`) and `改后` (or `新`) subfolders, return `(before, after)`."""
+        if not parent_dir.is_dir():
+            return None, None
+        try:
+            subdirs = [
+                x
+                for x in sorted(parent_dir.iterdir(), key=lambda p: p.name)
+                if x.is_dir()
+                and not x.name.startswith((".", "~$"))
+                and not any(ig in x.name for ig in ("对比稿", "输出", "结果"))
+                and "output" not in x.name.lower()
+            ]
+        except OSError:
+            return None, None
+
+        sub_before: Path | None = None
+        sub_after: Path | None = None
+        for sd in subdirs:
+            if sd.name == "改前":
+                sub_before = sd
+            elif sd.name == "改后":
+                sub_after = sd
+        if sub_before is None:
+            for sd in subdirs:
+                nm_l = sd.name.lower()
+                if sd != sub_after and ("改前" in sd.name or "旧" in sd.name or "before" in nm_l):
+                    sub_before = sd
+                    break
+        if sub_after is None:
+            for sd in subdirs:
+                nm_l = sd.name.lower()
+                if sd != sub_before and ("改后" in sd.name or "新" in sd.name or "after" in nm_l):
+                    sub_after = sd
+                    break
+
+        if sub_before is not None and sub_after is not None and sub_before != sub_after:
+            return sub_before.resolve(), sub_after.resolve()
+        return None, None
+
+    def _ts_auto_default_output_dir(self, ref_parent: Path | None = None):
+        if self.ts_output_dir_var.get().strip():
+            return
+        base_parent = ref_parent
+        if base_parent is None:
+            b_raw = self.ts_before_dir_var.get().strip()
+            a_raw = self.ts_after_dir_var.get().strip()
+            if b_raw and Path(b_raw).exists():
+                base_parent = Path(b_raw).resolve().parent
+            elif a_raw and Path(a_raw).exists():
+                base_parent = Path(a_raw).resolve().parent
+        if base_parent is not None:
+            self.ts_output_dir_var.set(str(base_parent / "排版组登记改点输出"))
+
+    def _ts_schedule_summary_refresh(self, *_args):
+        if self._closing or not self.root.winfo_exists():
+            return
+        if self._ts_summary_after_id is not None:
+            try:
+                self.root.after_cancel(self._ts_summary_after_id)
+            except Exception:
+                pass
+        self._ts_summary_after_id = self.root.after(100, self._ts_refresh_summary)
+
+    def _ts_set_summary_visual(self, text: str, color: str = "#1d4ed8"):
+        self.ts_summary_var.set(text)
+        if getattr(self, "lbl_ts_summary", None) is not None:
+            try:
+                self.lbl_ts_summary.configure(foreground=color)
+            except Exception:
+                pass
+
+    def _ts_refresh_summary(self):
+        self._ts_summary_after_id = None
+        _ensure_typeset_mod()
+        b_raw = self.ts_before_dir_var.get().strip()
+        a_raw = self.ts_after_dir_var.get().strip()
+        if not b_raw and not a_raw:
+            self._ts_set_summary_visual(
+                "当前尚未选入文件夹  ｜  支持同时拖入「改前 + 改后」文件夹，或直接拖入包含两者的上级总文件夹",
+                "#1d4ed8",
+            )
+            return
+        if b_raw and not Path(b_raw).is_dir():
+            self._ts_set_summary_visual(f"⚠️ 改前文件夹路径不存在：{b_raw}", "#b45309")
+            return
+        if a_raw and not Path(a_raw).is_dir():
+            self._ts_set_summary_visual(f"⚠️ 改后文件夹路径不存在：{a_raw}", "#b45309")
+            return
+        if b_raw and not a_raw:
+            self._ts_set_summary_visual(f"已选改前文件夹（{Path(b_raw).name}）  ｜  请继续拖入或选择「改后文件夹」", "#1d4ed8")
+            return
+        if a_raw and not b_raw:
+            self._ts_set_summary_visual(f"已选改后文件夹（{Path(a_raw).name}）  ｜  请继续拖入或选择「改前文件夹」", "#1d4ed8")
+            return
+
+        bp = Path(b_raw).resolve()
+        ap = Path(a_raw).resolve()
+        if os.path.normcase(str(bp)) == os.path.normcase(str(ap)):
+            self._ts_set_summary_visual("⚠️ 「改前文件夹」与「改后文件夹」不能为同一个目录！", "#b91c1c")
+            return
+
+        if callable(pair_typeset_folders):
+            try:
+                info = pair_typeset_folders(bp, ap)
+                pairs = list(info.get("pairs") or [])
+                unm_b = list(info.get("unmatched_before") or [])
+                unm_a = list(info.get("unmatched_after") or [])
+                rev = bool(info.get("suspected_reversed"))
+
+                sec_preview = ""
+                sec_labels = [
+                    str(it.get("section_label") or "").strip()
+                    for it in pairs
+                    if isinstance(it, dict) and str(it.get("section_label") or "").strip()
+                ]
+                if sec_labels:
+                    shown = "、".join(sec_labels[:8])
+                    if len(sec_labels) > 8:
+                        shown += "…"
+                    sec_preview = f"（章节：{shown}）"
+
+                msg = f"已配对 {len(pairs)} 组改前/改后文档{sec_preview}"
+                if unm_b or unm_a:
+                    msg += f"  ｜  ⚠️ 未配对：改前 {len(unm_b)} 份、改后 {len(unm_a)} 份"
+                if rev:
+                    msg += "  ｜  ⚠️ 疑似「改前/改后」顺序放反（改后文件名含“旧”），建议点击「⇄ 互换改前/改后」！"
+                    self._ts_set_summary_visual(msg, "#b91c1c")
+                elif not pairs or unm_b or unm_a:
+                    self._ts_set_summary_visual(msg, "#b45309")
+                else:
+                    self._ts_set_summary_visual(f"✅ {msg}", "#15803d")
+                return
+            except Exception as ex:
+                self._ts_set_summary_visual(f"⚠️ 配对扫描提示：{_clean_single_line_message(ex)}", "#b45309")
+                return
+
+        b_docs = [x for x in bp.glob("*.docx") if not x.name.startswith(("~$", "."))]
+        a_docs = [x for x in ap.glob("*.docx") if not x.name.startswith(("~$", "."))]
+        a_old = any(x.name.startswith("旧") for x in a_docs) and not any(x.name.startswith("旧") for x in b_docs)
+        if a_old:
+            self._ts_set_summary_visual(
+                f"改前 {len(b_docs)} 份 / 改后 {len(a_docs)} 份 .docx  ｜  ⚠️ 疑似「改前/改后」放反（改后含“旧”前缀），请点击「⇄ 互换改前/改后」！",
+                "#b91c1c",
+            )
+        else:
+            self._ts_set_summary_visual(f"已选入：改前 {len(b_docs)} 份 .docx  ｜  改后 {len(a_docs)} 份 .docx", "#15803d")
+
+    def _ts_browse_smart_or_before(self):
+        d = filedialog.askdirectory(title="选择包含 改前/改后 的上级文件夹，或选择「改前文件夹」")
+        if not d:
+            return
+        self._consume_tab_autoclear("typeset")
+        dp = Path(d).resolve()
+        sub_b, sub_a = self._ts_find_before_after_subfolders(dp)
+        if sub_b is not None and sub_a is not None:
+            self.ts_before_dir_var.set(str(sub_b))
+            self.ts_after_dir_var.set(str(sub_a))
+            self._ts_auto_default_output_dir(ref_parent=dp)
+            self._ts_refresh_summary()
+            self._append_log(f"📥 已从上级目录自动识别【改前】：{sub_b.name} 与【改后】：{sub_a.name}", target_tab="typeset")
+            self.ts_stage_var.set(f"📥 已自动识别改前与改后目录：{dp.name}")
+            return
+
+        nm_l = dp.name.lower()
+        if ("改后" in dp.name or "新" in dp.name or "after" in nm_l) and not ("改前" in dp.name or "旧" in dp.name):
+            self.ts_after_dir_var.set(str(dp))
+            self._append_log(f"📥 已设定【改后文件夹】：{dp}", target_tab="typeset")
+        elif self.ts_before_dir_var.get().strip() and not self.ts_after_dir_var.get().strip():
+            self.ts_after_dir_var.set(str(dp))
+            self._append_log(f"📥 已设定【改后文件夹】：{dp}", target_tab="typeset")
+        else:
+            self.ts_before_dir_var.set(str(dp))
+            self._append_log(f"📥 已设定【改前文件夹】：{dp}", target_tab="typeset")
+        self._ts_auto_default_output_dir(ref_parent=dp.parent)
+        self._ts_refresh_summary()
+
+    def _ts_browse_before_dir(self):
+        d = filedialog.askdirectory(title="选择「改前文件夹」（修改前的旧稿目录）")
+        if d:
+            self._consume_tab_autoclear("typeset")
+            dp = Path(d).resolve()
+            sub_b, sub_a = self._ts_find_before_after_subfolders(dp)
+            if sub_b is not None and sub_a is not None and not list(dp.glob("*.docx")):
+                self.ts_before_dir_var.set(str(sub_b))
+                self.ts_after_dir_var.set(str(sub_a))
+                self._ts_auto_default_output_dir(ref_parent=dp)
+                self._append_log(f"📥 已从上级目录自动识别【改前】与【改后】：{dp}", target_tab="typeset")
+            else:
+                self.ts_before_dir_var.set(str(dp))
+                self._ts_auto_default_output_dir(ref_parent=dp.parent)
+                self._append_log(f"📥 已设定【改前文件夹】：{dp}", target_tab="typeset")
+            self._ts_refresh_summary()
+
+    def _ts_browse_after_dir(self):
+        d = filedialog.askdirectory(title="选择「改后文件夹」（修改后的新稿目录）")
+        if d:
+            self._consume_tab_autoclear("typeset")
+            dp = Path(d).resolve()
+            sub_b, sub_a = self._ts_find_before_after_subfolders(dp)
+            if sub_b is not None and sub_a is not None and not list(dp.glob("*.docx")):
+                self.ts_before_dir_var.set(str(sub_b))
+                self.ts_after_dir_var.set(str(sub_a))
+                self._ts_auto_default_output_dir(ref_parent=dp)
+                self._append_log(f"📥 已从上级目录自动识别【改前】与【改后】：{dp}", target_tab="typeset")
+            else:
+                self.ts_after_dir_var.set(str(dp))
+                self._ts_auto_default_output_dir(ref_parent=dp.parent)
+                self._append_log(f"📥 已设定【改后文件夹】：{dp}", target_tab="typeset")
+            self._ts_refresh_summary()
+
+    def _ts_swap_dirs(self):
+        b_cur = self.ts_before_dir_var.get().strip()
+        a_cur = self.ts_after_dir_var.get().strip()
+        if not b_cur and not a_cur:
+            return
+        self.ts_before_dir_var.set(a_cur)
+        self.ts_after_dir_var.set(b_cur)
+        self._ts_refresh_summary()
+        self._append_log("⇄ 已互换【改前文件夹】与【改后文件夹】。", target_tab="typeset")
+        self.ts_stage_var.set("状态：已互换改前与改后文件夹")
+
+    def _ts_browse_output_dir(self):
+        d = filedialog.askdirectory(title="选择排版组登记改点输出保存目录")
+        if d:
+            self._consume_tab_autoclear("typeset")
+            self.ts_output_dir_var.set(str(Path(d).resolve()))
+
+    def _ts_open_output_dir(self):
+        d = self.ts_output_dir_var.get().strip()
+        p = Path(d).resolve() if d else None
+        if p and p.exists() and p.is_dir():
+            open_path_in_os(p)
+        else:
+            messagebox.showinfo("提示", "请先选择真实存在的输出保存目录（或执行一次提取自动生成目录）。")
+
+    def _on_drop_ts_before_dir(self, paths: list[Path]):
+        if not paths:
+            return
+        if len(paths) >= 2:
+            self._handle_typeset_drop(paths)
+            return
+        p = paths[0].resolve()
+        target = p if p.is_dir() else p.parent
+        if target.is_dir():
+            self._consume_tab_autoclear("typeset")
+            sub_b, sub_a = self._ts_find_before_after_subfolders(target)
+            if sub_b is not None and sub_a is not None and not list(target.glob("*.docx")):
+                self.ts_before_dir_var.set(str(sub_b))
+                self.ts_after_dir_var.set(str(sub_a))
+                self._ts_auto_default_output_dir(ref_parent=target)
+                self._append_log(f"📥 已从上级目录同时识别【改前】与【改后】：{target}", target_tab="typeset")
+            else:
+                self.ts_before_dir_var.set(str(target))
+                self._ts_auto_default_output_dir(ref_parent=target.parent)
+                self._append_log(f"📥 已设定【改前文件夹】：{target}", target_tab="typeset")
+            self._ts_refresh_summary()
+
+    def _on_drop_ts_after_dir(self, paths: list[Path]):
+        if not paths:
+            return
+        if len(paths) >= 2:
+            self._handle_typeset_drop(paths)
+            return
+        p = paths[0].resolve()
+        target = p if p.is_dir() else p.parent
+        if target.is_dir():
+            self._consume_tab_autoclear("typeset")
+            sub_b, sub_a = self._ts_find_before_after_subfolders(target)
+            if sub_b is not None and sub_a is not None and not list(target.glob("*.docx")):
+                self.ts_before_dir_var.set(str(sub_b))
+                self.ts_after_dir_var.set(str(sub_a))
+                self._ts_auto_default_output_dir(ref_parent=target)
+                self._append_log(f"📥 已从上级目录同时识别【改前】与【改后】：{target}", target_tab="typeset")
+            else:
+                self.ts_after_dir_var.set(str(target))
+                self._ts_auto_default_output_dir(ref_parent=target.parent)
+                self._append_log(f"📥 已设定【改后文件夹】：{target}", target_tab="typeset")
+            self._ts_refresh_summary()
+
+    def _on_drop_ts_output_dir(self, paths: list[Path]):
+        if not paths:
+            return
+        p = paths[0].resolve()
+        target = p if p.is_dir() else p.parent
+        if target.is_dir():
+            self._consume_tab_autoclear("typeset")
+            self.ts_output_dir_var.set(str(target))
+            self._append_log(f"📥 已设定【输出保存目录】：{target}", target_tab="typeset")
+
+    def _handle_typeset_drop(self, paths: list[Path]):
+        self._consume_tab_autoclear("typeset")
+        dirs: list[Path] = []
+        seen_d: set[str] = set()
+        for p in paths:
+            try:
+                rp = p.resolve()
+                cand_d = rp if rp.is_dir() else (rp.parent if rp.is_file() else None)
+                if cand_d is not None and cand_d.is_dir():
+                    nk = os.path.normcase(str(cand_d))
+                    if nk not in seen_d:
+                        seen_d.add(nk)
+                        dirs.append(cand_d)
+            except Exception:
+                continue
+
+        if not dirs:
+            messagebox.showinfo("拖拽提示", "请拖入「改前 / 改后」文件夹，或包含两者的上级总文件夹。")
+            return
+
+        applied: list[str] = []
+        for d in dirs:
+            sub_b, sub_a = self._ts_find_before_after_subfolders(d)
+            if sub_b is not None and sub_a is not None:
+                self.ts_before_dir_var.set(str(sub_b))
+                self.ts_after_dir_var.set(str(sub_a))
+                self._ts_auto_default_output_dir(ref_parent=d)
+                applied.append(f"改前={sub_b.name}")
+                applied.append(f"改后={sub_a.name}")
+                self._append_log(
+                    f"📥 已从上级总文件夹《{d.name}》自动载入【改前】：{sub_b} ｜ 【改后】：{sub_a}",
+                    target_tab="typeset",
+                )
+                continue
+
+            nm = d.name
+            nm_l = nm.lower()
+            if "输出" in nm or "output" in nm_l:
+                self.ts_output_dir_var.set(str(d))
+                applied.append(f"输出目录={nm}")
+                self._append_log(f"📥 已设定【输出保存目录】：{d}", target_tab="typeset")
+            elif ("改前" in nm or "旧" in nm or "before" in nm_l) and not ("改后" in nm or "新" in nm):
+                self.ts_before_dir_var.set(str(d))
+                self._ts_auto_default_output_dir(ref_parent=d.parent)
+                applied.append(f"改前={nm}")
+                self._append_log(f"📥 已自动识别并设定【改前文件夹】：{d}", target_tab="typeset")
+            elif ("改后" in nm or "新" in nm or "after" in nm_l) and not ("改前" in nm or "旧" in nm):
+                self.ts_after_dir_var.set(str(d))
+                self._ts_auto_default_output_dir(ref_parent=d.parent)
+                applied.append(f"改后={nm}")
+                self._append_log(f"📥 已自动识别并设定【改后文件夹】：{d}", target_tab="typeset")
+            else:
+                docx_in_d = [x for x in d.glob("*.docx") if not x.name.startswith(("~$", "."))]
+                looks_old = bool(docx_in_d) and any(x.name.startswith("旧") for x in docx_in_d)
+                if looks_old and not self.ts_before_dir_var.get().strip():
+                    self.ts_before_dir_var.set(str(d))
+                    self._ts_auto_default_output_dir(ref_parent=d.parent)
+                    applied.append(f"改前={nm}")
+                    self._append_log(f"📥 已根据“旧”前缀识别并设定【改前文件夹】：{d}", target_tab="typeset")
+                elif not self.ts_before_dir_var.get().strip():
+                    self.ts_before_dir_var.set(str(d))
+                    self._ts_auto_default_output_dir(ref_parent=d.parent)
+                    applied.append(f"改前={nm}")
+                    self._append_log(f"📥 已设定【改前文件夹】：{d}", target_tab="typeset")
+                elif not self.ts_after_dir_var.get().strip():
+                    self.ts_after_dir_var.set(str(d))
+                    self._ts_auto_default_output_dir(ref_parent=d.parent)
+                    applied.append(f"改后={nm}")
+                    self._append_log(f"📥 已设定【改后文件夹】：{d}", target_tab="typeset")
+                else:
+                    self.ts_output_dir_var.set(str(d))
+                    applied.append(f"输出目录={nm}")
+                    self._append_log(f"📥 已设定【输出保存目录】：{d}", target_tab="typeset")
+
+        self._ts_refresh_summary()
+        if applied:
+            self.ts_stage_var.set("📥 拖拽载入成功：" + "  |  ".join(applied))
+
+    def _on_run_typeset_registrar(self):
+        _ensure_typeset_mod()
+        if not callable(run_typeset_registration_pipeline):
+            messagebox.showerror("组件未就绪", "未找到 typeset_registrar.run_typeset_registration_pipeline 模块，请确认程序文件完整。")
+            return
+
+        before_dir = self.ts_before_dir_var.get().strip()
+        after_dir = self.ts_after_dir_var.get().strip()
+        out_dir = self.ts_output_dir_var.get().strip()
+        scheme = self.ts_scheme_var.get().strip() or "scheme1"
+        dt_str = self.ts_date_var.get().strip()
+
+        if not before_dir or not after_dir:
+            messagebox.showwarning("提示", "请先选择或拖入【改前文件夹】与【改后文件夹】（可直接拖入包含两者的上级总文件夹）。")
+            return
+        if not Path(before_dir).is_dir() or not Path(after_dir).is_dir():
+            messagebox.showwarning("提示", "请确保【改前文件夹】与【改后文件夹】均为真实存在的目录。")
+            return
+        if os.path.normcase(str(Path(before_dir).resolve())) == os.path.normcase(str(Path(after_dir).resolve())):
+            messagebox.showwarning("提示", "【改前文件夹】与【改后文件夹】不能是同一个目录！")
+            return
+
+        if callable(pair_typeset_folders):
+            try:
+                pair_chk = pair_typeset_folders(before_dir, after_dir)
+            except Exception as ex:
+                messagebox.showerror("配对检查失败", _format_exception_concise(ex))
+                return
+
+            if bool(pair_chk.get("suspected_reversed")):
+                swap_first = messagebox.askyesno(
+                    "疑似「改前 / 改后」文件夹放反提醒",
+                    "检测到【改后文件夹】中的文档名带有“旧”标识，而【改前文件夹】未带，疑似「改前 / 改后」文件夹顺序放反！\n\n"
+                    "• 点击【是】：先自动互换「改前 / 改后」文件夹，再继续提取登记\n"
+                    "• 点击【否】：保持当前所选顺序，直接继续提取登记",
+                )
+                if swap_first:
+                    self._ts_swap_dirs()
+                    before_dir = self.ts_before_dir_var.get().strip()
+                    after_dir = self.ts_after_dir_var.get().strip()
+                    pair_chk = pair_typeset_folders(before_dir, after_dir)
+
+            if not list(pair_chk.get("pairs") or []):
+                messagebox.showwarning(
+                    "未找到可配对文档",
+                    "在所选【改前文件夹】与【改后文件夹】中未找到可一一配对的 .docx 文档，请检查两个目录内的文件名是否对应。",
+                )
+                return
+
+        if not out_dir:
+            self._ts_auto_default_output_dir(ref_parent=Path(before_dir).resolve().parent)
+            out_dir = self.ts_output_dir_var.get().strip()
+
+        scheme_label = (
+            "方案一：按文档次序登记（仅合并五号字体）"
+            if scheme == "scheme1"
+            else "方案二：重复改点全部合并（字数多的排前面）"
+        )
+        keys = self._get_all_keys_list()
+        model = self._get_model_id()
+        api_mode = self._get_api_mode_code()
+        rot_mode = self._get_rotation_mode_code()
+        enable_ai = bool(keys)
+        pool = ApiKeyPool(keys, rotation_mode=rot_mode) if enable_ai else ""
+        ai_tag = f"AI 辅助栏目识别（{model}，{len(keys)} 个 Key）" if enable_ai else "纯本地多语种栏目识别模式"
+
+        self._set_running(True, final_stage="正在启动排版组登记改点与闭环自检...", tab_key="typeset")
+        self._log("=" * 64, target_tab="typeset")
+        self._log(
+            f"⚡ 启动【排版组登记改点】 ｜ {scheme_label} ｜ {ai_tag}",
+            target_tab="typeset",
+        )
+
+        def worker():
+            try:
+                res = _call_compatible(
+                    run_typeset_registration_pipeline,
+                    before_dir=before_dir,
+                    after_dir=after_dir,
+                    output_dir=out_dir,
+                    scheme=scheme,
+                    date_str=dt_str,
+                    api_key=pool,
+                    model=model,
+                    api_mode=api_mode,
+                    rotation_mode=rot_mode,
+                    enable_ai=bool(keys),
+                    log_fn=lambda m: self._log(m, target_tab="typeset"),
+                    progress_fn=self._progress,
+                )
+                xlsx_p = str(res.get("xlsx_path") or "")
+                comp_files = list(res.get("comparison_files") or [])
+                saved = list(res.get("saved_files") or ([xlsx_p] + comp_files if xlsx_p else comp_files))
+                paired_cnt = int(res.get("paired_count") or 0)
+                changed_cnt = int(res.get("changed_doc_count") or 0)
+                unchanged_docs = [str(x) for x in (res.get("unchanged_docs") or []) if str(x).strip()]
+                reg_rows = int(res.get("registered_rows_count") or 0)
+                wuhao_rows = int(res.get("wuhao_rows_count") or 0)
+                sc_passed = bool(res.get("self_check_passed", True))
+                sc_details = list(res.get("self_check_details") or [])
+
+                if sc_passed:
+                    sc_line = "✅ 自检通过：按登记表替换改前后与改后原稿 100% 完全一致"
+                else:
+                    bad_secs = [
+                        f"{d.get('section', '')}《{d.get('doc_title', '')}》(差异 {d.get('diff_count', '?')} 处)"
+                        for d in sc_details
+                        if isinstance(d, dict) and not d.get("passed", True)
+                    ]
+                    bad_str = "、".join(bad_secs) if bad_secs else "详见运行日志"
+                    sc_line = f"⚠️ 闭环自检提醒：存在未完全一致篇目（{bad_str}），请人工复核"
+
+                unch_note = ""
+                if unchanged_docs:
+                    unch_note = f"（无改点自动跳过对比稿 {len(unchanged_docs)} 篇：{', '.join(unchanged_docs)}）"
+
+                stage_summary = (
+                    f"提取完成！配对 {paired_cnt} 篇、有改点 {changed_cnt} 篇，共登记 {reg_rows} 条（五号字体 {wuhao_rows} 条） ｜ "
+                    + ("自检 100% 通过" if sc_passed else "自检发现差异需复核")
+                )
+                self._log(f"🎉 {stage_summary}", target_tab="typeset")
+                self._log(sc_line, target_tab="typeset")
+
+                comp_block = (
+                    "\n".join(comp_files[:12])
+                    + (f"\n...（其余 {len(comp_files) - 12} 份见对比稿目录）" if len(comp_files) > 12 else "")
+                ) if comp_files else "（本次所有文档均无改点，未生成对比稿）"
+
+                popup_body = (
+                    f"登记方案：{scheme_label}\n"
+                    f"配对文档：{paired_cnt} 篇  ｜  有改点文档：{changed_cnt} 篇{unch_note}\n"
+                    f"登记总条数：{reg_rows} 条（其中「五号字体」区块：{wuhao_rows} 条）\n"
+                    f"{sc_line}\n\n"
+                    f"📊 生成登记表 (.xlsx)：\n{xlsx_p or '（见输出目录）'}\n\n"
+                    f"📝 生成黄底对比稿（共 {len(comp_files)} 份）：\n{comp_block}"
+                )
+                self._tab_needs_autoclear.add("typeset")
+                self.log_queue.put(("done", (True, stage_summary, "typeset")))
+                self.log_queue.put(("popup_info", ("排版组登记改点完成", popup_body)))
+            except Exception as ex:
+                err_msg = _format_exception_concise(ex, keys=keys)
+                self._log(f"❌ 排版组登记改点出错：{err_msg}", target_tab="typeset")
+                self.log_queue.put(("done", (False, f"提取登记出错：{err_msg}", "typeset")))
+                self.log_queue.put(("popup_error", ("排版组登记改点出错", err_msg)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def _on_close(self):
         self._closing = True
         self._save_settings()
-        for aid in (self._poll_after_id, self._timer_after_id, self._upd_after_id):
+        for aid in (self._poll_after_id, self._timer_after_id, self._upd_after_id, self._ts_summary_after_id):
             if aid is not None:
                 try:
                     self.root.after_cancel(aid)
@@ -7725,8 +9333,8 @@ def _run_frozen_self_test() -> int:
     from ai_client import format_friendly_api_error as _ai_friendly_err
     from ai_client import local_align_col3_spans
 
-    if RAW_APP_VERSION != "2.0.2":
-        raise RuntimeError(f"RAW_APP_VERSION expected '2.0.2', got {RAW_APP_VERSION!r}")
+    if RAW_APP_VERSION != "2.0.3":
+        raise RuntimeError(f"RAW_APP_VERSION expected '2.0.3', got {RAW_APP_VERSION!r}")
 
     is_frozen = bool(getattr(sys, "frozen", False))
     if is_frozen and hasattr(sys, "_MEIPASS"):
@@ -7895,9 +9503,30 @@ def _run_frozen_self_test() -> int:
             raise RuntimeError("pipeline.resolve_sc1_input_docx_list missing in self-test")
 
         upd_ver = str(getattr(_upd_test, "APP_VERSION", "")).lstrip("vV")
-        expected_vers = ("2.0.2",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0", "2.0.1", "2.0.2")
+        expected_vers = ("2.0.3",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0", "2.0.1", "2.0.2", "2.0.3")
         if upd_ver not in expected_vers:
             raise RuntimeError(f"updater.APP_VERSION mismatch: {getattr(_upd_test, 'APP_VERSION', None)!r}")
+        if is_frozen or (base_d / "typeset_registrar.py").is_file():
+            import typeset_registrar as _ts_test
+
+            if not callable(getattr(_ts_test, "run_typeset_registration_pipeline", None)):
+                raise RuntimeError("typeset_registrar.run_typeset_registration_pipeline missing in self-test")
+            if _ts_test.classify_section_heading_text("Kapcsolódó énekek") != "相关诗歌":
+                raise RuntimeError("typeset_registrar Hungarian section heading classification self-test failed")
+            _, _, _ts_cands = _ts_test.compute_paragraph_units_and_candidates(
+                "Quote old. (John 14:6)",
+                ["24"] * 10 + ["21"] * 12,
+                "Quote new. (John 14:6)",
+                ["24"] * 10 + ["21"] * 12,
+                is_footnote=False,
+            )
+            if len(_ts_cands) != 1 or _ts_cands[0][:4] != (0, 10, 0, 10) or _ts_cands[0][4] != {"normal"}:
+                raise RuntimeError(f"typeset_registrar font-split self-test failed: {_ts_cands!r}")
+        if is_frozen or (base_d / "recolor_sync.py").is_file():
+            import recolor_sync as _rc_test
+
+            if not callable(getattr(_rc_test, "run_recolor_sync", None)):
+                raise RuntimeError("recolor_sync.run_recolor_sync missing in self-test")
         _ft_test_bytes = docx_xml_utils.synthesize_font_table_xml(_test_doc)
         if b"<w:fonts" not in _ft_test_bytes or b"Myanmar Text" not in _ft_test_bytes:
             raise RuntimeError("docx_xml_utils.synthesize_font_table_xml self-test failed")

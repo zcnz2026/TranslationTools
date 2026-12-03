@@ -17,6 +17,7 @@ from docx_xml_utils import (
     cell_has_substantive_revisions,
     compute_col2_up_rv_words,
     count_msword_en_words,
+    enforce_col2_western_fonts_in_cell,
     find_fuzzy_substring_span,
     format_up_rv_count_tag,
     get_cell_plain_text,
@@ -24,8 +25,10 @@ from docx_xml_utils import (
     is_two_row_chapter_header,
     load_config,
     load_docx_comments_xml,
+    load_docx_styles_xml,
     load_docx_xml,
     make_run,
+    remove_rows_and_prune_empty_tables,
     safe_join_output_file,
     sanitize_filename_part,
     save_docx_xml,
@@ -47,15 +50,14 @@ def is_skipped_row(tr: ET.Element) -> bool:
     return get_cell_plain_text(tcs[2]).strip() == SKIPPED_ROW_MARKER
 
 
-def remove_skipped_rows_in_body(body: ET.Element) -> int:
-    """Remove all skipped rows (`【未在总库匹配到原文，已跳过】` in Col 3) from tables in `body`."""
-    removed_rows = 0
-    for tbl in body.findall("w:tbl", NS):
-        for tr in list(tbl.findall("w:tr", NS)):
-            if is_skipped_row(tr):
-                tbl.remove(tr)
-                removed_rows += 1
-    return removed_rows
+def remove_skipped_rows_in_body(body: ET.Element, keep_first_title_row: bool = False) -> int:
+    """Remove all skipped rows (`【未在总库匹配到原文，已跳过】` in Col 3) and prune emptied tables + orphan titles."""
+    rem_rows, _ = remove_rows_and_prune_empty_tables(
+        body,
+        remove_skipped_marker_rows=True,
+        keep_first_title_row=keep_first_title_row,
+    )
+    return rem_rows
 
 
 def normalize_rv_highlights_in_col2(tc2: ET.Element, target_rv_color: str = "cyan"):
@@ -535,6 +537,7 @@ def split_translator_docx_into_up_and_rv(
     date_yyyymmdd: str,
     keep_first_title_row: bool = False,
     balance_columns: bool = True,
+    exclude_blue_font: bool = False,
 ) -> list[dict]:
     """
     Split a rendered translator `.docx` in-place into up to two side-by-side documents in the same directory:
@@ -557,6 +560,7 @@ def split_translator_docx_into_up_and_rv(
 
     orig_root, _, ns_pairs = load_docx_xml(src_p)
     orig_cmts = load_docx_comments_xml(src_p)
+    orig_styles = load_docx_styles_xml(src_p)
     out_dir = src_p.parent
 
     clean_lang = sanitize_filename_part((lang_code or "XX").strip().upper(), fallback="XX", max_len=16)
@@ -575,7 +579,7 @@ def split_translator_docx_into_up_and_rv(
         b_body = b_root.find("w:body", NS)
         if b_body is None:
             continue
-        remove_skipped_rows_in_body(b_body)
+        remove_skipped_rows_in_body(b_body, keep_first_title_row=keep_first_title_row)
         kept_rows = filter_body_by_change_bucket(
             b_body,
             target_bucket=bucket,
@@ -586,10 +590,17 @@ def split_translator_docx_into_up_and_rv(
         if kept_rows <= 0:
             continue
 
-        u_w, r_w = compute_col2_up_rv_words(b_root, up_color=col2_up, rv_color=col2_rv)
+        u_w, r_w = compute_col2_up_rv_words(
+            b_root,
+            up_color=col2_up,
+            rv_color=col2_rv,
+            exclude_blue_font=bool(exclude_blue_font),
+            styles_root=orig_styles,
+        )
+        raw_u, raw_r = compute_col2_up_rv_words(b_root, up_color=col2_up, rv_color=col2_rv)
         if balance_columns:
             balance_trilingual_table_widths(b_root)
-        update_top_highlight_instruction_lines(b_root, has_up=(u_w > 0), has_rv=(r_w > 0))
+        update_top_highlight_instruction_lines(b_root, has_up=(raw_u > 0 or u_w > 0), has_rv=(raw_r > 0 or r_w > 0))
 
         count_tag = format_up_rv_count_tag(u_w, r_w)
         if count_tag:
@@ -626,8 +637,20 @@ def split_translator_docx_into_up_and_rv(
     return outputs
 
 
-def compute_final_col2_word_counts(root: ET.Element, up_color: str, rv_color: str):
-    return compute_col2_up_rv_words(root, up_color=up_color, rv_color=rv_color)
+def compute_final_col2_word_counts(
+    root: ET.Element,
+    up_color: str,
+    rv_color: str,
+    exclude_blue_font: bool = False,
+    styles_root: ET.Element = None,
+):
+    return compute_col2_up_rv_words(
+        root,
+        up_color=up_color,
+        rv_color=rv_color,
+        exclude_blue_font=bool(exclude_blue_font),
+        styles_root=styles_root,
+    )
 
 
 def main():
@@ -645,6 +668,7 @@ def main():
     parser.add_argument("--no-col1-highlights", action="store_true", help="Skip Col 1 Chinese yellow/cyan highlights (highlight Col 2 & Col 3 only)")
     parser.add_argument("--no-balance-columns", action="store_true", help="Disable automatic adaptive 3-column width balancing")
     parser.add_argument("--no-header-lines", action="store_true", help="Disable automatic top Blue/Yellow highlight instruction lines")
+    parser.add_argument("--exclude-blue-font", action="store_true", help="Exclude Col 2 blue-font words & attached punctuation from word counts")
     args = parser.parse_args()
 
     cfg = load_config()
@@ -662,9 +686,10 @@ def main():
 
     draft_path = Path(tasks_data["draft_docx"])
     root, _, ns_pairs = load_docx_xml(draft_path)
+    draft_styles = load_docx_styles_xml(draft_path)
     body = root.find("w:body", NS)
 
-    # 1. Accept any unaccepted Col 1 Chinese track changes (3-col mode); normalize/accept RV highlights
+    # 1. Accept any unaccepted Col 1 Chinese track changes (3-col mode), enforce Col 2 Western fonts, & normalize/accept RV highlights
     accept_rv = cfg.get("accept_col2_rv_revisions", False)
     for tbl in body.findall("w:tbl", NS):
         for tr in tbl.findall("w:tr", NS):
@@ -673,6 +698,8 @@ def main():
             if tcs and not is_2col_tr:
                 accept_all_revisions_in_cell(tcs[0])
                 strip_all_highlights_in_cell(tcs[0])
+                if len(tcs) >= 2:
+                    enforce_col2_western_fonts_in_cell(tcs[1], styles_root=draft_styles)
             if not use_hl:
                 for tc_c in tcs:
                     strip_all_highlights_in_cell(tc_c)
@@ -774,9 +801,10 @@ def main():
         for sid, tstr, oen in unmatched:
             print(f"  - {sid}: target={tstr!r} (from old_en={oen!r})")
 
-    # 2.5 Skipped-row removal + row-level & table-level filtering for translator / unchanged-only outputs
+    # 2.5 Unconditionally remove any unmatched/skipped rows (and emptied tables + orphan titles) across ALL outputs
+    rem_skip = remove_skipped_rows_in_body(body, keep_first_title_row=bool(args.keep_first_title_row))
+
     if args.only_unchanged_tables:
-        rem_skip = remove_skipped_rows_in_body(body)
         kept_cnt, removed_cnt = filter_tables_in_body(
             body,
             col2_up,
@@ -787,7 +815,6 @@ def main():
         )
         print(f"Kept {kept_cnt} unchanged tables (removed {removed_cnt} changed/empty tables, {rem_skip} skipped rows).")
     elif args.remove_unchanged_tables:
-        rem_skip = remove_skipped_rows_in_body(body)
         kept_cnt, removed_cnt = filter_tables_in_body(
             body,
             col2_up,
@@ -799,7 +826,18 @@ def main():
         print(f"Kept {kept_cnt} changed tables (removed {removed_cnt} unchanged/empty tables, {rem_skip} skipped rows).")
 
     # 3. Compute exact UP & RV English word counts from Col 2 (punctuation & skipped rows excluded)
-    up_words, rv_words = (compute_final_col2_word_counts(root, col2_up, col2_rv) if use_hl else (0, 0))
+    if use_hl:
+        up_words, rv_words = compute_final_col2_word_counts(
+            root,
+            col2_up,
+            col2_rv,
+            exclude_blue_font=bool(args.exclude_blue_font),
+            styles_root=draft_styles,
+        )
+        raw_up_w, raw_rv_w = compute_final_col2_word_counts(root, col2_up, col2_rv)
+    else:
+        up_words, rv_words = 0, 0
+        raw_up_w, raw_rv_w = 0, 0
 
     # 3.5 Adaptive trilingual 3-column width balancing & top highlight instruction lines
     if not args.no_balance_columns:
@@ -813,7 +851,11 @@ def main():
                     for hl_el in list(rpr_top.findall(f"{W}highlight")):
                         rpr_top.remove(hl_el)
     elif not args.no_header_lines:
-        update_top_highlight_instruction_lines(root, has_up=(up_words > 0), has_rv=(rv_words > 0))
+        update_top_highlight_instruction_lines(
+            root,
+            has_up=(raw_up_w > 0 or up_words > 0),
+            has_rv=(raw_rv_w > 0 or rv_words > 0),
+        )
     else:
         header_paras = cfg.get("header_paragraphs", [])
         if header_paras:

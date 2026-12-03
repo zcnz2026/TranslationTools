@@ -872,14 +872,19 @@ def _finalize_col3_rpr(rPr: ET.Element, fallback_mark_rPr: ET.Element = None) ->
             f"{W}cs": "Georgia",
         }))
     else:
-        asc = rf.attrib.get(f"{W}ascii")
-        hansi = rf.attrib.get(f"{W}hAnsi")
+        asc = (rf.attrib.get(f"{W}ascii") or "").strip()
+        hansi = (rf.attrib.get(f"{W}hAnsi") or "").strip()
         if asc and not hansi:
             rf.set(f"{W}hAnsi", asc)
             rf.attrib.pop(f"{W}hAnsiTheme", None)
         elif hansi and not asc:
             rf.set(f"{W}ascii", hansi)
             rf.attrib.pop(f"{W}asciiTheme", None)
+        elif not asc and not hansi:
+            rf.set(f"{W}ascii", "Georgia")
+            rf.set(f"{W}hAnsi", "Georgia")
+            rf.attrib.pop(f"{W}asciiTheme", None)
+            rf.attrib.pop(f"{W}hAnsiTheme", None)
 
     sz_el = rPr.find(f"{W}sz")
     szcs_el = rPr.find(f"{W}szCs")
@@ -3005,19 +3010,347 @@ _COL2_STRIP_INLINE_RPR_TAGS = (
     "rStyle", "rPrChange", "strike", "dstrike", "vertAlign",
 )
 
+_CJK_FONT_NAMES_LOWER = frozenset({
+    "宋体", "simsun", "nsimsun", "新宋体", "simsun-extb",
+    "微软雅黑", "microsoft yahei", "microsoft yahei ui", "microsoft jhenghei",
+    "等线", "dengxian", "dengxian light",
+    "黑体", "simhei",
+    "楷体", "kaiti", "楷体_gb2312", "kaiti_gb2312", "simkai", "dfkai-sb",
+    "仿宋", "fangsong", "仿宋_gb2312", "fangsong_gb2312",
+    "华文宋体", "stsong", "华文中宋", "stzhongsong", "华文楷体", "stkaiti",
+    "华文仿宋", "stfangsong", "华文细黑", "stxihei", "华文黑体", "stheiti",
+    "苹方", "pingfang sc", "pingfang tc", "pingfang hk",
+    "mingliu", "pmingliu", "mingliu-extb", "pmingliu-extb",
+    "malgun gothic", "맑은 고딕", "batang", "gulim", "dotum",
+    "ms mincho", "ms pmincho", "ms gothic", "ms pgothic", "yu mincho", "yu gothic", "meiryo",
+})
 
-def get_clean_col2_base_rpr(tc: ET.Element, fallback_tc: ET.Element = None) -> ET.Element:
+_CJK_FONT_CHAR_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
+
+
+def is_cjk_font_name(font_name: str) -> bool:
+    """Return True if `font_name` is empty, 'auto', a theme placeholder, or an East Asian (CJK) font."""
+    f = (font_name or "").strip()
+    if not f:
+        return True
+    low = f.lower()
+    if low in ("auto", "none", "minorhansi", "minoreastasia", "minorbidi", "majorhansi", "majoreastasia", "majorbidi"):
+        return True
+    if low in _CJK_FONT_NAMES_LOWER:
+        return True
+    if _CJK_FONT_CHAR_RE.search(f):
+        return True
+    if low.startswith(("simsun", "nsimsun", "dengxian", "microsoft yahei", "pingfang", "mingliu", "pmingliu")):
+        return True
+    return False
+
+
+def _extract_non_cjk_western_from_rfonts(rf_el: ET.Element) -> str:
+    if rf_el is None:
+        return ""
+    for attr_name in ("ascii", "hAnsi"):
+        val = (rf_el.attrib.get(f"{W}{attr_name}") or "").strip()
+        if val and not is_cjk_font_name(val):
+            return val
+    return ""
+
+
+def resolve_col2_western_font(
+    tc: ET.Element,
+    styles_root: ET.Element = None,
+    fallback_tc: ET.Element = None,
+    default_font: str = "Georgia",
+) -> str:
+    """
+    Resolve the true Western font family for Column 2 English following strict inheritance:
+      1. Direct run `<w:rPr>/<w:rFonts>` (`w:ascii` / `w:hAnsi`) & run `rStyle` chain in `tc` (weighted by text length)
+      2. Paragraph `<w:pPr>/<w:rPr>/<w:rFonts>` & paragraph `pStyle` chain in `styles_root`
+      3. Document `styles_root` default paragraph style (`Normal`) & `docDefaults`
+      4. `fallback_tc` (e.g. library Col 2 English cell) non-CJK Western font
+      5. Standard software default `'Georgia'` whenever unresolved or resolved to a CJK font (`宋体`/`SimSun`/`等线`/`微软雅黑`/etc.)
+    """
+    styles_info = _parse_styles_info(styles_root) if styles_root is not None else None
+
+    def _font_from_style_chain(chain: list) -> str:
+        cand = ""
+        for st_el in chain:
+            st_rf = st_el.find(f"./{W}rPr/{W}rFonts")
+            f_val = _extract_non_cjk_western_from_rfonts(st_rf)
+            if f_val:
+                cand = f_val
+        return cand
+
+    if tc is not None:
+        # 1. Dominant run rFonts / rStyle in tc (including inside ins/del)
+        font_weights: dict = {}
+        for r in tc.findall(".//w:r", NS):
+            txt = "".join((t.text or "") for t in r.findall("w:t", NS)) + "".join(
+                (dt.text or "") for dt in r.findall("w:delText", NS)
+            )
+            w_len = max(1, len(txt.strip())) if txt.strip() else 0
+            if w_len == 0 and font_weights:
+                continue
+            rPr = r.find("w:rPr", NS)
+            if rPr is None:
+                continue
+            f_direct = _extract_non_cjk_western_from_rfonts(rPr.find("w:rFonts", NS))
+            if not f_direct and styles_info is not None:
+                rs_el = rPr.find("w:rStyle", NS)
+                if rs_el is not None:
+                    rs_id = (rs_el.attrib.get(f"{W}val") or "").strip()
+                    f_direct = _font_from_style_chain(_get_style_chain(rs_id, styles_info.get("c_styles", {})))
+            if f_direct:
+                font_weights[f_direct] = font_weights.get(f_direct, 0) + max(1, w_len)
+        if font_weights:
+            return max(font_weights.items(), key=lambda kv: kv[1])[0]
+
+        # 2. Paragraph pPr/rPr/rFonts & pStyle chain in tc
+        for p in tc.findall("w:p", NS):
+            pPr = p.find("w:pPr", NS)
+            if pPr is None:
+                continue
+            f_p_mark = _extract_non_cjk_western_from_rfonts(pPr.find("./w:rPr/w:rFonts", NS))
+            if f_p_mark:
+                return f_p_mark
+            if styles_info is not None:
+                ps_el = pPr.find("w:pStyle", NS)
+                if ps_el is not None:
+                    ps_id = (ps_el.attrib.get(f"{W}val") or "").strip()
+                    f_ps = _font_from_style_chain(_get_style_chain(ps_id, styles_info.get("p_styles", {})))
+                    if f_ps:
+                        return f_ps
+
+    # 3. styles.xml default paragraph style (Normal) & docDefaults
+    if styles_info is not None:
+        def_pid = styles_info.get("default_p_id")
+        if def_pid:
+            f_def_p = _font_from_style_chain(_get_style_chain(def_pid, styles_info.get("p_styles", {})))
+            if f_def_p:
+                return f_def_p
+        doc_rPr = styles_info.get("doc_rPr")
+        if doc_rPr is not None:
+            f_doc = _extract_non_cjk_western_from_rfonts(doc_rPr.find(f"{W}rFonts"))
+            if f_doc:
+                return f_doc
+
+    # 4. Optional fallback English cell (never CJK!)
+    if fallback_tc is not None and fallback_tc is not tc:
+        fb_font = resolve_col2_western_font(fallback_tc, styles_root=None, fallback_tc=None, default_font="")
+        if fb_font and not is_cjk_font_name(fb_font):
+            return fb_font
+
+    return default_font or "Georgia"
+
+
+def resolve_col2_half_pt_sz(
+    tc: ET.Element,
+    styles_root: ET.Element = None,
+    fallback_tc: ET.Element = None,
+    default_sz: str = "24",
+) -> str:
+    """Resolve effective half-point font size (`w:sz/@w:val`) for Column 2 from run -> pPr -> styles -> fallback -> '24'."""
+    styles_info = _parse_styles_info(styles_root) if styles_root is not None else None
+
+    def _sz_from_rpr(rpr_el: ET.Element) -> str:
+        if rpr_el is None:
+            return ""
+        for tname in ("sz", "szCs"):
+            el = rpr_el.find(f"{W}{tname}")
+            if el is not None:
+                v = (el.attrib.get(f"{W}val") or "").strip()
+                if v.isdigit() and 10 <= int(v) <= 96:
+                    return v
+        return ""
+
+    if tc is not None:
+        sz_weights: dict = {}
+        for r in tc.findall(".//w:r", NS):
+            txt = "".join((t.text or "") for t in r.findall("w:t", NS)).strip()
+            rPr = r.find("w:rPr", NS)
+            sv = _sz_from_rpr(rPr)
+            if sv:
+                sz_weights[sv] = sz_weights.get(sv, 0) + max(1, len(txt))
+        if sz_weights:
+            return max(sz_weights.items(), key=lambda kv: kv[1])[0]
+
+        for p in tc.findall("w:p", NS):
+            pPr = p.find("w:pPr", NS)
+            if pPr is None:
+                continue
+            sv = _sz_from_rpr(pPr.find(f"{W}rPr"))
+            if sv:
+                return sv
+            if styles_info is not None:
+                ps_el = pPr.find(f"{W}pStyle")
+                if ps_el is not None:
+                    ps_id = (ps_el.attrib.get(f"{W}val") or "").strip()
+                    for st_el in reversed(_get_style_chain(ps_id, styles_info.get("p_styles", {}))):
+                        sv = _sz_from_rpr(st_el.find(f"{W}rPr"))
+                        if sv:
+                            return sv
+
+    if styles_info is not None:
+        def_pid = styles_info.get("default_p_id")
+        if def_pid:
+            for st_el in reversed(_get_style_chain(def_pid, styles_info.get("p_styles", {}))):
+                sv = _sz_from_rpr(st_el.find(f"{W}rPr"))
+                if sv:
+                    return sv
+        sv_doc = _sz_from_rpr(styles_info.get("doc_rPr"))
+        if sv_doc:
+            return sv_doc
+
+    if fallback_tc is not None and fallback_tc is not tc:
+        sv_fb = resolve_col2_half_pt_sz(fallback_tc, styles_root=None, fallback_tc=None, default_sz="")
+        if sv_fb:
+            return sv_fb
+
+    return default_sz or "24"
+
+
+def ensure_western_rfonts_on_rpr(
+    rPr: ET.Element,
+    western_font: str = "Georgia",
+    set_cs: bool = True,
+) -> ET.Element:
+    """
+    Guarantee `rPr` has explicit `<w:rFonts w:ascii="..." w:hAnsi="..."/>` with a genuine non-CJK
+    Western font (`western_font`, fallback `'Georgia'`) and strip `asciiTheme`/`hAnsiTheme` so Word
+    NEVER falls back to rendering English in SimSun (`宋体`) / DengXian / YaHei.
+    """
+    if rPr is None:
+        rPr = ET.Element(f"{W}rPr")
+    eff_font = western_font if (western_font and not is_cjk_font_name(western_font)) else "Georgia"
+    rf = rPr.find(f"{W}rFonts")
+    if rf is None:
+        rf = ET.Element(f"{W}rFonts")
+        insert_rpr_child_ordered(rPr, rf)
+
+    cur_asc = (rf.attrib.get(f"{W}ascii") or "").strip()
+    cur_hansi = (rf.attrib.get(f"{W}hAnsi") or "").strip()
+    if not cur_asc or is_cjk_font_name(cur_asc):
+        rf.set(f"{W}ascii", eff_font)
+    if not cur_hansi or is_cjk_font_name(cur_hansi):
+        rf.set(f"{W}hAnsi", rf.attrib.get(f"{W}ascii", eff_font))
+
+    rf.attrib.pop(f"{W}asciiTheme", None)
+    rf.attrib.pop(f"{W}hAnsiTheme", None)
+    rf.attrib.pop(f"{W}hint", None)
+
+    if set_cs:
+        cur_cs = (rf.attrib.get(f"{W}cs") or "").strip()
+        if not cur_cs or is_cjk_font_name(cur_cs):
+            rf.set(f"{W}cs", rf.attrib.get(f"{W}ascii", eff_font))
+        rf.attrib.pop(f"{W}cstheme", None)
+
+    if rf.attrib.get(f"{W}eastAsia"):
+        rf.attrib.pop(f"{W}eastAsiaTheme", None)
+    return rPr
+
+
+def enforce_col2_western_fonts_in_cell(
+    tc2: ET.Element,
+    styles_root: ET.Element = None,
+    fallback_tc: ET.Element = None,
+    default_font: str = "Georgia",
+) -> str:
+    """
+    Ensure every `<w:r>` (normal text, `<w:ins>`, `<w:del>`) and paragraph mark `<w:pPr>/<w:rPr>`
+    inside Column 2 English cell `tc2` explicitly carries a valid non-CJK Western font (`w:ascii` & `w:hAnsi`).
+    Preserves all track changes, colors (blue/red), bold/italic, highlights, shading, and comments 100% intact.
+    Returns the resolved `western_font` name.
+    """
+    if tc2 is None:
+        return default_font or "Georgia"
+    western_font = resolve_col2_western_font(
+        tc2, styles_root=styles_root, fallback_tc=fallback_tc, default_font=default_font
+    )
+    eff_sz = resolve_col2_half_pt_sz(
+        tc2, styles_root=styles_root, fallback_tc=fallback_tc, default_sz="24"
+    )
+    styles_info = _parse_styles_info(styles_root) if styles_root is not None else None
+
+    for p in tc2.findall("w:p", NS):
+        pPr = p.find("w:pPr", NS)
+        if pPr is not None:
+            p_rPr = pPr.find("w:rPr", NS)
+            if p_rPr is not None:
+                ensure_western_rfonts_on_rpr(p_rPr, western_font=western_font)
+
+        for r in p.findall(".//w:r", NS):
+            has_txt = (
+                r.find("w:t", NS) is not None
+                or r.find("w:delText", NS) is not None
+                or r.find("w:tab", NS) is not None
+                or r.find("w:br", NS) is not None
+            )
+            if not has_txt:
+                continue
+            rPr = r.find("w:rPr", NS)
+            if rPr is None:
+                rPr = ET.Element(f"{W}rPr")
+                r.insert(0, rPr)
+
+            # Resolve character style font/color if run relied on rStyle without inline color/font
+            if styles_info is not None:
+                rs_el = rPr.find("w:rStyle", NS)
+                if rs_el is not None:
+                    rs_id = (rs_el.attrib.get(f"{W}val") or "").strip()
+                    for cst in _get_style_chain(rs_id, styles_info.get("c_styles", {})):
+                        cst_rpr = cst.find(f"{W}rPr")
+                        if cst_rpr is None:
+                            continue
+                        if rPr.find("w:rFonts", NS) is None:
+                            cst_rf = cst_rpr.find(f"{W}rFonts")
+                            if cst_rf is not None:
+                                insert_rpr_child_ordered(rPr, copy.deepcopy(cst_rf))
+                        if rPr.find("w:color", NS) is None:
+                            cst_col = cst_rpr.find(f"{W}color")
+                            if cst_col is not None:
+                                insert_rpr_child_ordered(rPr, copy.deepcopy(cst_col))
+
+            ensure_western_rfonts_on_rpr(rPr, western_font=western_font)
+            if rPr.find("w:sz", NS) is None and eff_sz:
+                insert_rpr_child_ordered(rPr, ET.Element(f"{W}sz", {f"{W}val": eff_sz}))
+            if rPr.find("w:szCs", NS) is None and eff_sz:
+                sz_cur = rPr.find("w:sz", NS)
+                sz_val = (sz_cur.attrib.get(f"{W}val") if sz_cur is not None else None) or eff_sz
+                insert_rpr_child_ordered(rPr, ET.Element(f"{W}szCs", {f"{W}val": sz_val}))
+
+    return western_font
+
+
+def get_clean_col2_base_rpr(
+    tc: ET.Element,
+    fallback_tc: ET.Element = None,
+    styles_root: ET.Element = None,
+    default_western_font: str = "Georgia",
+) -> ET.Element:
     """
     Build paragraph/cell base <w:rPr> for Col 2 English with ALL inline emphasis/color/shading tags stripped
-    so default run style is clean black unbolded unitalicized Georgia (never bleeding run 0's blue/bold!).
+    so default run style is clean black unbolded unitalicized Western font (preserving original Western font
+    or falling back to Georgia; NEVER inheriting CJK SimSun/宋体 onto `w:ascii`/`w:hAnsi`).
     """
+    western_font = resolve_col2_western_font(
+        tc, styles_root=styles_root, fallback_tc=fallback_tc, default_font=default_western_font
+    )
+    eff_sz = resolve_col2_half_pt_sz(
+        tc, styles_root=styles_root, fallback_tc=fallback_tc, default_sz="24"
+    )
     cp = get_first_run_rpr(tc, fallback_tc=fallback_tc)
     for tag_name in _COL2_STRIP_INLINE_RPR_TAGS:
         remove_rpr_child(cp, tag_name)
+    ensure_western_rfonts_on_rpr(cp, western_font=western_font)
+    if cp.find("w:sz", NS) is None and eff_sz:
+        insert_rpr_child_ordered(cp, ET.Element(f"{W}sz", {f"{W}val": eff_sz}))
+    if cp.find("w:szCs", NS) is None and eff_sz:
+        sz_cur = cp.find("w:sz", NS)
+        sz_v = (sz_cur.attrib.get(f"{W}val") if sz_cur is not None else None) or eff_sz
+        insert_rpr_child_ordered(cp, ET.Element(f"{W}szCs", {f"{W}val": sz_v}))
     return cp
 
 
-def clean_col2_ppr(pPr: ET.Element) -> ET.Element:
+def clean_col2_ppr(pPr: ET.Element, western_font: str = "") -> ET.Element:
     """Clone a Col 2 <w:pPr> stripping paragraph shading, pPrChange, and inline color/bold on paragraph-mark <w:rPr>."""
     if pPr is None:
         return None
@@ -3028,6 +3361,8 @@ def clean_col2_ppr(pPr: ET.Element) -> ET.Element:
     if p_rPr is not None:
         for tag_name in _COL2_STRIP_INLINE_RPR_TAGS:
             remove_rpr_child(p_rPr, tag_name)
+        if western_font:
+            ensure_western_rfonts_on_rpr(p_rPr, western_font=western_font)
     return cp
 
 
@@ -5130,8 +5465,86 @@ _WORD_COUNT_SKIP_TAGS = frozenset({
     "del", "moveFrom", "rPrChange", "pPrChange", "tblPrChange", "trPrChange", "tcPrChange"
 })
 
+_KNOWN_BLUE_FONT_HEXES = frozenset({
+    "0000FF", "0000CC", "0000EE", "000080", "00008B", "0000CD",
+    "0070C0", "0563C1", "2F5597", "4472C4", "0432FF", "0066CC",
+    "1155CC", "1F4E79", "2E75B6", "5B9BD5", "002060", "3366FF",
+    "BLUE", "DARKBLUE", "MEDIUMBLUE", "ROYALBLUE",
+})
+_BLUE_LEFT_ATTACH_PUNCT = frozenset('"\'“”‘’«»「」『』([{（【—–-')
+_BLUE_RIGHT_ATTACH_PUNCT = frozenset('.,?!;:，。？！；：、"\'”’»)]}）】」』…—–-')
 
-def compute_col2_up_rv_words(root: ET.Element, up_color: str = "yellow", rv_color: str = "cyan") -> tuple[int, int]:
+
+def is_blue_color_hex(color_val: str = None) -> bool:
+    """
+    Return True if `<w:color w:val="..."/>` represents a blue font color in Column 2 English
+    (e.g. `0000FF`, `0070C0`, `0563C1`, `2F5597`, `4472C4`, `0432FF`, or RGB dominant blue).
+    """
+    if not color_val:
+        return False
+    c = color_val.strip().lstrip("#").upper()
+    if not c or c in ("AUTO", "000000", "BLACK", "FFFFFF", "WHITE", "NONE"):
+        return False
+    if c in _KNOWN_BLUE_FONT_HEXES:
+        return True
+    if len(c) == 6 and all(ch in "0123456789ABCDEF" for ch in c):
+        r = int(c[0:2], 16)
+        g = int(c[2:4], 16)
+        b = int(c[4:6], 16)
+        if b >= 140 and b > r * 1.35 and b > g * 1.15:
+            return True
+    return False
+
+
+def _mask_blue_chars_and_adjacent_punct(chars: list[str], blue_flags: list[bool]) -> list[bool]:
+    """
+    Character-level mask expanding every contiguous blue-font span `[start, end)` to include:
+      - Tightly attached opening quotes/brackets/dashes on the left (without eating preceding black word's `:`);
+      - Tightly attached punctuation/closing quotes/brackets on the right (even if those punctuation marks are black).
+    """
+    n = len(chars)
+    masked = list(blue_flags)
+    i = 0
+    while i < n:
+        if not blue_flags[i]:
+            i += 1
+            continue
+        start = i
+        end = i + 1
+        while end < n and blue_flags[end]:
+            end += 1
+
+        # Only expand around spans that contain at least one non-whitespace character
+        if any(not chars[k].isspace() for k in range(start, end)):
+            # Trim leading/trailing whitespace inside the blue run before checking attached punctuation
+            eff_s = start
+            while eff_s < end and chars[eff_s].isspace():
+                eff_s += 1
+            eff_e = end
+            while eff_e > eff_s and chars[eff_e - 1].isspace():
+                eff_e -= 1
+
+            l_idx = eff_s
+            while l_idx > 0 and chars[l_idx - 1] in _BLUE_LEFT_ATTACH_PUNCT:
+                masked[l_idx - 1] = True
+                l_idx -= 1
+
+            r_idx = eff_e
+            while r_idx < n and chars[r_idx] in _BLUE_RIGHT_ATTACH_PUNCT:
+                masked[r_idx] = True
+                r_idx += 1
+
+        i = end
+    return masked
+
+
+def compute_col2_up_rv_words(
+    root: ET.Element,
+    up_color: str = "yellow",
+    rv_color: str = "cyan",
+    exclude_blue_font: bool = False,
+    styles_root: ET.Element = None,
+) -> tuple[int, int]:
     """
     Count UP & RV units across all tables in `root`:
       - Standard 3-column tables (`[中文 | 英文 | 外文]`): counts English words in Column 2 (`tcs[1]`),
@@ -5139,14 +5552,63 @@ def compute_col2_up_rv_words(root: ET.Element, up_color: str = "yellow", rv_colo
       - Korean 2-column tables (`[中文 | 韩文]`): counts Chinese characters/words in Column 1 (`tcs[0]`),
         skipping rows marked `SKIPPED_ROW_MARKER` in Column 2 (`tcs[1]`).
       - Deleted track-change runs (`<w:del>`) and pure `(s)`/`(pl)` tags are strictly excluded.
+      - When `exclude_blue_font=True`, delegates to `word_counter.count_col2_words_with_options` when loaded
+        (or identical local character-level blue-font + adjacent-punctuation mask) so blue scripture/quote words
+        and their tightly attached quotes/punctuation are excluded from word counts.
     """
+    if exclude_blue_font:
+        import sys as _sys
+        wc_mod = _sys.modules.get("word_counter")
+        if wc_mod is not None:
+            wc_fn = getattr(wc_mod, "count_col2_words_with_options", None)
+            if callable(wc_fn):
+                try:
+                    res = wc_fn(
+                        root,
+                        styles_root=styles_root,
+                        exclude_blue_font=True,
+                        up_color=up_color,
+                        rv_color=rv_color,
+                    )
+                    if isinstance(res, dict) and "up_words" in res and "rv_words" in res:
+                        return int(res["up_words"]), int(res["rv_words"])
+                except TypeError:
+                    res = wc_fn(root, styles_root=styles_root, exclude_blue_font=True)
+                    if isinstance(res, dict) and "up_words" in res and "rv_words" in res:
+                        return int(res["up_words"]), int(res["rv_words"])
+                except Exception:
+                    pass
+
     rv_vals = {rv_color} | RV_HIGHLIGHT_ALIASES
+    styles_info = _parse_styles_info(styles_root) if (exclude_blue_font and styles_root is not None) else None
     up_en_chunks: list[str] = []
     rv_en_chunks: list[str] = []
     up_cn_chunks: list[str] = []
     rv_cn_chunks: list[str] = []
 
-    def _walk_runs(node: ET.Element, u_buf: list[str], r_buf: list[str]) -> None:
+    def _is_run_blue(r_el: ET.Element, p_style_blue: bool = False) -> bool:
+        if not exclude_blue_font:
+            return False
+        rPr = r_el.find("w:rPr", NS)
+        if rPr is not None:
+            col_el = rPr.find("w:color", NS)
+            if col_el is not None:
+                cval = (col_el.attrib.get(f"{W}val") or "").strip()
+                if cval:
+                    return is_blue_color_hex(cval)
+            if styles_info is not None:
+                rs_el = rPr.find("w:rStyle", NS)
+                if rs_el is not None:
+                    rs_id = (rs_el.attrib.get(f"{W}val") or "").strip()
+                    for cst in reversed(_get_style_chain(rs_id, styles_info.get("c_styles", {}))):
+                        c_col = cst.find(f"./{W}rPr/{W}color")
+                        if c_col is not None:
+                            cv = (c_col.attrib.get(f"{W}val") or "").strip()
+                            if cv:
+                                return is_blue_color_hex(cv)
+        return p_style_blue
+
+    def _walk_runs_stream(node: ET.Element, chars_out: list[str], blue_out: list[bool], hl_out: list, p_blue: bool) -> None:
         for ch in node:
             local = ch.tag.split("}")[-1]
             if local in _WORD_COUNT_SKIP_TAGS:
@@ -5158,6 +5620,8 @@ def compute_col2_up_rv_words(root: ET.Element, up_color: str = "yellow", rv_colo
             if local == "r":
                 hl = ch.find("./w:rPr/w:highlight", NS)
                 hval = hl.attrib.get(f"{W}val") if hl is not None else None
+                hkind = "up" if hval == up_color else ("rv" if hval in rv_vals else None)
+                is_b = _is_run_blue(ch, p_style_blue=p_blue)
                 parts = []
                 for sub in ch:
                     slocal = sub.tag.split("}")[-1]
@@ -5168,23 +5632,20 @@ def compute_col2_up_rv_words(root: ET.Element, up_color: str = "yellow", rv_colo
                 wt = "".join(parts)
                 if not wt:
                     continue
-                if hval == up_color:
-                    u_buf.append(wt)
-                elif u_buf:
-                    u_buf.append(" ")
-                if hval in rv_vals:
-                    r_buf.append(wt)
-                elif r_buf:
-                    r_buf.append(" ")
+                for c_ch in wt:
+                    chars_out.append(c_ch)
+                    blue_out.append(is_b)
+                    hl_out.append(hkind)
             else:
-                _walk_runs(ch, u_buf, r_buf)
+                _walk_runs_stream(ch, chars_out, blue_out, hl_out, p_blue)
 
     for tbl in root.findall(".//w:tbl", NS):
         for tr in tbl.findall("w:tr", NS):
             tcs = tr.findall("w:tc", NS)
             if len(tcs) < 2:
                 continue
-            if len(tcs) == 2:
+            is_2col = len(tcs) == 2
+            if is_2col:
                 if get_cell_plain_text(tcs[1]).strip() == SKIPPED_ROW_MARKER:
                     continue
                 tc_src = tcs[0]
@@ -5194,10 +5655,44 @@ def compute_col2_up_rv_words(root: ET.Element, up_color: str = "yellow", rv_colo
                     continue
                 tc_src = tcs[1]
                 u_target, r_target = up_en_chunks, rv_en_chunks
+
             for p in tc_src.findall("w:p", NS):
+                p_blue = False
+                if exclude_blue_font and not is_2col and styles_info is not None:
+                    ps_el = p.find("./w:pPr/w:pStyle", NS)
+                    if ps_el is not None:
+                        ps_id = (ps_el.attrib.get(f"{W}val") or "").strip()
+                        for pst in reversed(_get_style_chain(ps_id, styles_info.get("p_styles", {}))):
+                            p_col = pst.find(f"./{W}rPr/{W}color")
+                            if p_col is not None:
+                                pv = (p_col.attrib.get(f"{W}val") or "").strip()
+                                if pv:
+                                    p_blue = is_blue_color_hex(pv)
+                                    break
+
+                p_chars: list[str] = []
+                p_blues: list[bool] = []
+                p_hls: list = []
+                _walk_runs_stream(p, p_chars, p_blues, p_hls, p_blue)
+                if not p_chars:
+                    continue
+                if exclude_blue_font and not is_2col and any(p_blues):
+                    masked = _mask_blue_chars_and_adjacent_punct(p_chars, p_blues)
+                    eff_chars = [" " if m else c for c, m in zip(p_chars, masked)]
+                else:
+                    eff_chars = p_chars
+
                 u_buf: list[str] = []
                 r_buf: list[str] = []
-                _walk_runs(p, u_buf, r_buf)
+                for c_ch, hk in zip(eff_chars, p_hls):
+                    if hk == "up":
+                        u_buf.append(c_ch)
+                    elif u_buf and u_buf[-1] != " ":
+                        u_buf.append(" ")
+                    if hk == "rv":
+                        r_buf.append(c_ch)
+                    elif r_buf and r_buf[-1] != " ":
+                        r_buf.append(" ")
                 if u_buf:
                     u_target.append("".join(u_buf))
                 if r_buf:
@@ -5702,6 +6197,8 @@ def _rebuild_cell_with_visual_props(tc: ET.Element, full_text: str, char_props: 
     """Rebuild paragraphs/runs of `tc` preserving its template pPr & base_rPr with per-char (shd, hl, color)."""
     base_rPr = get_first_run_rpr(tc)
     remove_rpr_child(base_rPr, "color")
+    w_font = resolve_col2_western_font(tc, default_font="Georgia")
+    ensure_western_rfonts_on_rpr(base_rPr, western_font=w_font)
     orig_pPrs = [
         copy.deepcopy(p_item.find(f"{W}pPr")) if p_item.find(f"{W}pPr") is not None else None
         for p_item in tc.findall(f"{W}p")
@@ -7336,4 +7833,760 @@ def update_top_highlight_instruction_lines(root: ET.Element, has_up: bool, has_r
     non_sect = [c for c in list(body) if _local_name(c.tag) != "sectPr"]
     if not non_sect:
         body.insert(0, ET.Element(f"{W}p"))
+
+
+# ==============================================================================
+# v1.9 Upgrades: Unmatched Row Removal & Standalone Reports + Neighbor Checker
+# ==============================================================================
+
+_PURE_COL_HEADER_LABELS = frozenset({
+    "中文", "中文原文", "原文", "英文", "英文原文", "译文", "外文", "目标语",
+    "chinese", "english", "translation", "target",
+})
+
+
+def _row_is_visually_blank(tr: ET.Element) -> bool:
+    for tc in tr.findall(f"{W}tc"):
+        if get_cell_plain_text(tc).strip():
+            return False
+        if tc.find(f".//{W}delText") is not None:
+            dt_txt = "".join(dt.text or "" for dt in tc.findall(f".//{W}delText")).strip()
+            if dt_txt:
+                return False
+    return True
+
+
+def _row_is_pure_column_header(tr: ET.Element) -> bool:
+    tcs = tr.findall(f"{W}tc")
+    if not tcs:
+        return False
+    trPr = tr.find(f"{W}trPr")
+    if trPr is not None and trPr.find(f"{W}tblHeader") is not None:
+        c0 = re.sub(r"\s+", "", get_cell_plain_text(tcs[0])).lower()
+        if len(c0) <= 16 and c0 in _PURE_COL_HEADER_LABELS:
+            return True
+    texts = [re.sub(r"\s+", " ", get_cell_plain_text(tc)).strip().lower() for tc in tcs]
+    non_empty = [t for t in texts if t]
+    if non_empty and all(t in _PURE_COL_HEADER_LABELS for t in non_empty):
+        return True
+    return False
+
+
+def remove_rows_and_prune_empty_tables(
+    body: ET.Element,
+    row_coords_to_remove: list = None,
+    remove_skipped_marker_rows: bool = True,
+    keep_first_title_row: bool = False,
+    valid_matched_coords: set = None,
+) -> tuple[int, int]:
+    """
+    Directly delete unmatched/skipped `<w:tr>` rows from tables in `body`, and whenever a `<w:tbl>`
+    has 0 valid body content rows remaining (0 rows, only blank rows, or only pure table/chapter header rows),
+    delete that empty `<w:tbl>` together with its immediately preceding orphan title `<w:p>`(s) & blank `<w:p>`(s).
+    Returns `(removed_rows_count, removed_tables_count)`.
+    """
+    if body is None:
+        return 0, 0
+
+    coords_by_body: dict[int, set[int]] = {}
+    for b_idx, r_idx in (row_coords_to_remove or ()):
+        coords_by_body.setdefault(int(b_idx), set()).add(int(r_idx))
+
+    matched_by_body: dict[int, set[int]] = {}
+    if valid_matched_coords is not None:
+        for b_idx, r_idx in valid_matched_coords:
+            matched_by_body.setdefault(int(b_idx), set()).add(int(r_idx))
+
+    children = list(body)
+    n_children = len(children)
+    removed_rows = 0
+    tables_to_remove: set[int] = set()
+
+    for b_idx, ch in enumerate(children):
+        if _local_name(ch.tag) != "tbl":
+            continue
+        orig_trs = ch.findall(f"{W}tr")
+        if not orig_trs:
+            tables_to_remove.add(b_idx)
+            continue
+
+        header_orig_idxs: set[int] = set()
+        for r_i, tr in enumerate(orig_trs):
+            if _row_is_pure_column_header(tr):
+                header_orig_idxs.add(r_i)
+        if keep_first_title_row and len(orig_trs) >= 1:
+            header_orig_idxs.add(0)
+            if is_two_row_chapter_header(orig_trs):
+                header_orig_idxs.add(1)
+                if len(orig_trs) >= 3 and _row_is_visually_blank(orig_trs[2]):
+                    header_orig_idxs.add(2)
+            elif len(orig_trs) >= 2 and _row_is_visually_blank(orig_trs[1]):
+                header_orig_idxs.add(1)
+        elif len(orig_trs) >= 2 and is_two_row_chapter_header(orig_trs):
+            header_orig_idxs.update({0, 1})
+            if len(orig_trs) >= 3 and _row_is_visually_blank(orig_trs[2]):
+                header_orig_idxs.add(2)
+
+        drop_r_idxs = set(coords_by_body.get(b_idx, ()))
+        if remove_skipped_marker_rows:
+            for r_i, tr in enumerate(orig_trs):
+                tcs = tr.findall(f"{W}tc")
+                if len(tcs) == 2 and get_cell_plain_text(tcs[1]).strip() == SKIPPED_ROW_MARKER:
+                    drop_r_idxs.add(r_i)
+                elif len(tcs) >= 3 and get_cell_plain_text(tcs[2]).strip() == SKIPPED_ROW_MARKER:
+                    drop_r_idxs.add(r_i)
+
+        for r_i in sorted(drop_r_idxs, reverse=True):
+            if 0 <= r_i < len(orig_trs):
+                ch.remove(orig_trs[r_i])
+                removed_rows += 1
+
+        surviving_pairs = [
+            (r_i, orig_trs[r_i])
+            for r_i in range(len(orig_trs))
+            if r_i not in drop_r_idxs
+        ]
+        if not surviving_pairs:
+            tables_to_remove.add(b_idx)
+            continue
+
+        body_surviving = [
+            (r_i, tr)
+            for (r_i, tr) in surviving_pairs
+            if r_i not in header_orig_idxs and not _row_is_visually_blank(tr)
+        ]
+        if not body_surviving:
+            tables_to_remove.add(b_idx)
+            continue
+
+        # Also catch single surviving Row 0 chapter-heading shell when all body rows 1..N were removed
+        if drop_r_idxs and len(orig_trs) >= 2 and len(body_surviving) == 1 and body_surviving[0][0] == 0:
+            tr0 = body_surviving[0][1]
+            tcs0 = tr0.findall(f"{W}tc")
+            cn0 = re.sub(r"\s+", " ", get_cell_plain_text(tcs0[0])).strip() if tcs0 else ""
+            en0 = re.sub(r"\s+", " ", get_cell_plain_text(tcs0[1])).strip() if len(tcs0) >= 2 else ""
+            not_matched_body = (
+                valid_matched_coords is not None and (b_idx, 0) not in matched_by_body.get(b_idx, set())
+            )
+            looks_like_pure_heading = (
+                len(cn0) <= 50
+                and "。" not in cn0
+                and not en0.endswith((".", "?", "!"))
+                and (_cell_is_dominantly_bold(tcs0[0]) or (len(tcs0) >= 2 and _cell_is_dominantly_bold(tcs0[1])))
+            )
+            if not_matched_body or (looks_like_pure_heading and len(orig_trs) >= 3):
+                tables_to_remove.add(b_idx)
+
+    def _is_blank_p_el(el: ET.Element) -> bool:
+        if _local_name(el.tag) != "p":
+            return False
+        return "".join(t.text or "" for t in el.findall(f".//{W}t")).strip() == ""
+
+    def _is_orphan_title_p_el(el: ET.Element) -> bool:
+        if _local_name(el.tag) != "p":
+            return False
+        ptxt = "".join(t.text or "" for t in el.findall(f".//{W}t")).strip()
+        return bool(ptxt) and not _is_top_instruction_paragraph_text(ptxt)
+
+    body_idxs_to_remove: set[int] = set()
+    for t_b_idx in tables_to_remove:
+        body_idxs_to_remove.add(t_b_idx)
+        # Walk upward to remove blank <w:p>(s) and immediately preceding orphan section/excerpt title <w:p>(s)
+        b_cur = t_b_idx - 1
+        pending_blanks = []
+        while b_cur >= 0 and _is_blank_p_el(children[b_cur]):
+            pending_blanks.append(b_cur)
+            b_cur -= 1
+        if b_cur >= 0 and _is_orphan_title_p_el(children[b_cur]):
+            body_idxs_to_remove.update(pending_blanks)
+            while b_cur >= 0 and _is_orphan_title_p_el(children[b_cur]):
+                body_idxs_to_remove.add(b_cur)
+                b_cur -= 1
+        # Also remove trailing blank <w:p>(s) right after the deleted table
+        f_cur = t_b_idx + 1
+        while f_cur < n_children and _is_blank_p_el(children[f_cur]):
+            body_idxs_to_remove.add(f_cur)
+            f_cur += 1
+
+    for idx_rem in sorted(body_idxs_to_remove, reverse=True):
+        body.remove(children[idx_rem])
+
+    non_sect = [c for c in list(body) if _local_name(c.tag) != "sectPr"]
+    if not non_sect:
+        body.insert(0, ET.Element(f"{W}p"))
+
+    return removed_rows, len(tables_to_remove)
+
+
+_NEIGHBOR_NON_SPACE_RE = re.compile(
+    r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\u0e00-\u0e7f\u0e80-\u0eff\u1000-\u109f\u1780-\u17ff]"
+)
+_NEIGHBOR_SENT_PUNCT_RE = re.compile(r"[.?!。？！।။؟]+")
+_NEIGHBOR_SENT_END_TRAIL_RE = re.compile(r'[.?!。？！।။؟]+(?:[”’"\'»）\)\]\u300d\u300f]+)?\s*$')
+_NEIGHBOR_DANGLING_TAIL_RE = re.compile(r"(?:[—–―-]+|[:：,，;；])\s*$")
+
+
+def _split_neighbor_sentences(text: str) -> list[str]:
+    if not text or not text.strip():
+        return []
+    out: list[str] = []
+    n = len(text)
+    start = 0
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch == "\n":
+            seg = text[start:i].strip()
+            if seg:
+                out.append(seg)
+            start = i + 1
+            i += 1
+            continue
+        if ch in ".?!。？！।။؟":
+            if ch == "." and i > 0 and i + 1 < n and text[i - 1].isdigit() and text[i + 1].isdigit():
+                i += 1
+                continue
+            j = i + 1
+            while j < n and text[j] in ".?!。？！।။؟":
+                j += 1
+            while j < n and text[j] in '”’"\'»）)]」』':
+                j += 1
+            seg = text[start:j].strip()
+            if seg:
+                out.append(seg)
+            start = j
+            i = j
+            continue
+        i += 1
+    tail = text[start:].strip()
+    if tail:
+        out.append(tail)
+    return out
+
+
+def _count_foreign_units(text: str, is_non_space: bool) -> int:
+    if not text or not text.strip():
+        return 0
+    if is_non_space:
+        return sum(1 for ch in text if unicodedata.category(ch).startswith(("L", "N")))
+    return sum(
+        1
+        for tok in re.split(r"[\s—–―-]+", text.strip())
+        if any(unicodedata.category(ch).startswith(("L", "N")) for ch in tok)
+    )
+
+
+def check_row_tasks_neighbor_consistency(
+    tasks_data: dict,
+    alignments: dict,
+    source_doc_name: str = "",
+) -> list[dict]:
+    """
+    Deterministic neighbor sentence consistency checker for BOTH Yellow (`UP`) and Cyan (`RV`) spans
+    in Step 2 / Recolor Sync / Full-Article pipelines:
+      - Checks unhighlighted preceding (`前邻句`) & following (`后邻句`) text in Col 2 English vs Col 3 Foreign.
+      - Catches missing preceding sentences/clauses (including `image1.png` post-dash summary sentence omission
+        like `...hindmost—this sums up human nature.` vs `...menghukumnya—`), missing following sentences,
+        sentence-count deficits, extreme neighbor length ratios, and unremoved duplicate foreign sentences.
+    Returns list of warning dicts.
+    """
+    warnings: list[dict] = []
+    if not tasks_data or not alignments:
+        return warnings
+
+    doc_label = source_doc_name or Path(str(tasks_data.get("draft_docx") or "文档")).name
+    for rt in tasks_data.get("row_tasks", []):
+        if rt.get("bilingual_2col") or rt.get("is_full_cell_rv"):
+            continue
+        col3_text = rt.get("col3_text") or ""
+        old_en_full = rt.get("old_en_full") or ""
+        spans = rt.get("spans") or []
+        if not col3_text.strip() or not old_en_full.strip() or not spans:
+            continue
+
+        is_non_space = bool(_NEIGHBOR_NON_SPACE_RE.search(col3_text))
+        has_for_sent_punct = bool(_NEIGHBOR_SENT_PUNCT_RE.search(col3_text))
+
+        # Locate each span's exact (s2, e2) in old_en_full and (s3, e3) in col3_text
+        located_blocks: list[dict] = []
+        col3_cur = 0
+        for sp in spans:
+            sid = sp.get("span_id", "")
+            entry = alignments.get(sid, "")
+            col3_sub = entry.get("col3_substring", "") if isinstance(entry, dict) else str(entry or "")
+            if not col3_sub or not col3_sub.strip():
+                continue
+            loc3 = find_fuzzy_substring_span(col3_text, col3_sub, search_from=col3_cur)
+            if loc3 is None or loc3[0] < col3_cur:
+                continue
+            s3, e3 = loc3
+            col3_cur = e3
+            s2 = max(0, min(len(old_en_full), int(sp.get("old_en_char_start", 0))))
+            e2 = max(s2, min(len(old_en_full), int(sp.get("old_en_char_end", s2))))
+            sp_type = str(sp.get("type") or "up").upper()
+            sp_en_disp = (sp.get("new_en") or sp.get("old_en_in_col3") or old_en_full[s2:e2]).strip()
+
+            # Merge touching spans that have zero non-whitespace gap in BOTH Col 2 and Col 3
+            if (
+                located_blocks
+                and not old_en_full[located_blocks[-1]["e2"] : s2].strip()
+                and not col3_text[located_blocks[-1]["e3"] : s3].strip()
+            ):
+                prev_b = located_blocks[-1]
+                prev_b["e2"] = e2
+                prev_b["e3"] = e3
+                if sp_type not in prev_b["types"]:
+                    prev_b["types"].append(sp_type)
+                prev_b["span_ids"].append(sid)
+                prev_b["en_span_text"] = (prev_b["en_span_text"] + " " + sp_en_disp).strip()
+                prev_b["for_span_text"] = col3_text[prev_b["s3"] : e3].strip()
+            else:
+                located_blocks.append({
+                    "s2": s2,
+                    "e2": e2,
+                    "s3": s3,
+                    "e3": e3,
+                    "types": [sp_type],
+                    "span_ids": [sid],
+                    "en_span_text": sp_en_disp,
+                    "for_span_text": col3_text[s3:e3].strip(),
+                })
+
+        if not located_blocks:
+            continue
+
+        n_blk = len(located_blocks)
+        for k, blk in enumerate(located_blocks):
+            prev_e2 = located_blocks[k - 1]["e2"] if k > 0 else 0
+            prev_e3 = located_blocks[k - 1]["e3"] if k > 0 else 0
+            next_s2 = located_blocks[k + 1]["s2"] if k + 1 < n_blk else len(old_en_full)
+            next_s3 = located_blocks[k + 1]["s3"] if k + 1 < n_blk else len(col3_text)
+
+            en_before = old_en_full[prev_e2 : blk["s2"]]
+            for_before = col3_text[prev_e3 : blk["s3"]]
+            en_after = old_en_full[blk["e2"] : next_s2]
+            for_after = col3_text[blk["e3"] : next_s3]
+
+            type_tag = "/".join(blk["types"])
+            en_span_txt = blk["en_span_text"]
+            for_span_txt = blk["for_span_text"]
+            row_reasons: list[str] = []
+
+            # --- 1. PRECEDING NEIGHBOR CHECK (`前邻句`) ---
+            # Avoid double-reporting the exact same inter-block gap already checked as `后邻句` of `k - 1`
+            # unless `k == 0` OR a specific pre-span break occurs right before `blk`.
+            en_b_words = count_msword_en_words(en_before)
+            for_b_units = _count_foreign_units(for_before, is_non_space)
+            en_b_ends_sent = bool(_NEIGHBOR_SENT_END_TRAIL_RE.search(en_before))
+            en_b_has_sent = en_b_ends_sent or bool(_NEIGHBOR_SENT_PUNCT_RE.search(en_before))
+            en_b_sents = _split_neighbor_sentences(en_before)
+            for_b_sents = _split_neighbor_sentences(for_before)
+
+            if en_b_words >= 4 and for_b_units == 0 and en_b_has_sent:
+                if k == 0:
+                    row_reasons.append(
+                        f"改点前紧邻句缺失：第 2 列改点前有完整英文句（{en_b_words} 词），但第 3 列改点直接从段首开始"
+                    )
+            elif en_b_ends_sent and for_before.strip() and _NEIGHBOR_DANGLING_TAIL_RE.search(for_before):
+                # Exact `image1.png` pattern: English finishes a sentence (e.g. `—this sums up human nature.`),
+                # while Col 3 stops right at `—` / `:` / `,` and jumps directly into the highlighted span!
+                dash_m = re.search(r"[—–―:：]([^—–―:：]+)$", en_before.strip())
+                missing_en_hint = dash_m.group(1).strip() if dash_m else (en_b_sents[-1] if en_b_sents else en_before.strip()[-50:])
+                row_reasons.append(
+                    f"改点前疑似漏译短句/分句：第 2 列以完整句「{missing_en_hint[:60]}」收尾，但第 3 列停在连接符/破折号后直接进入改点"
+                )
+            elif k == 0 and en_b_words == 0 and for_b_units >= (22 if is_non_space else 8) and has_for_sent_punct and for_b_sents:
+                if _NEIGHBOR_SENT_END_TRAIL_RE.search(for_before):
+                    row_reasons.append(
+                        f"改点前多出未对应外文句：第 2 列从段首即进入改点，但第 3 列改点前多出外文句（疑似旧句残留或标色偏后）"
+                    )
+            elif en_b_ends_sent and has_for_sent_punct and en_b_words >= 6 and for_b_units > 0:
+                # Check post-dash summary clause omission even if translator put '.' instead of '—'
+                last_en_s = en_b_sents[-1] if en_b_sents else en_before.strip()
+                last_for_s = for_b_sents[-1] if for_b_sents else for_before.strip()
+                last_en_w = count_msword_en_words(last_en_s)
+                last_for_u = _count_foreign_units(last_for_s, is_non_space)
+
+                en_dash_parts = [p.strip() for p in re.split(r"[—–―]+", en_before) if count_msword_en_words(p) >= 4]
+                for_dash_parts = [p.strip() for p in re.split(r"[—–―]+", for_before) if _count_foreign_units(p, is_non_space) >= (6 if is_non_space else 3)]
+
+                if len(en_b_sents) >= 2 and len(for_b_sents) < len(en_b_sents):
+                    min_exp = en_b_words * (1.5 if is_non_space else 0.58)
+                    if for_b_units < min_exp or (len(en_b_sents) - len(for_b_sents) >= 2):
+                        row_reasons.append(
+                            f"改点前句子数少于英文（英文 {len(en_b_sents)} 句 vs 外文 {len(for_b_sents)} 句），疑似漏译前邻句"
+                        )
+                elif (
+                    "——" not in en_before
+                    and ("—" in last_en_s or "–" in last_en_s)
+                    and len(en_dash_parts) >= len(for_dash_parts) + 1
+                    and len(for_b_sents) <= len(en_b_sents)
+                ):
+                    after_dash = re.split(r"[—–―]+", last_en_s)[-1].strip()
+                    if count_msword_en_words(after_dash) >= 4 and last_for_u < last_en_w * (1.5 if is_non_space else 0.68):
+                        row_reasons.append(
+                            f"改点前破折号后短句疑似漏译：英文含「{after_dash[:60]}」，外文前邻句明显偏短"
+                        )
+                elif (k == 0 or _NEIGHBOR_SENT_END_TRAIL_RE.search(located_blocks[k - 1]["en_span_text"])) and last_en_w >= 7:
+                    low_thresh = last_en_w * (0.75 if is_non_space else 0.25)
+                    if last_for_u < low_thresh:
+                        row_reasons.append(
+                            f"改点前紧邻句长度严重偏短（英文 {last_en_w} 词 vs 外文 {last_for_u} 单位），疑似漏译或错位"
+                        )
+
+            # Check duplicate foreign sentence right before span
+            if for_b_sents and len(for_span_txt) >= 24:
+                imm_f_prev = for_b_sents[-1]
+                if len(imm_f_prev) >= 24:
+                    dup_r = difflib.SequenceMatcher(None, imm_f_prev.lower(), for_span_txt.lower(), autojunk=False).ratio()
+                    if dup_r >= 0.72:
+                        row_reasons.append("改点前紧邻外文句与当前改点外文高度重复，疑似旧译文漏删重句")
+
+            # --- 2. FOLLOWING NEIGHBOR CHECK (`后邻句`) ---
+            en_a_words = count_msword_en_words(en_after)
+            for_a_units = _count_foreign_units(for_after, is_non_space)
+            span_ends_sent = bool(_NEIGHBOR_SENT_END_TRAIL_RE.search(en_span_txt)) or (
+                blk["e2"] > blk["s2"] and bool(_NEIGHBOR_SENT_END_TRAIL_RE.search(old_en_full[blk["s2"] : blk["e2"]]))
+            )
+            en_a_has_sent = span_ends_sent or bool(_NEIGHBOR_SENT_PUNCT_RE.search(en_after))
+            en_a_sents = _split_neighbor_sentences(en_after)
+            for_a_sents = _split_neighbor_sentences(for_after)
+
+            if en_a_words >= 4 and for_a_units == 0 and en_a_has_sent:
+                where_lbl = "已到段尾" if k == n_blk - 1 else "紧贴下一改点（中间无外文邻句）"
+                row_reasons.append(
+                    f"改点后紧邻句缺失：第 2 列改点后仍有英文句（{en_a_words} 词），但第 3 列外文{where_lbl}"
+                )
+            elif k == n_blk - 1 and en_a_words == 0 and for_a_units >= (22 if is_non_space else 8) and has_for_sent_punct and for_a_sents:
+                if _NEIGHBOR_SENT_END_TRAIL_RE.search(for_span_txt):
+                    row_reasons.append(
+                        "改点后多出未对应外文句：第 2 列改点已到段尾，但第 3 列改点后仍残留外文句（疑似旧句漏删或标色偏前）"
+                    )
+            elif span_ends_sent and has_for_sent_punct and en_a_words >= 6 and for_a_units > 0:
+                first_en_s = en_a_sents[0] if en_a_sents else en_after.strip()
+                first_for_s = for_a_sents[0] if for_a_sents else for_after.strip()
+                first_en_w = count_msword_en_words(first_en_s)
+                first_for_u = _count_foreign_units(first_for_s, is_non_space)
+
+                if len(en_a_sents) >= 2 and len(for_a_sents) < len(en_a_sents):
+                    min_exp_a = en_a_words * (1.5 if is_non_space else 0.58)
+                    if for_a_units < min_exp_a or (len(en_a_sents) - len(for_a_sents) >= 2):
+                        row_reasons.append(
+                            f"改点后句子数少于英文（英文 {len(en_a_sents)} 句 vs 外文 {len(for_a_sents)} 句），疑似漏译后邻句"
+                        )
+                elif (k == n_blk - 1 or _NEIGHBOR_SENT_END_TRAIL_RE.search(en_after)) and first_en_w >= 7:
+                    low_thresh_a = first_en_w * (0.75 if is_non_space else 0.25)
+                    if first_for_u < low_thresh_a:
+                        row_reasons.append(
+                            f"改点后紧邻句长度严重偏短（英文 {first_en_w} 词 vs 外文 {first_for_u} 单位），疑似漏译或错位"
+                        )
+
+            if for_a_sents and len(for_span_txt) >= 24:
+                imm_f_next = for_a_sents[0]
+                if len(imm_f_next) >= 24:
+                    dup_r_a = difflib.SequenceMatcher(None, imm_f_next.lower(), for_span_txt.lower(), autojunk=False).ratio()
+                    if dup_r_a >= 0.72:
+                        row_reasons.append("改点后紧邻外文句与当前改点外文高度重复，疑似旧译文漏删重句")
+
+            if row_reasons:
+                en_prev_disp = (en_b_sents[-1] if en_b_sents else en_before.strip())[-160:] or "（无/段首）"
+                en_next_disp = (en_a_sents[0] if en_a_sents else en_after.strip())[:160] or "（无/段尾）"
+                for_prev_disp = (for_b_sents[-1] if for_b_sents else for_before.strip())[-160:] or "（无/段首）"
+                for_next_disp = (for_a_sents[0] if for_a_sents else for_after.strip())[:160] or "（无/段尾）"
+                warnings.append({
+                    "source_doc_name": doc_label,
+                    "article_title": rt.get("article_title") or "",
+                    "body_idx": int(rt.get("body_idx", 0)),
+                    "row_idx": int(rt.get("row_idx", 0)),
+                    "span_ids": list(blk["span_ids"]),
+                    "span_type": type_tag,
+                    "reason": "；".join(row_reasons),
+                    "en_prev": en_prev_disp,
+                    "en_span": en_span_txt[:220],
+                    "en_next": en_next_disp,
+                    "for_prev": for_prev_disp,
+                    "for_span": for_span_txt[:220],
+                    "for_next": for_next_disp,
+                })
+
+    return warnings
+
+
+def _build_report_cell_el(
+    text: str,
+    dxa_width: int,
+    bold: bool = False,
+    shd_fill: str = None,
+    east_asia_font: str = "宋体",
+    sz_half_pt: int = 20,
+    color_hex: str = "1F2937",
+) -> ET.Element:
+    tc = ET.Element(f"{W}tc")
+    tcPr = ET.SubElement(tc, f"{W}tcPr")
+    ET.SubElement(tcPr, f"{W}tcW", {f"{W}w": str(dxa_width), f"{W}type": "dxa"})
+    bdr = ET.SubElement(tcPr, f"{W}tcBorders")
+    for side in ("top", "left", "bottom", "right"):
+        ET.SubElement(bdr, f"{W}{side}", {f"{W}val": "single", f"{W}sz": "4", f"{W}space": "0", f"{W}color": "CBD5E1"})
+    if shd_fill:
+        ET.SubElement(tcPr, f"{W}shd", {f"{W}val": "clear", f"{W}color": "auto", f"{W}fill": shd_fill})
+    ET.SubElement(tcPr, f"{W}vAlign", {f"{W}val": "top"})
+
+    lines = (text or "").split("\n") or [""]
+    for line in lines:
+        p = ET.SubElement(tc, f"{W}p")
+        pPr = ET.SubElement(p, f"{W}pPr")
+        ET.SubElement(pPr, f"{W}spacing", {f"{W}before": "30", f"{W}after": "30", f"{W}line": "276", f"{W}lineRule": "auto"})
+        r = ET.SubElement(p, f"{W}r")
+        rPr = ET.SubElement(r, f"{W}rPr")
+        ET.SubElement(
+            rPr,
+            f"{W}rFonts",
+            {f"{W}ascii": "Georgia", f"{W}eastAsia": east_asia_font, f"{W}hAnsi": "Georgia", f"{W}cs": "Georgia"},
+        )
+        if bold:
+            ET.SubElement(rPr, f"{W}b")
+            ET.SubElement(rPr, f"{W}bCs")
+        if color_hex:
+            ET.SubElement(rPr, f"{W}color", {f"{W}val": color_hex})
+        ET.SubElement(rPr, f"{W}sz", {f"{W}val": str(sz_half_pt)})
+        ET.SubElement(rPr, f"{W}szCs", {f"{W}val": str(sz_half_pt)})
+        t = ET.SubElement(r, f"{W}t")
+        if line.startswith(" ") or line.endswith(" ") or "  " in line:
+            t.set(XML_SPACE, "preserve")
+        t.text = line
+    return tc
+
+
+def write_standalone_landscape_report_docx(
+    report_path: Path,
+    title_text: str,
+    subtitle_text: str,
+    col_specs: list[tuple[str, int]],
+    rows_data: list[list[str]],
+) -> Path:
+    """
+    Create a clean, self-contained Landscape A4 `.docx` report file with repeating table header,
+    explicit Georgia + 宋体/微软雅黑 fonts, styles.xml, and fontTable.xml.
+    """
+    with _ET_NS_LOCK:
+        ET.register_namespace("w", W_URI)
+        ET.register_namespace("r", R_URI)
+
+    doc_root = ET.Element(f"{W}document")
+    body = ET.SubElement(doc_root, f"{W}body")
+
+    def _add_top_para(txt: str, bold: bool, sz_hp: int, col_h: str, jc_val: str, after_dxa: int):
+        p = ET.SubElement(body, f"{W}p")
+        pPr = ET.SubElement(p, f"{W}pPr")
+        ET.SubElement(pPr, f"{W}spacing", {f"{W}before": "30", f"{W}after": str(after_dxa)})
+        if jc_val != "left":
+            ET.SubElement(pPr, f"{W}jc", {f"{W}val": jc_val})
+        r = ET.SubElement(p, f"{W}r")
+        rPr = ET.SubElement(r, f"{W}rPr")
+        ET.SubElement(
+            rPr,
+            f"{W}rFonts",
+            {f"{W}ascii": "Georgia", f"{W}eastAsia": "微软雅黑", f"{W}hAnsi": "Georgia", f"{W}cs": "Georgia"},
+        )
+        if bold:
+            ET.SubElement(rPr, f"{W}b")
+            ET.SubElement(rPr, f"{W}bCs")
+        ET.SubElement(rPr, f"{W}color", {f"{W}val": col_h})
+        ET.SubElement(rPr, f"{W}sz", {f"{W}val": str(sz_hp)})
+        ET.SubElement(rPr, f"{W}szCs", {f"{W}val": str(sz_hp)})
+        t = ET.SubElement(r, f"{W}t")
+        if txt.startswith(" ") or txt.endswith(" ") or "  " in txt:
+            t.set(XML_SPACE, "preserve")
+        t.text = txt
+
+    _add_top_para(title_text, bold=True, sz_hp=30, col_h="0F172A", jc_val="center", after_dxa=100)
+    _add_top_para(subtitle_text, bold=False, sz_hp=20, col_h="334155", jc_val="left", after_dxa=120)
+
+    total_dxa = sum(w for _, w in col_specs)
+    tbl = ET.SubElement(body, f"{W}tbl")
+    tblPr = ET.SubElement(tbl, f"{W}tblPr")
+    ET.SubElement(tblPr, f"{W}tblW", {f"{W}w": str(total_dxa), f"{W}type": "dxa"})
+    ET.SubElement(tblPr, f"{W}tblLayout", {f"{W}type": "fixed"})
+    tblGrid = ET.SubElement(tbl, f"{W}tblGrid")
+    for _, w_dxa in col_specs:
+        ET.SubElement(tblGrid, f"{W}gridCol", {f"{W}w": str(w_dxa)})
+
+    hdr_tr = ET.SubElement(tbl, f"{W}tr")
+    hdr_trPr = ET.SubElement(hdr_tr, f"{W}trPr")
+    ET.SubElement(hdr_trPr, f"{W}tblHeader")
+    for col_lbl, w_dxa in col_specs:
+        hdr_tr.append(
+            _build_report_cell_el(
+                col_lbl, w_dxa, bold=True, shd_fill="F1F5F9", east_asia_font="微软雅黑", sz_half_pt=20, color_hex="0F172A"
+            )
+        )
+
+    for row_vals in rows_data:
+        tr = ET.SubElement(tbl, f"{W}tr")
+        for val_s, (_, w_dxa) in zip(row_vals, col_specs):
+            tr.append(_build_report_cell_el(str(val_s or ""), w_dxa, bold=False, sz_half_pt=19))
+
+    sect = ET.SubElement(body, f"{W}sectPr")
+    ET.SubElement(sect, f"{W}pgSz", {f"{W}w": "16838", f"{W}h": "11906", f"{W}orient": "landscape"})
+    ET.SubElement(
+        sect,
+        f"{W}pgMar",
+        {
+            f"{W}top": "1134",
+            f"{W}right": "1134",
+            f"{W}bottom": "1134",
+            f"{W}left": "1134",
+            f"{W}header": "720",
+            f"{W}footer": "720",
+            f"{W}gutter": "0",
+        },
+    )
+
+    doc_bytes = serialize_document_xml_with_standard_ns(doc_root)
+    styles_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n'
+        f'<w:styles xmlns:w="{W_URI}">'
+        '<w:docDefaults>'
+        '<w:rPrDefault><w:rPr>'
+        '<w:rFonts w:ascii="Georgia" w:eastAsia="宋体" w:hAnsi="Georgia" w:cs="Georgia"/>'
+        '<w:sz w:val="20"/><w:szCs w:val="20"/>'
+        '</w:rPr></w:rPrDefault>'
+        '<w:pPrDefault><w:pPr><w:spacing w:after="0" w:line="276" w:lineRule="auto"/></w:pPr></w:pPrDefault>'
+        '</w:docDefaults>'
+        '<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>'
+        '</w:styles>'
+    ).encode("utf-8")
+    ft_bytes = synthesize_font_table_xml(doc_root)
+    content_types_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n'
+        f'<Types xmlns="{CONTENT_TYPES_URI}">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+        '<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>'
+        f'<Override PartName="/word/fontTable.xml" ContentType="{FONT_TABLE_CONTENT_TYPE}"/>'
+        '</Types>'
+    ).encode("utf-8")
+    root_rels_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n'
+        f'<Relationships xmlns="{PKG_REL_URI}">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
+        '</Relationships>'
+    ).encode("utf-8")
+    doc_rels_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n'
+        f'<Relationships xmlns="{PKG_REL_URI}">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+        f'<Relationship Id="rId2" Type="{FONT_TABLE_REL_TYPE}" Target="fontTable.xml"/>'
+        '</Relationships>'
+    ).encode("utf-8")
+
+    out_p = Path(report_path).resolve()
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(out_p, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", content_types_xml)
+        zf.writestr("_rels/.rels", root_rels_xml)
+        zf.writestr("word/document.xml", doc_bytes)
+        zf.writestr("word/styles.xml", styles_xml)
+        zf.writestr("word/fontTable.xml", ft_bytes)
+        zf.writestr("word/_rels/document.xml.rels", doc_rels_xml)
+    return out_p
+
+
+def write_unmatched_paragraphs_report_docx(
+    report_path: Path,
+    skipped_rows: list[dict],
+    lang_code: str,
+    date_str: str,
+) -> Path:
+    """
+    Write `总库未找到段落报告_{lang}_{doc_label}_{YYYYMMDD}.docx` detailing all unmatched rows
+    that were excluded from the revision output documents.
+    """
+    col_specs = [
+        ("序号", 650),
+        ("源文档与篇目/选段标题", 2450),
+        ("原表位置", 1320),
+        ("未匹配原因", 1850),
+        ("第 1 列中文原文", 3700),
+        ("第 2 列英文原文", 4600),
+    ]
+    rows_data = []
+    for idx, sr in enumerate(skipped_rows, 1):
+        doc_nm = str(sr.get("source_doc_name") or "").strip()
+        art_t = str(sr.get("article_title") or "无标题表格").strip()
+        src_title_cell = f"{doc_nm}\n{art_t}" if doc_nm else art_t
+        tbl_no = int(sr.get("table_idx", sr.get("tbl_idx", 0))) + 1
+        row_no = int(sr.get("row_idx", 0)) + 1
+        pos_str = f"表格 {tbl_no} 第 {row_no} 行"
+        reason_str = str(sr.get("reason") or "三语总库未找到对应段落").strip()
+        cn_txt = str(sr.get("cn_text") or sr.get("cn_preview") or "").strip()
+        en_txt = str(sr.get("en_text") or "").strip()
+        rows_data.append([str(idx), src_title_cell, pos_str, reason_str, cn_txt, en_txt])
+
+    subtitle = (
+        f"生成日期：{date_str}    ｜    目标语种：{lang_code or 'XX'}    ｜    "
+        f"共 {len(skipped_rows)} 个段落未在三语总库中找到匹配英文（已自动从改点稿中剔除，请人工核查）"
+    )
+    return write_standalone_landscape_report_docx(
+        report_path=report_path,
+        title_text="三语总库未找到段落明细报告",
+        subtitle_text=subtitle,
+        col_specs=col_specs,
+        rows_data=rows_data,
+    )
+
+
+def write_neighbor_warnings_report_docx(
+    report_path: Path,
+    warnings: list[dict],
+    lang_code: str,
+    date_str: str,
+) -> Path:
+    """
+    Write `改点前后邻句核对预警报告_{lang}_{doc_label}_{YYYYMMDD}.docx` listing all detected
+    Col 2 vs Col 3 neighbor sentence omissions / mismatches around UP (yellow) & RV (cyan) spans.
+    """
+    col_specs = [
+        ("序号", 600),
+        ("源文档与篇目/选段标题", 2150),
+        ("位置与类型", 1220),
+        ("邻句核对预警原因", 2400),
+        ("第 2 列英文（前邻句 / 改点 / 后邻句）", 4100),
+        ("第 3 列外文（前邻句 / 改点 / 后邻句）", 4100),
+    ]
+    rows_data = []
+    for idx, w in enumerate(warnings, 1):
+        doc_nm = str(w.get("source_doc_name") or "").strip()
+        art_t = str(w.get("article_title") or "无标题表格").strip()
+        src_title_cell = f"{doc_nm}\n{art_t}" if doc_nm else art_t
+        row_no = int(w.get("row_idx", 0)) + 1
+        sp_type = str(w.get("span_type") or "UP").upper()
+        sids = ", ".join(w.get("span_ids") or [])
+        pos_str = f"第 {row_no} 行 [{sp_type}]" + (f"\n({sids})" if sids else "")
+        reason_str = str(w.get("reason") or "").strip()
+        en_col = (
+            f"【前邻句】{w.get('en_prev', '')}\n"
+            f"【{sp_type}改点】{w.get('en_span', '')}\n"
+            f"【后邻句】{w.get('en_next', '')}"
+        )
+        for_col = (
+            f"【前邻句】{w.get('for_prev', '')}\n"
+            f"【{sp_type}改点】{w.get('for_span', '')}\n"
+            f"【后邻句】{w.get('for_next', '')}"
+        )
+        rows_data.append([str(idx), src_title_cell, pos_str, reason_str, en_col, for_col])
+
+    subtitle = (
+        f"生成日期：{date_str}    ｜    目标语种：{lang_code or 'XX'}    ｜    "
+        f"共检出 {len(warnings)} 处改点前后邻句疑似漏句或英外不一致预警（请人工对照核查）"
+    )
+    return write_standalone_landscape_report_docx(
+        report_path=report_path,
+        title_text="改点前后邻句英外一致性核对预警报告",
+        subtitle_text=subtitle,
+        col_specs=col_specs,
+        rows_data=rows_data,
+    )
+
 

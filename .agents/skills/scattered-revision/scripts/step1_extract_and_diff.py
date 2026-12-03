@@ -385,12 +385,15 @@ def extract_colored_segments(tc: ET.Element) -> List[str]:
 def compute_en_overlap_score(inp_en: str, cand_en: str, colored_en_segs: Optional[List[str]] = None) -> float:
     """
     Stage 5 verification signal: compute English lexical + 3-gram phrase overlap between input Col 2 and library Col 2.
-    Returns score in [0.0, 1.0] (returns 0.5 neutral if either side has no English words).
+    Returns score in [0.0, 1.0] (returns 0.0 when input has English words and library Col 2 is empty;
+    returns 0.5 neutral only when input has no English words, e.g. 2-col Korean mode).
     """
     inp_words = [m.group(0).lower() for m in _EN_WORD_RE.finditer(inp_en or "") if len(m.group(0)) >= 2]
     lib_words = [m.group(0).lower() for m in _EN_WORD_RE.finditer(cand_en or "") if len(m.group(0)) >= 2]
-    if not inp_words or not lib_words:
+    if not inp_words:
         return 0.5
+    if not lib_words:
+        return 0.0
 
     inp_set = set(inp_words)
     lib_set = set(lib_words)
@@ -423,6 +426,48 @@ def compute_en_overlap_score(inp_en: str, cand_en: str, colored_en_segs: Optiona
                     col_bonus = ov
 
     return min(1.0, max(word_containment * 0.75, cw_containment, trigram_score * 0.9, col_bonus * 0.85))
+
+
+def check_col2_en_compatibility(
+    inp_en: str,
+    cand_en: str,
+    colored_en_segs: Optional[List[str]] = None,
+    is_exact_cn: bool = False,
+    bilingual_2col: bool = False,
+) -> Tuple[bool, str]:
+    """
+    Strictly verify that a candidate library row's Column 2 English actually corresponds to `inp_en`
+    in 3-column mode (`bilingual_2col=False`), preventing false matches driven purely by partial/similar Chinese.
+    Returns `(is_compatible, reject_reason)`.
+    """
+    if bilingual_2col:
+        return True, ""
+
+    inp_clean = (inp_en or "").strip()
+    cand_clean = (cand_en or "").strip()
+    inp_words = [m.group(0).lower() for m in _EN_WORD_RE.finditer(inp_clean) if len(m.group(0)) >= 2]
+    lib_words = [m.group(0).lower() for m in _EN_WORD_RE.finditer(cand_clean) if len(m.group(0)) >= 2]
+
+    if not cand_clean or (inp_words and not lib_words):
+        return False, "总库第 2 列英文为空"
+
+    if len(inp_words) >= 6:
+        esc = compute_en_overlap_score(inp_clean, cand_clean, colored_en_segs)
+        inp_cw = {w for w in inp_words if len(w) >= 4 and w not in _EN_STOPWORDS}
+        lib_cw = {w for w in lib_words if len(w) >= 4 and w not in _EN_STOPWORDS}
+        shared_cw = len(inp_cw & lib_cw)
+
+        if esc < 0.12 and shared_cw == 0:
+            return False, "总库第 2 列英文未找到匹配内容"
+        if not is_exact_cn:
+            if esc < 0.12:
+                return False, "总库第 2 列英文未找到匹配内容"
+            if len(inp_cw) >= 3 and len(lib_cw) >= 3 and shared_cw == 0 and esc < 0.22:
+                return False, "总库第 2 列英文未找到匹配内容"
+            if len(inp_words) >= 16 and len(lib_words) < max(4, int(len(inp_words) * 0.16)):
+                return False, "总库第 2 列英文内容残缺不匹配"
+
+    return True, ""
 
 
 def best_local_cn_similarity(needle: str, haystack: str) -> float:
@@ -495,35 +540,52 @@ def _search_stages_2_to_5(
     colored_en_segs: List[str],
     lib_index: LibraryIndex,
     allowed_rels: Optional[Set[str]] = None,
-) -> Tuple[Optional[dict], float, str]:
+    bilingual_2col: bool = False,
+) -> Tuple[Optional[dict], float, str, str]:
     """
     Execute Stages 2 -> 3 -> 4 + Stage 5 Candidate Verification within `allowed_rels` (or full library when None).
-    Returns `(matched_row_dict_or_None, confidence, stage_label)`.
+    Returns `(matched_row_dict_or_None, confidence, stage_label, reject_reason_if_unmatched)`.
     """
     inp_norm = normalize_cn(inp_cn)
     inp_loose = normalize_cn_loose(inp_cn)
     if not inp_norm or not inp_loose:
-        return None, 0.0, ""
+        return None, 0.0, "", ""
 
     scope_rows = _iter_scope_rows(lib_index, allowed_rels)
     if not scope_rows:
-        return None, 0.0, ""
+        return None, 0.0, "", ""
+
+    en_reject_reason = ""
 
     def _en_sc(cand_row: dict) -> float:
+        if bilingual_2col:
+            return 0.5
         return compute_en_overlap_score(inp_en, cand_row.get("en_plain", ""), colored_en_segs)
+
+    def _en_ok(cand_row: dict, is_exact_cn: bool = False) -> bool:
+        nonlocal en_reject_reason
+        ok, rsn = check_col2_en_compatibility(
+            inp_en=inp_en,
+            cand_en=cand_row.get("en_plain", ""),
+            colored_en_segs=colored_en_segs,
+            is_exact_cn=is_exact_cn,
+            bilingual_2col=bilingual_2col,
+        )
+        if not ok and rsn and not en_reject_reason:
+            en_reject_reason = rsn
+        return ok
 
     # ------------------------------------------------------------------
     # STAGE 2A: Exact or Full-Paragraph Col 1 Chinese Match + Stage 5
     # ------------------------------------------------------------------
-    exact_hits = (
-        [r for r in lib_index.exact_cn_map.get(inp_norm, ()) if (allowed_rels is None or r["rel_path"] in allowed_rels)]
-    )
+    raw_exact_hits = [
+        r for r in lib_index.exact_cn_map.get(inp_norm, ()) if (allowed_rels is None or r["rel_path"] in allowed_rels)
+    ]
+    exact_hits = [r for r in raw_exact_hits if _en_ok(r, is_exact_cn=True)]
     if exact_hits:
         if len(exact_hits) == 1 and (len(inp_loose) >= 6 or _en_sc(exact_hits[0]) >= 0.20):
-            return exact_hits[0], 1.0, "stage2_full_exact"
+            return exact_hits[0], 1.0, "stage2_full_exact", ""
         if len(inp_loose) >= 15:
-            # Same full Chinese paragraph across multiple library files (e.g. root `零散` summary vs volume subfolder chapter):
-            # prefer volume subfolder / non-`零散` filename / newer mtime_ns first!
             viable_ex = [r for r in exact_hits if _en_sc(r) >= 0.20] or exact_hits
             scored_ex = sorted(
                 viable_ex,
@@ -538,7 +600,7 @@ def _search_stages_2_to_5(
             )
         best_r = scored_ex[0]
         if len(inp_loose) >= 6 or _en_sc(best_r) >= 0.20:
-            return best_r, 1.0, "stage2_full_exact"
+            return best_r, 1.0, "stage2_full_exact", ""
 
     full_cands = lib_index.retrieve_trigram_candidates(inp_cn, top_k=25, allowed_rels=allowed_rels)
     best_full = None
@@ -554,8 +616,10 @@ def _search_stages_2_to_5(
             continue
         if c_sim < 0.74:
             continue
+        if not _en_ok(r, is_exact_cn=(inp_norm == r_norm)):
+            continue
         esc = _en_sc(r)
-        if c_sim >= 0.86 or (c_sim >= 0.74 and esc >= 0.12):
+        if (bilingual_2col and c_sim >= 0.86) or (c_sim >= 0.74 and esc >= 0.12):
             rank = 0.70 * c_sim + 0.30 * esc
             cand_key = (round(rank, 3), lib_index.file_priority_key(r["rel_path"]), rank)
             if best_full_key is None or cand_key > best_full_key:
@@ -563,7 +627,7 @@ def _search_stages_2_to_5(
                 best_full_sim = c_sim
                 best_full = r
     if best_full is not None:
-        return best_full, round(best_full_sim, 4), "stage2_full_fuzzy"
+        return best_full, round(best_full_sim, 4), "stage2_full_fuzzy", ""
 
     # ------------------------------------------------------------------
     # STAGE 2B: Opening 1-3 Sentences (`前几句话` Prefix / Fuzzy Anchor) + Stage 5
@@ -587,7 +651,6 @@ def _search_stages_2_to_5(
     for oq in open_queries:
         oq_loose = normalize_cn_loose(oq)
         oq_len = len(oq_loose)
-        # Direct prefix/substring hits + trigram candidates
         cands_map: Dict[Tuple[str, int], dict] = {}
         for r in scope_rows:
             if oq in r["cn_norm"][: max(120, len(oq) * 2)]:
@@ -601,8 +664,10 @@ def _search_stages_2_to_5(
             osim = best_local_cn_similarity(oq, head_slice)
             if osim < 0.82:
                 continue
+            if not _en_ok(r, is_exact_cn=False):
+                continue
             esc = _en_sc(r)
-            if esc >= 0.12 or (oq_len >= 22 and osim >= 0.92):
+            if esc >= 0.12 or (bilingual_2col and oq_len >= 22 and osim >= 0.92):
                 rank = 0.62 * osim + 0.38 * esc + min(0.05, oq_len / 1000.0)
                 if rank > best_open_rank:
                     best_open_rank = rank
@@ -611,7 +676,7 @@ def _search_stages_2_to_5(
         if best_open is not None and best_open_sim >= 0.92 and best_open_rank >= 0.72:
             break
     if best_open is not None:
-        return best_open, round(best_open_sim, 4), "stage2_opening"
+        return best_open, round(best_open_sim, 4), "stage2_opening", ""
 
     # ------------------------------------------------------------------
     # STAGE 3: Colored Sentence / Run Parts (`有颜色的句子部分`) + Stage 5
@@ -637,9 +702,11 @@ def _search_stages_2_to_5(
             csim = 1.0 if c_norm in r["cn_norm"] else best_local_cn_similarity(cseg, r["cn_norm"])
             if csim < 0.78:
                 continue
+            if not _en_ok(r, is_exact_cn=False):
+                continue
             esc = _en_sc(r)
             accepted = (
-                (clen >= 8 and (esc >= 0.10 or (clen >= 16 and csim >= 0.90)))
+                (clen >= 8 and (esc >= 0.12 or (bilingual_2col and clen >= 16 and csim >= 0.90)))
                 or (clen >= 6 and csim >= 0.95 and esc >= 0.25)
             )
             if accepted:
@@ -666,8 +733,10 @@ def _search_stages_2_to_5(
                 msim = 1.0 if mseg in r["cn_norm"] else best_local_cn_similarity(mseg, r["cn_norm"])
                 if msim < 0.85:
                     continue
+                if not _en_ok(r, is_exact_cn=False):
+                    continue
                 esc = _en_sc(r)
-                if esc >= 0.16 or (mlen >= 22 and msim >= 0.95 and esc >= 0.10):
+                if esc >= 0.16 or (mlen >= 22 and msim >= 0.95 and esc >= 0.12):
                     rank = 0.58 * msim + 0.42 * esc
                     if rank > best_col_rank:
                         best_col_rank = rank
@@ -675,7 +744,7 @@ def _search_stages_2_to_5(
                         best_col = r
 
     if best_col is not None:
-        return best_col, round(best_col_sim, 4), "stage3_colored"
+        return best_col, round(best_col_sim, 4), "stage3_colored", ""
 
     # ------------------------------------------------------------------
     # STAGE 4: Paragraph Ending (`段落结尾`: Last 1-3 Sentences / Trailing 25-80 Chars) + Stage 5
@@ -711,8 +780,10 @@ def _search_stages_2_to_5(
             tsim = 1.0 if cq in tail_slice else best_local_cn_similarity(cq, tail_slice)
             if tsim < 0.80:
                 continue
+            if not _en_ok(r, is_exact_cn=False):
+                continue
             esc = _en_sc(r)
-            if esc >= 0.10 or (cq_len >= 20 and tsim >= 0.90):
+            if esc >= 0.12 or (bilingual_2col and cq_len >= 20 and tsim >= 0.90):
                 rank = 0.62 * tsim + 0.38 * esc + min(0.05, cq_len / 1000.0)
                 if rank > best_close_rank:
                     best_close_rank = rank
@@ -722,9 +793,9 @@ def _search_stages_2_to_5(
             break
 
     if best_close is not None:
-        return best_close, round(best_close_sim, 4), "stage4_ending"
+        return best_close, round(best_close_sim, 4), "stage4_ending", ""
 
-    return None, 0.0, ""
+    return None, 0.0, "", en_reject_reason
 
 
 def search_library_row_5stage(
@@ -734,7 +805,9 @@ def search_library_row_5stage(
     inp_cn: str,
     inp_en: str,
     lib_index: LibraryIndex,
-) -> Tuple[Optional[dict], float, str]:
+    bilingual_2col: bool = False,
+    return_reason: bool = False,
+):
     """
     5-Stage Cascading Search for a single input row:
       Stage 1: Search inside `cur_title`-matched library file(s) first; automatically fall back to full library!
@@ -745,33 +818,43 @@ def search_library_row_5stage(
     Never raises on missing/non-standard title or unmatched row.
     """
     colored_cn_segs = extract_colored_segments(tc1)
-    colored_en_segs = extract_colored_segments(tc2)
+    colored_en_segs = [] if bilingual_2col else extract_colored_segments(tc2)
+    scoped_reason = ""
 
     title_rels = match_title_to_index_rels(cur_title, lib_index) if cur_title else []
     if title_rels:
-        matched_row, conf, stage = _search_stages_2_to_5(
+        matched_row, conf, stage, scoped_reason = _search_stages_2_to_5(
             inp_cn=inp_cn,
             inp_en=inp_en,
             colored_cn_segs=colored_cn_segs,
             colored_en_segs=colored_en_segs,
             lib_index=lib_index,
             allowed_rels=set(title_rels),
+            bilingual_2col=bilingual_2col,
         )
         if matched_row is not None:
+            if return_reason:
+                return matched_row, conf, f"title_scoped:{stage}", ""
             return matched_row, conf, f"title_scoped:{stage}"
 
     # Fallback: full-library index search across all files
-    matched_row, conf, stage = _search_stages_2_to_5(
+    matched_row, conf, stage, full_reason = _search_stages_2_to_5(
         inp_cn=inp_cn,
         inp_en=inp_en,
         colored_cn_segs=colored_cn_segs,
         colored_en_segs=colored_en_segs,
         lib_index=lib_index,
         allowed_rels=None,
+        bilingual_2col=bilingual_2col,
     )
     if matched_row is not None:
+        if return_reason:
+            return matched_row, conf, f"full_library:{stage}", ""
         return matched_row, conf, f"full_library:{stage}"
 
+    final_reason = scoped_reason or full_reason or "三语总库未找到对应段落"
+    if return_reason:
+        return None, 0.0, "", final_reason
     return None, 0.0, ""
 
 
@@ -795,7 +878,7 @@ def _resolve_live_source_row(
     """
     Re-verify `expected_row_idx` against the live `src_file` XML on disk.
     If the file was edited since indexing (e.g. rows inserted/deleted or Chinese text modified),
-    search `live_trs` live so we NEVER extract a shifted or stale row!
+    search `live_trs` live so we NEVER extract a shifted, stale, or English-mismatched row!
     """
     inp_norm = normalize_cn(inp_cn)
     min_cols = 2 if bilingual_2col else 3
@@ -805,7 +888,14 @@ def _resolve_live_source_row(
         tcs0 = live_trs[expected_row_idx].findall("w:tc", NS)
         if len(tcs0) >= min_cols and get_cell_plain_text(tcs0[tgt_idx]).strip():
             live_norm0 = normalize_cn(get_cell_plain_text(tcs0[0]))
-            if live_norm0 and (
+            live_en0 = "" if bilingual_2col else get_cell_plain_text(tcs0[1])
+            en_ok0, _ = check_col2_en_compatibility(
+                inp_en=inp_en,
+                cand_en=live_en0,
+                is_exact_cn=(live_norm0 == inp_norm),
+                bilingual_2col=bilingual_2col,
+            )
+            if en_ok0 and live_norm0 and (
                 live_norm0 == inp_norm
                 or (matched_cn_norm and live_norm0 == matched_cn_norm)
                 or best_local_cn_similarity(inp_cn, live_norm0) >= 0.85
@@ -824,12 +914,24 @@ def _resolve_live_source_row(
         live_norm = normalize_cn(live_cn)
         if not live_norm:
             continue
-        if live_norm == inp_norm or (matched_cn_norm and live_norm == matched_cn_norm):
+        live_en = "" if bilingual_2col else get_cell_plain_text(tcs[1])
+        is_ex_cn = bool(live_norm == inp_norm or (matched_cn_norm and live_norm == matched_cn_norm))
+        en_ok, _ = check_col2_en_compatibility(
+            inp_en=inp_en,
+            cand_en=live_en,
+            is_exact_cn=is_ex_cn,
+            bilingual_2col=bilingual_2col,
+        )
+        if not en_ok:
+            continue
+        if is_ex_cn:
             return idx, tcs
         csim = best_local_cn_similarity(inp_cn, live_norm)
         if csim < 0.72:
             continue
-        esc = 0.5 if bilingual_2col else compute_en_overlap_score(inp_en, get_cell_plain_text(tcs[1]))
+        esc = 0.5 if bilingual_2col else compute_en_overlap_score(inp_en, live_en)
+        if not bilingual_2col and esc < 0.12:
+            continue
         rank = 0.72 * csim + 0.28 * esc
         if rank > best_rank:
             best_rank = rank
@@ -847,6 +949,7 @@ def main():
     parser.add_argument("--library", required=True, help="Path to target language total library directory")
     parser.add_argument("--workdir", required=True, help="Directory to store intermediate JSON manifest")
     parser.add_argument("--lang", default="", help="Optional explicit language code (e.g. FR, PT)")
+    parser.add_argument("--source-doc-name", default="", help="Optional original input document display name")
     parser.add_argument(
         "--force-full-diff",
         action="store_true",
@@ -856,6 +959,7 @@ def main():
 
     cfg = load_config()
     inp_path = Path(args.input).resolve()
+    source_doc_name = (args.source_doc_name or "").strip() or inp_path.name
     lib_dir = Path(args.library).resolve()
     workdir = Path(args.workdir).resolve()
     workdir.mkdir(parents=True, exist_ok=True)
@@ -949,25 +1053,34 @@ def main():
                     if args.force_full_diff or not any_doc_shading:
                         inp_fills = ["NONE_FULL"] * len(inp_en)
 
-                matched_row, match_conf, match_stage = search_library_row_5stage(
+                matched_row, match_conf, match_stage, reject_reason = search_library_row_5stage(
                     cur_title=cur_title,
                     tc1=tcs[0],
                     tc2=tcs[1],
                     inp_cn=inp_cn,
                     inp_en=inp_en,
                     lib_index=lib_index,
+                    bilingual_2col=bilingual_2col,
+                    return_reason=True,
                 )
 
                 if matched_row is None:
                     cn_prev = normalize_cn(inp_cn)[:80]
                     title_disp = cur_title if cur_title else "<无标题>"
+                    eff_reason = reject_reason or "三语总库未找到对应段落"
                     print(
-                        f"⚠️ 未在总库匹配到原文，已跳过该行 [表格 {tbl_counter + 1} 第 {r_idx + 1} 行 | 标题: {title_disp}]: {cn_prev}"
+                        f"⚠️ {eff_reason}，已剔除并记录报告 [表格 {tbl_counter + 1} 第 {r_idx + 1} 行 | 标题: {title_disp}]: {cn_prev}"
                     )
                     skipped_rows.append({
+                        "source_doc_name": source_doc_name,
                         "body_idx": body_idx,
+                        "table_idx": tbl_counter,
+                        "tbl_idx": tbl_counter,
                         "row_idx": r_idx,
                         "article_title": cur_title,
+                        "reason": eff_reason,
+                        "cn_text": inp_cn.strip(),
+                        "en_text": inp_en.strip(),
                         "cn_preview": cn_prev,
                     })
                     continue
@@ -975,11 +1088,17 @@ def main():
                 src_file = lib_index.resolve_file_path(matched_row["rel_path"])
                 if not src_file.exists():
                     cn_prev = normalize_cn(inp_cn)[:80]
-                    print(f"⚠️ 总库文件已被移除，跳过该行 [{src_file.name}]: {cn_prev}")
+                    print(f"⚠️ 总库文件已被移除，已剔除该行 [{src_file.name}]: {cn_prev}")
                     skipped_rows.append({
+                        "source_doc_name": source_doc_name,
                         "body_idx": body_idx,
+                        "table_idx": tbl_counter,
+                        "tbl_idx": tbl_counter,
                         "row_idx": r_idx,
                         "article_title": cur_title,
+                        "reason": f"总库文件不存在（{src_file.name}）",
+                        "cn_text": inp_cn.strip(),
+                        "en_text": inp_en.strip(),
                         "cn_preview": cn_prev,
                     })
                     continue
@@ -1006,11 +1125,17 @@ def main():
                 )
                 if live_tcs is None:
                     cn_prev = normalize_cn(inp_cn)[:80]
-                    print(f"⚠️ 总库文件《{src_file.name}》实时校验未找到对应有效段落，已跳过该行: {cn_prev}")
+                    print(f"⚠️ 总库文件《{src_file.name}》实时校验未找到匹配中英段落，已剔除该行: {cn_prev}")
                     skipped_rows.append({
+                        "source_doc_name": source_doc_name,
                         "body_idx": body_idx,
+                        "table_idx": tbl_counter,
+                        "tbl_idx": tbl_counter,
                         "row_idx": r_idx,
                         "article_title": cur_title,
+                        "reason": "总库第 2 列英文未找到匹配内容",
+                        "cn_text": inp_cn.strip(),
+                        "en_text": inp_en.strip(),
                         "cn_preview": cn_prev,
                     })
                     continue

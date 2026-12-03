@@ -51,7 +51,9 @@ from sheets_reader import (  # noqa: E402
     GoogleOAuthManager,
     ParsedSheetData,
     ProofreadRow,
+    _THAI_HINT_RE,
     clean_cell_spaces,
+    has_thai_chars,
     is_google_sheet_url,
     load_proofread_table,
     parse_title_link_table,
@@ -75,6 +77,36 @@ _PUNCT_SPACE_RE = re.compile(r"[ \t]+([,;:!?，。；：！？]|\.(?!\.))")
 _DOUBLE_SPACE_RE = re.compile(r"[ \t]{2,}")
 _TOKEN_RE = re.compile(r"\S+|\s+")
 _CN_CHAR_OR_WORD_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]|[A-Za-z0-9]+|\s+|[^\w\s]")
+
+
+def _needs_xml_space_preserve(text: Optional[str]) -> bool:
+    """Return True if `<w:t>` / `<w:delText>` needs `xml:space="preserve"` (leading/trailing ws, double spaces, or tabs)."""
+    if not text:
+        return False
+    return bool(text[0].isspace() or text[-1].isspace() or "  " in text or "\t" in text)
+
+
+def ensure_xml_space_preserve_in_element(root: Optional[ET.Element]) -> None:
+    """Ensure every `<w:t>` and `<w:delText>` with leading/trailing or consecutive spaces sets `xml:space="preserve"`."""
+    if root is None:
+        return
+    t_tags = {f"{W}t", f"{W}delText"}
+    for el in root.iter():
+        if el.tag in t_tags and _needs_xml_space_preserve(el.text):
+            el.set(XML_SPACE, "preserve")
+
+
+def is_thai_target(lang_code: str = "", *names_or_texts: str) -> bool:
+    """Return True if `lang_code == 'TH'`, any path/filename hints Thai, or any text contains Thai script (`U+0E00..U+0E7F`)."""
+    if (lang_code or "").strip().upper() == "TH":
+        return True
+    for item in names_or_texts:
+        if not item:
+            continue
+        s = str(item)
+        if has_thai_chars(s) or _THAI_HINT_RE.search(s):
+            return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -119,7 +151,7 @@ def reject_all_revisions_in_cell(tc: ET.Element) -> None:
                     if sub_loc == "r":
                         for dt in sub.findall("w:delText", NS):
                             dt.tag = f"{W}t"
-                            if dt.text and (dt.text[0].isspace() or dt.text[-1].isspace()):
+                            if _needs_xml_space_preserve(dt.text):
                                 dt.set(XML_SPACE, "preserve")
                         new_children.append(sub)
                     elif sub_loc in ("commentRangeStart", "commentRangeEnd"):
@@ -133,9 +165,10 @@ def reject_all_revisions_in_cell(tc: ET.Element) -> None:
 
 
 def accept_all_revisions_in_cell_safe(tc: ET.Element) -> None:
-    """Unwrap `<w:sdt>` and accept all track changes in `tc`."""
+    """Unwrap `<w:sdt>`, accept all track changes in `tc`, and preserve `xml:space` on multi-space `<w:t>` runs."""
     unwrap_sdt_in_element(tc)
     docx_xml_utils.accept_all_revisions_in_cell(tc)
+    ensure_xml_space_preserve_in_element(tc)
 
 
 def strip_comments_in_cell(tc: ET.Element) -> None:
@@ -218,31 +251,53 @@ def cell_has_cyan_rv(tc2: ET.Element) -> bool:
     return False
 
 
-def _norm_compare_text(s: str) -> str:
-    s = (s or "").replace("\u00A0", " ").replace("\r\n", "\n").replace("\r", "\n")
-    s = re.sub(r"[ \t]+", " ", s)
-    lines = [ln.strip() for ln in s.split("\n") if ln.strip()]
+def _norm_compare_text(s: str, preserve_double_spaces: bool = False) -> str:
+    raw = (s or "").replace("\u00A0", " ").replace("\r\n", "\n").replace("\r", "\n")
+    keep_dbl = preserve_double_spaces or has_thai_chars(raw)
+    if not keep_dbl:
+        raw = re.sub(r"[ \t]+", " ", raw)
+    lines = [ln.strip(" \t") for ln in raw.split("\n") if ln.strip()]
     return "\n".join(lines)
 
 
-def _norm_compare_flat_ws(s: str) -> str:
+def _norm_compare_flat_ws(s: str, preserve_double_spaces: bool = False) -> str:
     """
     Normalize text for consistency comparison by treating paragraph breaks (`\\n`) and multiple spaces
-    identically to single spaces (and stripping space before punctuation), so isolated RV paragraphs split
-    by blank lines in `发稿` Col 3 are recognized as 100% consistent with single-paragraph library text.
+    identically to single spaces (unless `preserve_double_spaces` / Thai, where internal double spaces are significant
+    sentence stops and must NOT be equated to single spaces!).
     """
-    s = (s or "").replace("\u00A0", " ")
-    s = re.sub(r"\s+", " ", s).strip()
-    s = _PUNCT_SPACE_RE.sub(r"\1", s)
-    return s
+    raw = (s or "").replace("\u00A0", " ")
+    if preserve_double_spaces or has_thai_chars(raw):
+        flat = re.sub(r"[ \t]*[\r\n]+[ \t]*", "  ", raw).strip(" \t\r\n")
+        return flat
+    s_clean = re.sub(r"\s+", " ", raw).strip()
+    s_clean = _PUNCT_SPACE_RE.sub(r"\1", s_clean)
+    return s_clean
 
 
-def _align_sent_text_breaks_to_library(sent_text: str, lib_text: str) -> str:
+def _align_sent_text_breaks_to_library(sent_text: str, lib_text: str, preserve_double_spaces: bool = False) -> str:
     """
     If `sent_text` has identical wording to `lib_text` modulo artificial paragraph breaks (`\\n\\n`),
     return `lib_text` so Step 1B / Step 3 diffs never produce fake newline revisions or boundary collisions.
     """
     if not sent_text or not lib_text:
+        return sent_text
+    keep_dbl = preserve_double_spaces or has_thai_chars(sent_text) or has_thai_chars(lib_text)
+    if keep_dbl:
+        l_norm = (lib_text or "").replace("\u00A0", " ").strip()
+        s_norm = (sent_text or "").replace("\u00A0", " ").strip()
+        if s_norm == l_norm:
+            return lib_text
+        # Check if artificial RV `\n+` breaks in `sent_text` correspond to `"  "` or `" "` in `lib_text`
+        for joiner in ("  ", " "):
+            if re.sub(r"[ \t]*[\r\n]+[ \t]*", joiner, s_norm).strip() == l_norm:
+                return lib_text
+        # Also allow mixed `" "` / `"  "` ONLY at `\n+` break positions while keeping all non-newline spaces exact
+        parts = [re.escape(p) for p in re.split(r"[ \t]*[\r\n]+[ \t]*", s_norm) if p]
+        if len(parts) >= 2:
+            pat = r"^(?:" + r"[ ]{1,2}".join(parts) + r")$"
+            if re.match(pat, l_norm):
+                return lib_text
         return sent_text
     if _norm_compare_flat_ws(sent_text) == _norm_compare_flat_ws(lib_text):
         return lib_text
@@ -607,7 +662,7 @@ def _overlay_run_shading_preserve_existing(
                         r_copy.remove(old_t)
                     t_el = ET.SubElement(r_copy, f"{W}t")
                     t_el.text = piece
-                    if piece[0].isspace() or piece[-1].isspace():
+                    if _needs_xml_space_preserve(piece):
                         t_el.set(XML_SPACE, "preserve")
                     new_children.append(r_copy)
                 else:
@@ -624,7 +679,7 @@ def _overlay_run_shading_preserve_existing(
                     )
                     t_el = ET.SubElement(r_copy, f"{W}t")
                     t_el.text = piece
-                    if piece[0].isspace() or piece[-1].isspace():
+                    if _needs_xml_space_preserve(piece):
                         t_el.set(XML_SPACE, "preserve")
                     new_children.append(r_copy)
                 i = j
@@ -673,7 +728,7 @@ def _build_runs_from_char_styles(
             r_el.append(copy.deepcopy(use_rPr))
         t_el = ET.SubElement(r_el, f"{W}t")
         t_el.text = s
-        if s[0].isspace() or s[-1].isspace():
+        if _needs_xml_space_preserve(s):
             t_el.set(XML_SPACE, "preserve")
         runs.append(r_el)
 
@@ -1017,7 +1072,7 @@ def add_comment_to_cell(
         cr = ET.SubElement(cp, f"{W}r")
         ct = ET.SubElement(cr, f"{W}t")
         ct.text = ln
-        if ln and (ln[0].isspace() or ln[-1].isspace()):
+        if _needs_xml_space_preserve(ln):
             ct.set(XML_SPACE, "preserve")
 
     pPr = p.find("w:pPr", NS)
@@ -1036,7 +1091,9 @@ def save_docx_without_track_revisions_flag(
     ns_pairs: Sequence[Tuple[str, str]],
     comments_root: Optional[ET.Element] = None,
 ) -> None:
-    """Save `.docx`, slim embedded fonts/thumbnails, and disable `<w:trackRevisions/>` inside `word/settings.xml`."""
+    """Save `.docx`, slim embedded fonts/thumbnails, preserve multi-space `<w:t>`, and disable `<w:trackRevisions/>`."""
+    ensure_xml_space_preserve_in_element(root)
+    ensure_xml_space_preserve_in_element(comments_root)
     docx_xml_utils.save_docx_xml(
         src_path,
         dst_path,
@@ -1145,6 +1202,7 @@ def _detect_col3_anomalies(
     sent_col3_clean: str,
     ret_col3_clean: str,
     ret_col3_comments: Sequence[str],
+    is_thai: bool = False,
 ) -> List[str]:
     """
     Detect structural/severe errors in translator's Col 3 revision (NOT grammar/wording nitpicking):
@@ -1156,7 +1214,9 @@ def _detect_col3_anomalies(
     """
     issues: List[str] = []
     has_c2_edit = _norm_compare_text(sent_col2_rej) != _norm_compare_text(ret_col2_clean) or cell_has_sent_edits(sent_tc2)
-    c3_changed = _norm_compare_text(sent_col3_clean) != _norm_compare_text(ret_col3_clean)
+    c3_changed = _norm_compare_text(sent_col3_clean, preserve_double_spaces=is_thai) != _norm_compare_text(
+        ret_col3_clean, preserve_double_spaces=is_thai
+    )
     is_cyan = cell_has_cyan_rv(sent_tc2)
 
     if not has_c2_edit:
@@ -1170,8 +1230,8 @@ def _detect_col3_anomalies(
         return issues
 
     # 2. Check sentence deletion / truncation
-    old_sents = [s.strip() for s in _SENT_SPLIT_RE.split(sent_col3_clean.strip()) if s.strip()]
-    new_sents = [s.strip() for s in _SENT_SPLIT_RE.split(ret_col3_clean.strip()) if s.strip()]
+    old_sents = [x["text"] for x in split_sentences_with_spans(sent_col3_clean.strip(), is_thai=is_thai)]
+    new_sents = [x["text"] for x in split_sentences_with_spans(ret_col3_clean.strip(), is_thai=is_thai)]
     en_old_len = max(1, len(sent_col2_rej.strip()))
     en_new_len = max(1, len(ret_col2_clean.strip()))
     en_ratio = en_new_len / en_old_len
@@ -1221,29 +1281,855 @@ def _detect_col3_anomalies(
 
 
 # ---------------------------------------------------------------------------
+# Step 1B+: RV (Cyan) & UP (Yellow) Adjacent Sentence Consistency Checker
+# ---------------------------------------------------------------------------
+
+NEIGHBOR_REPORT_HEADERS = [
+    "回稿文档 / 涉及篇目",
+    "段落行",
+    "改点类型",
+    "问题原因",
+    "英文前后邻句摘要",
+    "外文前后邻句摘要",
+]
+NEIGHBOR_REPORT_WIDTHS = [2400, 850, 950, 3370, 3500, 3500]
+
+_ABBREV_WORDS = {"vol", "mr", "mrs", "ms", "dr", "st", "vs", "etc", "no", "fig", "chap", "ch", "pt", "p", "pp"}
+_CLOSING_CHARS_SET = set('”"’\'」』）)》】»“„›]')
+_SENT_FINAL_PUNCT_SET = set(".?!。？！…။।។")
+_INCOMPLETE_TRAIL_PUNCT_SET = set("—–-,;:，；：、")
+_CJK_SCRIPT_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff]")
+_HANGUL_SCRIPT_RE = re.compile(r"[\uac00-\ud7af]")
+_SE_ASIAN_NOSPACE_RE = re.compile(r"[\u0e00-\u0e7f\u0e80-\u0eff\u1000-\u109f\u1780-\u17ff]")
+
+
+def split_sentences_with_spans(text: str, is_thai: bool = False) -> List[dict]:
+    """
+    Split `text` into sentence dicts `{"idx", "start", "end", "text"}`.
+    Handles Western `.?!`, CJK `。？！`, Myanmar/Hindi/Khmer stops, paragraph breaks,
+    and Thai double-space sentence boundaries (`"  "`).
+    """
+    s = text or ""
+    n = len(s)
+    if not s.strip():
+        return []
+    eff_thai = is_thai or has_thai_chars(s)
+    boundaries: List[int] = []
+    i = 0
+    while i < n:
+        ch = s[i]
+        if ch == "\n":
+            j = i + 1
+            while j < n and s[j] in " \t\r\n":
+                j += 1
+            boundaries.append(j)
+            i = j
+            continue
+
+        if eff_thai and ch == " " and i + 1 < n and s[i + 1] == " ":
+            j = i + 2
+            while j < n and s[j] == " ":
+                j += 1
+            boundaries.append(j)
+            i = j
+            continue
+
+        if ch in _SENT_FINAL_PUNCT_SET:
+            j = i + 1
+            while j < n and s[j] in _SENT_FINAL_PUNCT_SET:
+                j += 1
+            if ch == "." and j - i == 1:
+                if j < n and s[j].isalnum():
+                    i = j
+                    continue
+                w_end = i
+                w_start = i
+                while w_start > 0 and s[w_start - 1].isalpha():
+                    w_start -= 1
+                prev_word = s[w_start:w_end].lower()
+                if prev_word in _ABBREV_WORDS or (len(prev_word) == 1 and s[w_start:w_end].isupper()):
+                    i = j
+                    continue
+            while j < n and s[j] in _CLOSING_CHARS_SET:
+                j += 1
+            is_cjk_stop = ch in "。？！…။।។"
+            if is_cjk_stop or j >= n or s[j].isspace():
+                while j < n and s[j] in " \t":
+                    j += 1
+                boundaries.append(j)
+                i = j
+                continue
+        i += 1
+
+    cuts = [0] + [b for b in boundaries if 0 < b < n] + [n]
+    out: List[dict] = []
+    for k in range(len(cuts) - 1):
+        a, b = cuts[k], cuts[k + 1]
+        while a < b and s[a].isspace():
+            a += 1
+        while b > a and s[b - 1].isspace():
+            b -= 1
+        if a < b:
+            out.append({"idx": len(out), "start": a, "end": b, "text": s[a:b]})
+    return out
+
+
+def extract_cell_edit_spans(tc: ET.Element, is_sent_col3: bool = False) -> Tuple[str, List[Tuple[int, int, str]]]:
+    """
+    Accept revisions on a working copy of `tc` while capturing character intervals `(start, end, kind)`
+    where `kind` is `'RV'` (`cyan`/`blue`/`darkCyan`, or `lightGray`/`darkGray` in `发稿` Col 3)
+    or `'UP'` (`yellow` highlight, `<w:ins>`/`<w:del>` track changes, or `shd:D9EEF7` in `发稿` Col 3).
+    """
+    work = copy.deepcopy(tc)
+    unwrap_sdt_in_element(work)
+
+    # Mark unhighlighted <w:ins> runs as UP (`yellow`) before accepting track changes
+    for ins_el in work.findall(".//w:ins", NS):
+        for r in ins_el.findall(".//w:r", NS):
+            rPr = r.find("w:rPr", NS)
+            if rPr is None:
+                rPr = ET.Element(f"{W}rPr")
+                r.insert(0, rPr)
+            if rPr.find("w:highlight", NS) is None:
+                docx_xml_utils.insert_rpr_child_ordered(
+                    rPr, ET.Element(f"{W}highlight", {f"{W}val": "yellow"})
+                )
+
+    # If standalone <w:del> exists without adjacent <w:ins>, mark nearest neighbor run as UP
+    for p in work.findall(".//w:p", NS):
+        ch_list = list(p)
+        for idx_c, ch in enumerate(ch_list):
+            if ch.tag.split("}")[-1] == "del":
+                has_adj_ins = (
+                    (idx_c > 0 and ch_list[idx_c - 1].tag.split("}")[-1] == "ins")
+                    or (idx_c + 1 < len(ch_list) and ch_list[idx_c + 1].tag.split("}")[-1] == "ins")
+                )
+                if not has_adj_ins:
+                    for off in (idx_c + 1, idx_c - 1):
+                        if 0 <= off < len(ch_list) and ch_list[off].tag.split("}")[-1] == "r":
+                            rPr = ch_list[off].find("w:rPr", NS)
+                            if rPr is None:
+                                rPr = ET.Element(f"{W}rPr")
+                                ch_list[off].insert(0, rPr)
+                            if rPr.find("w:highlight", NS) is None:
+                                docx_xml_utils.insert_rpr_child_ordered(
+                                    rPr, ET.Element(f"{W}highlight", {f"{W}val": "yellow"})
+                                )
+                            break
+
+    accept_all_revisions_in_cell_safe(work)
+
+    chars: List[str] = []
+    tags: List[str] = []
+    paras = work.findall("w:p", NS)
+    for p_i, p in enumerate(paras):
+        for r in p.findall(".//w:r", NS):
+            txt = "".join(t.text or "" for t in r.findall("w:t", NS))
+            if not txt:
+                continue
+            hl = r.find("./w:rPr/w:highlight", NS)
+            shd = r.find("./w:rPr/w:shd", NS)
+            hl_val = hl.attrib.get(f"{W}val", "") if hl is not None else ""
+            shd_val = (shd.attrib.get(f"{W}fill", "") if shd is not None else "").upper()
+            kind = ""
+            if hl_val in RV_HIGHLIGHT_VALS or (is_sent_col3 and hl_val in ("lightGray", "darkGray")):
+                kind = "RV"
+            elif hl_val == "yellow":
+                kind = "UP"
+            elif is_sent_col3 and shd_val == "D9EEF7":
+                kind = "UP"
+            for ch in txt:
+                chars.append(ch)
+                tags.append(kind)
+        if p_i < len(paras) - 1:
+            chars.append("\n")
+            tags.append("")
+
+    # Bridge tiny whitespace/punctuation gaps between identical non-empty tags
+    n = len(tags)
+    i = 0
+    while i < n:
+        if not tags[i]:
+            j = i
+            while j < n and not tags[j]:
+                j += 1
+            gap = "".join(chars[i:j])
+            if i > 0 and j < n and tags[i - 1] == tags[j] and tags[i - 1] and len(gap.strip()) <= 2:
+                for k in range(i, j):
+                    tags[k] = tags[i - 1]
+            i = j
+        else:
+            i += 1
+
+    spans: List[Tuple[int, int, str]] = []
+    i = 0
+    while i < n:
+        if tags[i]:
+            k = tags[i]
+            j = i + 1
+            while j < n and tags[j] == k:
+                j += 1
+            s_i, e_i = i, j
+            while s_i < e_i and chars[s_i].isspace():
+                s_i += 1
+            while e_i > s_i and chars[e_i - 1].isspace():
+                e_i -= 1
+            if s_i < e_i:
+                spans.append((s_i, e_i, k))
+            i = j
+        else:
+            i += 1
+
+    return "".join(chars), spans
+
+
+def _sent_similarity(a: str, b: str) -> float:
+    na = re.sub(r"\s+", " ", (a or "").strip()).lower()
+    nb = re.sub(r"\s+", " ", (b or "").strip()).lower()
+    if not na or not nb:
+        return 0.0
+    if na == nb:
+        return 1.0
+    return difflib.SequenceMatcher(None, na, nb, autojunk=False).ratio()
+
+
+def _best_window_containment(needle: str, haystack: str) -> float:
+    """Measure how much of `needle` is preserved inside `haystack` (handles `;` / `,` sentence merges)."""
+    nd = re.sub(r"\s+", " ", (needle or "").strip()).lower()
+    hy = re.sub(r"\s+", " ", (haystack or "").strip()).lower()
+    if not nd or not hy:
+        return 0.0
+    if nd in hy:
+        return 1.0
+    if len(hy) <= len(nd) * 1.25:
+        return difflib.SequenceMatcher(None, nd, hy, autojunk=False).ratio()
+    sm = difflib.SequenceMatcher(None, nd, hy, autojunk=False)
+    matched = sum(b.size for b in sm.get_matching_blocks())
+    return matched / max(1, len(nd))
+
+
+def _effective_en_comparable_len(text: str) -> float:
+    """Scale character count of `text` to an English-comparable length across CJK / Hangul / SE Asian / Latin scripts."""
+    s = (text or "").strip()
+    if not s:
+        return 0.0
+    no_ws = re.sub(r"\s+", "", s)
+    if _CJK_SCRIPT_RE.search(no_ws):
+        return len(no_ws) * 2.6
+    if _HANGUL_SCRIPT_RE.search(no_ws):
+        return len(no_ws) * 1.85
+    if _SE_ASIAN_NOSPACE_RE.search(no_ws):
+        return len(no_ws) * 1.15
+    return float(len(s))
+
+
+def _ends_with_complete_sentence(text: str, is_thai: bool = False) -> Tuple[bool, str]:
+    raw = text or ""
+    if not raw.strip():
+        return False, ""
+    if (is_thai or has_thai_chars(raw)) and re.search(r"[ ]{2,}$", raw.rstrip("\r\n\t")):
+        return True, "  "
+    s = raw.rstrip()
+    while s and s[-1] in _CLOSING_CHARS_SET:
+        s = s[:-1].rstrip()
+    if not s:
+        return False, ""
+    ch = s[-1]
+    return (ch in _SENT_FINAL_PUNCT_SET), ch
+
+
+def _infer_diff_spans_when_unhighlighted(
+    old_text: str,
+    new_text: str,
+    default_kind: str = "UP",
+) -> List[Tuple[int, int, str]]:
+    """Fallback span detector when `回稿` Col 3 had highlights/revisions stripped cleanly."""
+    if not old_text.strip() or not new_text.strip() or old_text == new_text:
+        return []
+    o_toks = _TOKEN_RE.findall(old_text)
+    n_toks = _TOKEN_RE.findall(new_text)
+    n_offsets: List[Tuple[int, int]] = []
+    pos = 0
+    for tk in n_toks:
+        n_offsets.append((pos, pos + len(tk)))
+        pos += len(tk)
+    sm = difflib.SequenceMatcher(None, o_toks, n_toks, autojunk=False)
+    spans: List[Tuple[int, int, str]] = []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag in ("replace", "insert") and j1 < j2:
+            s_c = n_offsets[j1][0]
+            e_c = n_offsets[j2 - 1][1]
+            if new_text[s_c:e_c].strip():
+                spans.append((s_c, e_c, default_kind))
+    return spans
+
+
+def _spans_to_sentence_blocks(sents: List[dict], spans: Sequence[Tuple[int, int, str]]) -> List[dict]:
+    """Group sentence-overlapping `(start, end, kind)` spans into contiguous sentence-level RV/UP blocks."""
+    if not sents or not spans:
+        return []
+    sent_kinds: List[str] = [""] * len(sents)
+    sent_raw_bounds: List[Optional[Tuple[int, int]]] = [None] * len(sents)
+    for sp_s, sp_e, kind in spans:
+        for si, st in enumerate(sents):
+            if min(sp_e, st["end"]) > max(sp_s, st["start"]):
+                if sent_kinds[si] != "RV":
+                    sent_kinds[si] = kind
+                cur_b = sent_raw_bounds[si]
+                sent_raw_bounds[si] = (
+                    min(cur_b[0], sp_s) if cur_b else sp_s,
+                    max(cur_b[1], sp_e) if cur_b else sp_e,
+                )
+
+    blocks: List[dict] = []
+    i = 0
+    while i < len(sents):
+        if sent_kinds[i]:
+            k = sent_kinds[i]
+            j = i + 1
+            while j < len(sents) and sent_kinds[j] == k:
+                j += 1
+            raw_s = min(sent_raw_bounds[x][0] for x in range(i, j) if sent_raw_bounds[x] is not None)
+            raw_e = max(sent_raw_bounds[x][1] for x in range(i, j) if sent_raw_bounds[x] is not None)
+            blocks.append({
+                "kind": k,
+                "s_start": i,
+                "s_end": j,
+                "raw_start": raw_s,
+                "raw_end": raw_e,
+                "text": " ".join(sents[x]["text"] for x in range(i, j)),
+                "prev_sent": sents[i - 1]["text"] if i > 0 else "",
+                "next_sent": sents[j]["text"] if j < len(sents) else "",
+            })
+            i = j
+        else:
+            i += 1
+    return blocks
+
+
+def check_row_neighbor_consistency(
+    sent_tc2: ET.Element,
+    ret_tc2: ET.Element,
+    sent_tc3: ET.Element,
+    ret_tc3: ET.Element,
+    sent_c2_rej: str,
+    ret_c2_clean: str,
+    sent_c3_clean: str,
+    ret_c3_clean: str,
+    is_thai: bool = False,
+) -> List[dict]:
+    """
+    Inspect every Cyan (`RV`) and Yellow (`UP`) edit block in a row, verifying the immediately
+    preceding sentence (`前一句`) and following sentence (`后一句`) between Col 2 and Col 3:
+      1. Old-translation forgot-to-delete / duplicate sentence (`疑似旧译文漏删导致重句/错位`);
+      2. Adjacent unedited normal sentence lost / overwritten (`疑似误删或覆盖了改点前/后的正常外文句`);
+      3. Neighbor existence, incomplete clause/dash truncation (e.g. `image1.png`), and
+         3x+ length/word imbalance (`疑似改点前/后漏句` / `疑似改点前/后漏译/半句截断` / `长度比异常`).
+    """
+    findings: List[dict] = []
+    eff_thai = is_thai or has_thai_chars(sent_c3_clean) or has_thai_chars(ret_c3_clean)
+
+    en_txt_r, en_spans = extract_cell_edit_spans(ret_tc2, is_sent_col3=False)
+    if not en_spans:
+        en_txt_s, en_spans_s = extract_cell_edit_spans(sent_tc2, is_sent_col3=False)
+        if en_spans_s:
+            en_txt_r, en_spans = en_txt_s, en_spans_s
+        else:
+            en_txt_r = ret_c2_clean
+            en_spans = _infer_diff_spans_when_unhighlighted(sent_c2_rej, ret_c2_clean, "UP")
+    if not en_spans:
+        return findings
+
+    s_f_txt, s_f_spans = extract_cell_edit_spans(sent_tc3, is_sent_col3=True)
+    r_f_txt, r_f_spans = extract_cell_edit_spans(ret_tc3, is_sent_col3=False)
+    if not r_f_spans:
+        r_f_txt = ret_c3_clean
+        def_k = "RV" if (any(k == "RV" for _, _, k in en_spans) and len(en_spans) == 1) else "UP"
+        r_f_spans = _infer_diff_spans_when_unhighlighted(s_f_txt or sent_c3_clean, r_f_txt, def_k)
+    if not r_f_spans:
+        return findings
+
+    en_sents = split_sentences_with_spans(en_txt_r, is_thai=False)
+    s_f_sents = split_sentences_with_spans(s_f_txt or sent_c3_clean, is_thai=eff_thai)
+    r_f_sents = split_sentences_with_spans(r_f_txt, is_thai=eff_thai)
+
+    en_blocks = _spans_to_sentence_blocks(en_sents, en_spans)
+    s_f_rv_blocks = [
+        b for b in _spans_to_sentence_blocks(s_f_sents, [sp for sp in s_f_spans if sp[2] == "RV"]) if b["kind"] == "RV"
+    ]
+    r_f_blocks = _spans_to_sentence_blocks(r_f_sents, r_f_spans)
+    if not en_blocks or not r_f_blocks:
+        return findings
+
+    s_f_rv_indices = set()
+    for sb in s_f_rv_blocks:
+        for idx_s in range(sb["s_start"], sb["s_end"]):
+            s_f_rv_indices.add(idx_s)
+
+    # Pair English edit blocks with Returned Foreign edit blocks
+    paired_blocks: List[Tuple[dict, dict]] = []
+    if len(en_blocks) == len(r_f_blocks):
+        paired_blocks = list(zip(en_blocks, r_f_blocks))
+    else:
+        en_tot = max(1, len(en_sents))
+        rf_tot = max(1, len(r_f_sents))
+        used_rf = set()
+        for eb in en_blocks:
+            e_rel = eb["s_start"] / en_tot
+            best_j = -1
+            best_dist = 999.0
+            for j, rb in enumerate(r_f_blocks):
+                if j in used_rf:
+                    continue
+                kind_pen = 0.0 if rb["kind"] == eb["kind"] else 0.35
+                dist = abs((rb["s_start"] / rf_tot) - e_rel) + kind_pen
+                if dist < best_dist:
+                    best_dist = dist
+                    best_j = j
+            if best_j >= 0 and best_dist < 0.48:
+                used_rf.add(best_j)
+                paired_blocks.append((eb, r_f_blocks[best_j]))
+
+    s_norm_list = [re.sub(r"\s+", " ", x["text"].strip()).lower() for x in s_f_sents]
+    r_norm_list = [re.sub(r"\s+", " ", x["text"].strip()).lower() for x in r_f_sents]
+    sm_sents = difflib.SequenceMatcher(None, s_norm_list, r_norm_list, autojunk=False)
+    r_to_s_exact: Dict[int, int] = {}
+    for tag, i1, i2, j1, j2 in sm_sents.get_opcodes():
+        if tag == "equal":
+            for off in range(i2 - i1):
+                r_to_s_exact[j1 + off] = i1 + off
+
+    reported_lost_norms: set = set()
+
+    def _record(
+        kind: str,
+        issue_type: str,
+        reason: str,
+        eb: dict,
+        rb: dict,
+        side: str = "both",
+        f_prev_override: Optional[str] = None,
+        f_next_override: Optional[str] = None,
+        suspect_snippet: str = "",
+    ):
+        key = (kind, issue_type, rb["s_start"], rb["s_end"])
+        if any(f.get("_dedup") == key for f in findings):
+            return
+        findings.append({
+            "_dedup": key,
+            "kind": kind,
+            "side": side,
+            "issue_type": issue_type,
+            "reason": reason,
+            "en_block": eb["text"],
+            "f_block": rb["text"],
+            "en_prev": eb["prev_sent"],
+            "en_next": eb["next_sent"],
+            "f_prev": rb["prev_sent"] if f_prev_override is None else f_prev_override,
+            "f_next": rb["next_sent"] if f_next_override is None else f_next_override,
+            "suspect_snippet": suspect_snippet,
+        })
+
+    for eb_idx, (eb, rb) in enumerate(paired_blocks):
+        kind = "RV" if (eb["kind"] == "RV" or rb["kind"] == "RV") else "UP"
+
+        # 1A. Old RV sentence forgot-to-delete check
+        if kind == "RV":
+            for sb in s_f_rv_blocks:
+                sim_prev_old = _sent_similarity(rb["prev_sent"], sb["text"])
+                sim_next_old = _sent_similarity(rb["next_sent"], sb["text"])
+                if sim_prev_old >= 0.60:
+                    _record(
+                        kind,
+                        "疑似旧译文漏删导致重句/错位",
+                        f"青色(RV)改点块的【前一句】与发稿待重翻旧译文高度重合（相似度 {sim_prev_old:.0%}），译者疑似忘记删掉旧译句而直接追加/覆盖了新译句。",
+                        eb,
+                        rb,
+                        side="prev",
+                        suspect_snippet=rb["prev_sent"],
+                    )
+                    if sb["next_sent"] and eb["next_sent"]:
+                        best_match_r = max((_sent_similarity(sb["next_sent"], x["text"]) for x in r_f_sents), default=0.0)
+                        if best_match_r < 0.55 and _best_window_containment(sb["next_sent"], r_f_txt) < 0.55:
+                            reported_lost_norms.add(re.sub(r"\s+", " ", sb["next_sent"].strip()).lower()[:60])
+                            _record(
+                                kind,
+                                "疑似误删或覆盖了改点后的正常外文句",
+                                f"发稿中紧随青色(RV)旧句之后的正常未改外文句「{sb['next_sent'][:90]}」（对应英文后句「{eb['next_sent'][:90]}」）在回稿中彻底消失，疑似被新译文覆盖！",
+                                eb,
+                                rb,
+                                side="next",
+                                suspect_snippet=rb["text"][:100],
+                            )
+                if sim_next_old >= 0.60:
+                    _record(
+                        kind,
+                        "疑似旧译文漏删导致重句/错位",
+                        f"青色(RV)改点块的【后一句】与发稿待重翻旧译文高度重合（相似度 {sim_next_old:.0%}），译者疑似忘记删除旧译句。",
+                        eb,
+                        rb,
+                        side="next",
+                        suspect_snippet=rb["next_sent"],
+                    )
+                    if sb["prev_sent"] and eb["prev_sent"]:
+                        best_match_r = max((_sent_similarity(sb["prev_sent"], x["text"]) for x in r_f_sents), default=0.0)
+                        if best_match_r < 0.55 and _best_window_containment(sb["prev_sent"], r_f_txt) < 0.55:
+                            reported_lost_norms.add(re.sub(r"\s+", " ", sb["prev_sent"].strip()).lower()[:60])
+                            _record(
+                                kind,
+                                "疑似误删或覆盖了改点前的正常外文句",
+                                f"发稿中紧邻青色(RV)旧句之前的正常未改外文句「{sb['prev_sent'][:90]}」（对应英文前句「{eb['prev_sent'][:90]}」）在回稿中彻底消失，疑似被新译文覆盖！",
+                                eb,
+                                rb,
+                                side="prev",
+                                suspect_snippet=rb["text"][:100],
+                            )
+
+        # 1B. Self-duplication check (for BOTH RV and UP): adjacent sentence highly similar to edited block itself
+        if len(rb["text"]) >= 20:
+            sim_self_prev = _sent_similarity(rb["prev_sent"], rb["text"])
+            en_self_prev = _sent_similarity(eb["prev_sent"], eb["text"])
+            if sim_self_prev >= 0.60 and en_self_prev < 0.50:
+                _record(
+                    kind,
+                    "疑似旧译文漏删导致重句/错位",
+                    f"{kind}改点块的【前一句】与当前新改译句高度重复（相似度 {sim_self_prev:.0%}），疑似旧译句漏删导致重句。",
+                    eb,
+                    rb,
+                    side="prev",
+                    suspect_snippet=rb["prev_sent"],
+                )
+            sim_self_next = _sent_similarity(rb["next_sent"], rb["text"])
+            en_self_next = _sent_similarity(eb["next_sent"], eb["text"])
+            if sim_self_next >= 0.60 and en_self_next < 0.50:
+                _record(
+                    kind,
+                    "疑似旧译文漏删导致重句/错位",
+                    f"{kind}改点块的【后一句】与当前新改译句高度重复（相似度 {sim_self_next:.0%}），疑似旧译句漏删导致重句。",
+                    eb,
+                    rb,
+                    side="next",
+                    suspect_snippet=rb["next_sent"],
+                )
+
+        # 2. Adjacent unedited normal sentence in `发稿` lost/overwritten in `回稿` (for BOTH RV and UP)
+        if s_f_sents:
+            r_anchor_left = max((ri for ri in r_to_s_exact if ri < rb["s_start"]), default=None)
+            r_anchor_right = min((ri for ri in r_to_s_exact if ri >= rb["s_end"]), default=None)
+            s_bound_left = (r_to_s_exact[r_anchor_left] + 1) if r_anchor_left is not None else 0
+            s_bound_right = r_to_s_exact[r_anchor_right] if r_anchor_right is not None else len(s_f_sents)
+
+            if 0 <= s_bound_left < s_bound_right <= len(s_f_sents):
+                r_win_lo = (r_anchor_left + 1) if r_anchor_left is not None else 0
+                r_win_hi = r_anchor_right if r_anchor_right is not None else len(r_f_sents)
+                r_win_blob = " ".join(r_f_sents[x]["text"] for x in range(r_win_lo, r_win_hi))
+                # Estimate old center of the edit inside [s_bound_left, s_bound_right)
+                rv_in_win = [x for x in range(s_bound_left, s_bound_right) if x in s_f_rv_indices]
+                if rv_in_win:
+                    old_edit_mid = (rv_in_win[0] + rv_in_win[-1]) * 0.5
+                else:
+                    best_s_match = max(
+                        range(s_bound_left, s_bound_right),
+                        key=lambda si: _sent_similarity(s_f_sents[si]["text"], rb["text"]),
+                    )
+                    old_edit_mid = float(best_s_match)
+
+                for s_idx in range(s_bound_left, s_bound_right):
+                    if s_idx in s_f_rv_indices:
+                        continue
+                    old_cand = s_f_sents[s_idx]["text"]
+                    if len(old_cand) < 10:
+                        continue
+                    norm_key_60 = re.sub(r"\s+", " ", old_cand.strip()).lower()[:60]
+                    if norm_key_60 in reported_lost_norms:
+                        continue
+                    max_sim_r = max(
+                        (
+                            _sent_similarity(old_cand, x["text"])
+                            for x in r_f_sents[max(0, r_win_lo - 1) : min(len(r_f_sents), r_win_hi + 1)]
+                        ),
+                        default=0.0,
+                    )
+                    win_cov = _best_window_containment(old_cand, r_win_blob)
+                    if max_sim_r < 0.48 and win_cov < 0.52:
+                        is_before = (s_idx < old_edit_mid) and bool(eb["prev_sent"])
+                        if not eb["next_sent"] and eb["prev_sent"]:
+                            is_before = True
+                        pos_lbl = "前" if is_before else "后"
+                        en_ref = eb["prev_sent"] if is_before else (eb["next_sent"] or eb["prev_sent"])
+                        reported_lost_norms.add(norm_key_60)
+                        _record(
+                            kind,
+                            f"疑似误删或覆盖了改点{pos_lbl}的正常外文句",
+                            f"发稿中紧邻{kind}改点块{pos_lbl}的正常未改外文句「{old_cand[:90]}」（对应英文{pos_lbl}句「{en_ref[:90]}」）在回稿中消失，疑似被误删或覆盖！",
+                            eb,
+                            rb,
+                            side="prev" if is_before else "next",
+                            suspect_snippet=rb["prev_sent"] if is_before else rb["text"][:80],
+                        )
+
+        # 3. English-vs-Foreign Neighbor Existence, Incomplete Dash/Clause Truncation (`image1.png`), & Length Ratio
+        en_prefix = en_txt_r[: eb["raw_start"]]
+        f_prefix = r_f_txt[: rb["raw_start"]]
+        en_suffix = en_txt_r[eb["raw_end"] :]
+        f_suffix = r_f_txt[rb["raw_end"] :]
+
+        en_starts_new_sent = (not en_prefix.strip()) or _ends_with_complete_sentence(en_prefix, is_thai=False)[0]
+        en_ends_full_sent = _ends_with_complete_sentence(en_txt_r[: eb["raw_end"]], is_thai=False)[0]
+
+        # 3A. Existence mismatch at paragraph start / end
+        if en_starts_new_sent and eb["prev_sent"] and len(eb["prev_sent"]) >= 8 and not f_prefix.strip():
+            _record(
+                kind,
+                "疑似改点前漏句（外文改点前无前句）",
+                f"英文在{kind}改点块前有完整前句「{eb['prev_sent'][:90]}」，但外文改点块直接位于段首（缺少前一句）！",
+                eb,
+                rb,
+                side="prev",
+                f_prev_override="（空/已到段首）",
+                suspect_snippet=rb["text"][:80],
+            )
+
+        if en_ends_full_sent and eb["next_sent"] and len(eb["next_sent"]) >= 8 and not f_suffix.strip():
+            _record(
+                kind,
+                "疑似改点后漏句（外文改点后无后句）",
+                f"英文在{kind}改点块后仍有完整后句「{eb['next_sent'][:90]}」，但外文改点块已到段尾（缺少后一句）！",
+                eb,
+                rb,
+                side="next",
+                f_next_override="（空/已到段尾）",
+                suspect_snippet=rb["text"][-80:],
+            )
+
+        # 3B. Incomplete dash / clause truncation right before sentence-starting edit block (`image1.png` morphology!)
+        if en_starts_new_sent and eb["prev_sent"] and f_prefix.strip():
+            f_prev_complete, f_last_ch = _ends_with_complete_sentence(f_prefix, is_thai=eff_thai)
+            if not f_prev_complete and f_last_ch in _INCOMPLETE_TRAIL_PUNCT_SET:
+                prev_sents_in_prefix = split_sentences_with_spans(f_prefix, is_thai=eff_thai)
+                trunc_frag = prev_sents_in_prefix[-1]["text"] if prev_sents_in_prefix else f_prefix.strip()[-80:]
+                _record(
+                    kind,
+                    "疑似改点前漏译/半句截断",
+                    f"英文在{kind}改点块前为完整句「{eb['prev_sent'][:90]}」，但外文改点块紧邻前文停在未完标点「{f_last_ch}」（「{trunc_frag[-80:]}」），疑似漏掉了改点前的半句/短句！",
+                    eb,
+                    rb,
+                    side="prev",
+                    f_prev_override=trunc_frag,
+                    suspect_snippet=trunc_frag[-60:],
+                )
+        # Also catch unhighlighted `image1.png` morphology where `—` merged preceding truncated sentence into `rb["text"]`
+        if (
+            eb["s_start"] >= 1
+            and rb["s_start"] == eb["s_start"] - 1
+            and ("—" in eb["prev_sent"] or "–" in eb["prev_sent"])
+            and ("—" in rb["text"] or "–" in rb["text"])
+            and "—" not in eb["text"]
+        ):
+            _record(
+                kind,
+                "疑似改点前漏译/半句截断",
+                f"英文{kind}改点块前一句含破折号子句「{eb['prev_sent'][:90]}」，但外文破折号后直接连入了改点句「{rb['text'][:90]}」，疑似漏译破折号后的前句内容！",
+                eb,
+                rb,
+                side="prev",
+                suspect_snippet=rb["text"][:80],
+            )
+
+        # 3C. Neighbor sentence length / word-ratio severe imbalance (clause-aware to avoid `;` false alarms)
+        prev_en_gap = eb["s_start"] - (paired_blocks[eb_idx - 1][0]["s_end"] if eb_idx > 0 else 0)
+        prev_rf_gap = rb["s_start"] - (paired_blocks[eb_idx - 1][1]["s_end"] if eb_idx > 0 else 0)
+        next_en_gap = (paired_blocks[eb_idx + 1][0]["s_start"] if eb_idx + 1 < len(paired_blocks) else len(en_sents)) - eb["s_end"]
+        next_rf_gap = (paired_blocks[eb_idx + 1][1]["s_start"] if eb_idx + 1 < len(paired_blocks) else len(r_f_sents)) - rb["s_end"]
+
+        if prev_en_gap >= 1 and prev_rf_gap == 0 and eb["prev_sent"]:
+            _record(
+                kind,
+                "疑似改点前漏句（相邻正常句缺失）",
+                f"英文在此{kind}改点块前存在 {prev_en_gap} 句未改前句（「{eb['prev_sent'][:90]}」），但外文对应间隔为 0 句！",
+                eb,
+                rb,
+                side="prev",
+                suspect_snippet=rb["prev_sent"] or rb["text"][:60],
+            )
+        elif en_starts_new_sent and eb["prev_sent"] and rb["prev_sent"]:
+            en_l = float(len(eb["prev_sent"].strip()))
+            f_l = _effective_en_comparable_len(rb["prev_sent"])
+            if max(en_l, f_l) >= 36 and min(en_l, f_l) > 0:
+                ratio = f_l / en_l
+                has_en_semi = any(sep in eb["prev_sent"] for sep in (";", "；", "—"))
+                has_f_semi = any(sep in rb["prev_sent"] for sep in (";", "；", "—"))
+                gap_dropped = (1 <= prev_rf_gap < prev_en_gap <= 5) and not has_f_semi
+                if (ratio >= 3.0 and not has_f_semi) or (ratio <= 0.30 and not has_en_semi) or (gap_dropped and ratio >= 2.15):
+                    _record(
+                        kind,
+                        "疑似改点前邻句错位或漏句（篇幅比异常）",
+                        f"{kind}改点块【前一句】英外长度严重失衡（折算比 {ratio:.2f}x）：英文前句「{eb['prev_sent'][:80]}」 vs 外文前句「{rb['prev_sent'][:80]}」，疑似漏译前句导致错位！",
+                        eb,
+                        rb,
+                        side="prev",
+                        suspect_snippet=rb["prev_sent"],
+                    )
+
+        if next_en_gap >= 1 and next_rf_gap == 0 and eb["next_sent"]:
+            _record(
+                kind,
+                "疑似改点后漏句（相邻正常句缺失）",
+                f"英文在此{kind}改点块后存在 {next_en_gap} 句未改后句（「{eb['next_sent'][:90]}」），但外文对应间隔为 0 句！",
+                eb,
+                rb,
+                side="next",
+                suspect_snippet=rb["next_sent"] or rb["text"][-60:],
+            )
+        elif en_ends_full_sent and eb["next_sent"] and rb["next_sent"]:
+            en_l = float(len(eb["next_sent"].strip()))
+            f_l = _effective_en_comparable_len(rb["next_sent"])
+            if max(en_l, f_l) >= 36 and min(en_l, f_l) > 0:
+                ratio = f_l / en_l
+                has_en_semi = any(sep in eb["next_sent"] for sep in (";", "；", "—"))
+                has_f_semi = any(sep in rb["next_sent"] for sep in (";", "；", "—"))
+                gap_dropped = (1 <= next_rf_gap < next_en_gap <= 5) and not has_f_semi
+                if (ratio >= 3.0 and not has_f_semi) or (ratio <= 0.30 and not has_en_semi) or (gap_dropped and ratio >= 2.15):
+                    _record(
+                        kind,
+                        "疑似改点后邻句错位或漏句（篇幅比异常）",
+                        f"{kind}改点块【后一句】英外长度严重失衡（折算比 {ratio:.2f}x）：英文后句「{eb['next_sent'][:80]}」 vs 外文后句「{rb['next_sent'][:80]}」，疑似漏译后句导致错位！",
+                        eb,
+                        rb,
+                        side="next",
+                        suspect_snippet=rb["next_sent"],
+                    )
+
+    for f_item in findings:
+        f_item.pop("_dedup", None)
+    return findings
+
+
+def _batch_verify_neighbor_pairs_with_ai(
+    candidates: Sequence[dict],
+    api_key: Union[str, List[str], ApiKeyPool],
+    model: str = "gemini-3.5-flash-lite",
+    api_mode: str = "auto",
+) -> Dict[int, Tuple[bool, str]]:
+    """
+    Optional AI semantic verification for RV/UP preceding & following sentence pairs `(en_adj, f_adj)`.
+    Returns `{cand_id: (is_consistent, reason)}`.
+    """
+    results: Dict[int, Tuple[bool, str]] = {}
+    if not candidates or not api_key:
+        return results
+
+    batch_size = 10
+    for b_start in range(0, len(candidates), batch_size):
+        chunk = candidates[b_start : b_start + batch_size]
+        prompt_lines = [
+            "你是多语种书稿改点入库验收专家。请核对以下改点块紧邻的【英文邻句】与【外文邻句】在语义上是否对应同一句话：",
+            "只抓严重错位/漏句/重句问题（不挑剔翻译文风润色）：",
+            "1) 外文邻句实际翻译的是更前面或更后面的别的句子（说明中间漏句或覆盖了正常句）；",
+            "2) 外文邻句漏掉了英文邻句中的半句（如破折号后半句缺失）；",
+            "3) 外文邻句其实是改点本身的旧译文残留重句，根本不对应英文邻句。",
+            '请严格仅返回 JSON：{"items": [{"id": 整数ID, "consistent": true或false, "reason": "若不一致请用一句话指出漏了哪句或错位原因"}]}',
+            "",
+        ]
+        for c in chunk:
+            prompt_lines.append(
+                f"[ID={c['id']}] ({c['kind']}改点的{c['pos_label']})\n"
+                f"英文邻句：{c['en_sent']}\n"
+                f"外文邻句：{c['f_sent']}\n"
+            )
+        try:
+            resp = call_gemini_json(
+                api_key=api_key,
+                model=model or "gemini-3.5-flash-lite",
+                system_instruction="你是严谨的多语种改点入库邻句核验助手，只输出合法 JSON。",
+                user_prompt="\n".join(prompt_lines),
+                api_mode=api_mode or "auto",
+            )
+            if isinstance(resp, dict) and isinstance(resp.get("items"), list):
+                for obj in resp["items"]:
+                    if isinstance(obj, dict) and "id" in obj:
+                        cid = int(obj["id"])
+                        ok = bool(obj.get("consistent", True))
+                        rsn = str(obj.get("reason") or "").strip()
+                        results[cid] = (ok, rsn)
+        except Exception:
+            continue
+    return results
+
+
+def _highlight_suspect_neighbor_in_qa_cell(tc: ET.Element, snippets: Sequence[str]) -> None:
+    """Highlight suspect neighbor text runs in yellow inside `步1B_英外改动痕迹验收稿` Col 3 so reviewers spot them immediately."""
+    clean_snips = [s.strip() for s in snippets if s and s.strip() and not s.startswith("（空/")]
+    if not clean_snips:
+        return
+    vis_txt = docx_xml_utils.get_cell_plain_text(tc)
+    if not vis_txt.strip():
+        return
+    spans: List[Tuple[int, int]] = []
+    for sn in clean_snips:
+        probe = sn[:80]
+        loc = docx_xml_utils.find_fuzzy_substring_span(vis_txt, probe)
+        if loc is not None and loc[1] > loc[0]:
+            spans.append(loc)
+    if not spans:
+        return
+
+    mark = [False] * len(vis_txt)
+    for a, b in spans:
+        for k in range(max(0, a), min(len(vis_txt), b)):
+            mark[k] = True
+
+    pos = 0
+    paras = tc.findall("w:p", NS)
+    for p_i, p in enumerate(paras):
+        for r in p.findall(".//w:r", NS):
+            # Skip deleted runs (<w:delText>) since `vis_txt` counts `<w:t>` runs
+            t_els = r.findall("w:t", NS)
+            if not t_els:
+                continue
+            r_txt = "".join(t.text or "" for t in t_els)
+            r_len = len(r_txt)
+            if r_len > 0 and any(mark[pos + k] for k in range(r_len) if (pos + k) < len(vis_txt)):
+                rPr = r.find("w:rPr", NS)
+                if rPr is None:
+                    rPr = ET.Element(f"{W}rPr")
+                    r.insert(0, rPr)
+                docx_xml_utils.insert_rpr_child_ordered(
+                    rPr, ET.Element(f"{W}highlight", {f"{W}val": "yellow"})
+                )
+            pos += r_len
+        if p_i < len(paras) - 1:
+            pos += 1
+
+
+# ---------------------------------------------------------------------------
 # Step 2: Clean Formatting & Apply Optional Proofread Table Updates
 # ---------------------------------------------------------------------------
 
-def clean_cell_text_artifacts(text: str) -> str:
-    """Strip double spaces, spaces before punctuation, and excess blank lines."""
-    lines = (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+def clean_cell_text_artifacts(text: str, preserve_double_spaces: bool = False) -> str:
+    """Strip double spaces (unless Thai / `preserve_double_spaces`), spaces before punctuation, and excess blank lines."""
+    raw = text or ""
+    keep_dbl = preserve_double_spaces or has_thai_chars(raw)
+    lines = raw.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     out: List[str] = []
     for ln in lines:
-        s = _DOUBLE_SPACE_RE.sub(" ", ln.replace("\u00A0", " "))
-        s = _PUNCT_SPACE_RE.sub(r"\1", s)
-        s = s.strip()
+        s = ln.replace("\u00A0", " ")
+        if not keep_dbl:
+            s = _DOUBLE_SPACE_RE.sub(" ", s)
+            s = _PUNCT_SPACE_RE.sub(r"\1", s)
+        s = s.strip(" \t")
         if s:
             out.append(s)
     return "\n".join(out)
 
 
-def clean_col23_highlights_and_artifacts(tc: ET.Element) -> None:
+def clean_col23_highlights_and_artifacts(tc: ET.Element, preserve_double_spaces: bool = False) -> None:
     """
     Clean Col 2 or Col 3 cell in `回稿`:
       - Accept all track changes & unwrap `<w:sdt>`
       - Strip comments
       - Strip yellow/cyan/blue/gray `<w:highlight>` & UP light-blue `<w:shd>`
-      - Normalize double spaces, space-before-punct, and empty trailing paragraphs.
+      - Normalize double spaces (unless Thai / `preserve_double_spaces`), space-before-punct, and empty trailing paragraphs.
     """
     accept_all_revisions_in_cell_safe(tc)
     strip_comments_in_cell(tc)
@@ -1268,12 +2154,14 @@ def clean_col23_highlights_and_artifacts(tc: ET.Element) -> None:
             if p not in non_empty:
                 tc.remove(p)
 
-    # Clean double spaces & space-before-punctuation inside text runs
+    # Clean double spaces & space-before-punctuation inside text runs (strictly preserving Thai double spaces!)
     for p in tc.findall("w:p", NS):
         cur_txt = "".join(t.text or "" for t in p.findall(".//w:t", NS))
-        cleaned = clean_cell_text_artifacts(cur_txt)
+        keep_dbl = preserve_double_spaces or has_thai_chars(cur_txt)
+        cleaned = clean_cell_text_artifacts(cur_txt, preserve_double_spaces=keep_dbl)
         if cleaned != cur_txt:
             surgical_update_paragraph_text(p, cleaned)
+        ensure_xml_space_preserve_in_element(p)
 
 
 PROOFREAD_5COL_HEADERS = [
@@ -1361,15 +2249,16 @@ def _count_sentence_stops(text: str) -> int:
     return max(1, cnt) if cnt > 0 else 0
 
 
-def pick_proofread_new_text(pr: ProofreadRow) -> str:
+def pick_proofread_new_text(pr: ProofreadRow, preserve_double_spaces: bool = False) -> str:
     """
     Pick the effective post-proofread target text from `ProofreadRow`:
       - Prefer `改动列` (`pr.changes`) when non-empty and different from `pr.target`;
       - Otherwise use `定稿列` (`pr.final`) when non-empty and different from `pr.target`.
     """
-    old_s = clean_cell_spaces(pr.target)
-    chg_s = clean_cell_spaces(pr.changes)
-    fin_s = clean_cell_spaces(pr.final)
+    keep_dbl = preserve_double_spaces or has_thai_chars(pr.target) or has_thai_chars(pr.changes) or has_thai_chars(pr.final)
+    old_s = clean_cell_spaces(pr.target, preserve_double_spaces=keep_dbl)
+    chg_s = clean_cell_spaces(pr.changes, preserve_double_spaces=keep_dbl)
+    fin_s = clean_cell_spaces(pr.final, preserve_double_spaces=keep_dbl)
     if chg_s and chg_s != old_s:
         return chg_s
     if fin_s and fin_s != old_s:
@@ -1377,16 +2266,22 @@ def pick_proofread_new_text(pr: ProofreadRow) -> str:
     return ""
 
 
-def make_proofread_5col_row(source_pos: str, status_reason: str, pr: ProofreadRow) -> List[str]:
+def make_proofread_5col_row(
+    source_pos: str,
+    status_reason: str,
+    pr: ProofreadRow,
+    preserve_double_spaces: bool = False,
+) -> List[str]:
     """Format a 7-cell report row containing location, status/reason, and all 5 original proofread columns."""
+    keep_dbl = preserve_double_spaces or has_thai_chars(pr.target) or has_thai_chars(pr.changes) or has_thai_chars(pr.final)
     return [
         source_pos,
         status_reason,
         clean_cell_spaces(pr.cn),
         clean_cell_spaces(pr.en),
-        clean_cell_spaces(pr.target),
-        clean_cell_spaces(pr.final),
-        clean_cell_spaces(pr.changes),
+        clean_cell_spaces(pr.target, preserve_double_spaces=keep_dbl),
+        clean_cell_spaces(pr.final, preserve_double_spaces=keep_dbl),
+        clean_cell_spaces(pr.changes, preserve_double_spaces=keep_dbl),
     ]
 
 
@@ -1450,6 +2345,7 @@ def evaluate_proofread_sheet_rows(
     api_key: Union[str, List[str], ApiKeyPool] = "",
     model: str = "gemini-3.5-flash-lite",
     api_mode: str = "auto",
+    preserve_double_spaces: bool = False,
 ) -> Tuple[List[dict], List[List[str]]]:
     """
     Unified strict validator for both Scenario 3A and Scenario 3B proofread sheets:
@@ -1468,11 +2364,16 @@ def evaluate_proofread_sheet_rows(
     else:
         src_prefix = src_short
 
+    sheet_is_thai = preserve_double_spaces or is_thai_target("", parsed.source, parsed.sheet_name) or any(
+        has_thai_chars(r.target) or has_thai_chars(r.final) or has_thai_chars(r.changes)
+        for r in parsed.rows[:40]
+    )
+
     has_changes_col = ("changes" in parsed.column_indices) and any(
-        bool(clean_cell_spaces(r.changes)) for r in parsed.rows
+        bool(clean_cell_spaces(r.changes, preserve_double_spaces=sheet_is_thai)) for r in parsed.rows
     )
     has_final_col = ("final" in parsed.column_indices) and any(
-        bool(clean_cell_spaces(r.final)) for r in parsed.rows
+        bool(clean_cell_spaces(r.final, preserve_double_spaces=sheet_is_thai)) for r in parsed.rows
     )
 
     replaceable: List[dict] = []
@@ -1480,9 +2381,9 @@ def evaluate_proofread_sheet_rows(
     ai_candidates: List[Tuple[int, ProofreadRow, str, str]] = []
 
     for idx, r in enumerate(parsed.rows):
-        old_t = clean_cell_spaces(r.target)
-        fin_t = clean_cell_spaces(r.final)
-        chg_t = clean_cell_spaces(r.changes)
+        old_t = clean_cell_spaces(r.target, preserve_double_spaces=sheet_is_thai)
+        fin_t = clean_cell_spaces(r.final, preserve_double_spaces=sheet_is_thai)
+        chg_t = clean_cell_spaces(r.changes, preserve_double_spaces=sheet_is_thai)
         pos_label = f"{src_prefix} 第{r.row_number}行"
 
         if not old_t and not fin_t and not chg_t:
@@ -1491,26 +2392,34 @@ def evaluate_proofread_sheet_rows(
         # Rule 3b: `改动列` non-empty and identical to `改前列` -> report 5 columns, do NOT replace
         if chg_t and chg_t == old_t:
             blocked_5col_rows.append(
-                make_proofread_5col_row(pos_label, "未替换：改动列与改前列内容相同（无实际改动）", r)
+                make_proofread_5col_row(
+                    pos_label, "未替换：改动列与改前列内容相同（无实际改动）", r, preserve_double_spaces=sheet_is_thai
+                )
             )
             continue
 
         # Rule 3a: `改动列` and `定稿列` differ -> CANNOT replace, report 5 columns
         if chg_t and fin_t and chg_t != fin_t:
             blocked_5col_rows.append(
-                make_proofread_5col_row(pos_label, "禁止替换：改动列与定稿列内容不一致", r)
+                make_proofread_5col_row(
+                    pos_label, "禁止替换：改动列与定稿列内容不一致", r, preserve_double_spaces=sheet_is_thai
+                )
             )
             continue
 
         if has_changes_col and has_final_col:
             if fin_t and fin_t != old_t and not chg_t:
                 blocked_5col_rows.append(
-                    make_proofread_5col_row(pos_label, "禁止替换：定稿列有改动但改动列为空（改动列与定稿列不一致）", r)
+                    make_proofread_5col_row(
+                        pos_label, "禁止替换：定稿列有改动但改动列为空（改动列与定稿列不一致）", r, preserve_double_spaces=sheet_is_thai
+                    )
                 )
                 continue
             if chg_t and chg_t != old_t and not fin_t:
                 blocked_5col_rows.append(
-                    make_proofread_5col_row(pos_label, "禁止替换：改动列有改动但定稿列为空（改动列与定稿列不一致）", r)
+                    make_proofread_5col_row(
+                        pos_label, "禁止替换：改动列有改动但定稿列为空（改动列与定稿列不一致）", r, preserve_double_spaces=sheet_is_thai
+                    )
                 )
                 continue
 
@@ -1524,7 +2433,9 @@ def evaluate_proofread_sheet_rows(
 
         if not old_t:
             blocked_5col_rows.append(
-                make_proofread_5col_row(pos_label, "禁止替换：改前列为空，无法定位原句", r)
+                make_proofread_5col_row(
+                    pos_label, "禁止替换：改前列为空，无法定位原句", r, preserve_double_spaces=sheet_is_thai
+                )
             )
             continue
 
@@ -1537,7 +2448,11 @@ def evaluate_proofread_sheet_rows(
             msg = f"【半句变整句】改前末尾为半句（{f'标点「{old_p}」' if old_p else '无句末标点'}），改后变为整句标点「{new_p}」，请核对是否与中文吻合"
             if old_kind == "CLAUSE" and idx + 1 < len(parsed.rows):
                 nxt = parsed.rows[idx + 1]
-                nxt_txt = clean_cell_spaces(nxt.changes) or clean_cell_spaces(nxt.final) or clean_cell_spaces(nxt.target)
+                nxt_txt = (
+                    clean_cell_spaces(nxt.changes, preserve_double_spaces=sheet_is_thai)
+                    or clean_cell_spaces(nxt.final, preserve_double_spaces=sheet_is_thai)
+                    or clean_cell_spaces(nxt.target, preserve_double_spaces=sheet_is_thai)
+                )
                 m_al = _FIRST_ALPHA_RE.match(nxt_txt)
                 if m_al and m_al.group(1).islower():
                     msg += f"（且下一行第{nxt.row_number}行首字母「{m_al.group(1)}」仍为小写）"
@@ -1634,7 +2549,7 @@ def _write_simple_report_docx(
         ET.SubElement(rPr, f"{W}szCs", {f"{W}val": sz})
         t = ET.SubElement(r, f"{W}t")
         t.text = text
-        if text and (text[0].isspace() or text[-1].isspace()):
+        if _needs_xml_space_preserve(text):
             t.set(XML_SPACE, "preserve")
 
     def _add_table(
@@ -1685,7 +2600,7 @@ def _write_simple_report_docx(
                     ET.SubElement(rPr, f"{W}szCs", {f"{W}val": font_sz})
                     t = ET.SubElement(r, f"{W}t")
                     t.text = ln_txt
-                    if ln_txt and (ln_txt[0].isspace() or ln_txt[-1].isspace()):
+                    if _needs_xml_space_preserve(ln_txt):
                         t.set(XML_SPACE, "preserve")
 
         _add_row(sec_headers, is_hdr=True)
@@ -1812,6 +2727,7 @@ def _merge_revision_docs(
 
     if sect_pr is not None:
         base_body.append(sect_pr)
+    ensure_xml_space_preserve_in_element(base_root)
     docx_xml_utils.save_docx_xml(first_p, out_path, base_root, ns_pairs, comments_root=None)
     return out_path
 
@@ -1862,6 +2778,7 @@ def run_library_ingestion_pipeline(
     model: str = "gemini-3.5-flash-lite",
     api_mode: str = "auto",
     date_str: str = "",
+    lang_code: str = "",
     log_fn: Optional[Callable[[str], None]] = None,
     progress_fn: Optional[Callable[[float, str], None]] = None,
 ) -> dict:
@@ -1908,6 +2825,13 @@ def run_library_ingestion_pipeline(
     if log_fn:
         log_fn(f"📚 总库索引就绪：共 {idx_stats.get('total_files', 0)} 篇文档（{idx_stats.get('total_rows', 0)} 段）")
 
+    rel_keys_probe = list(getattr(lib_index, "files_map", {}).keys()) or []
+    is_thai_lib = bool(
+        is_thai_target(lang_code, str(lib_p))
+        or any(is_thai_target("", str(rk)) for rk in rel_keys_probe[:30])
+    )
+    eff_lang_code = "TH" if is_thai_lib else (lang_code or "").strip().upper()
+
     # Optional: load & strictly validate multiple Google Sheets links / local `.xlsx/.csv` proofread tables
     clean_pr_sources = extract_proofread_sources_list(proofread_sources)
     pending_pr_items: List[dict] = []
@@ -1915,7 +2839,7 @@ def run_library_ingestion_pipeline(
 
     for s_idx, s_clean in enumerate(clean_pr_sources):
         try:
-            parsed = load_proofread_table(s_clean, col_config=col_config, oauth=oauth)
+            parsed = load_proofread_table(s_clean, col_config=col_config, oauth=oauth, lang_code=eff_lang_code)
             rep_items, blocked_5col = evaluate_proofread_sheet_rows(
                 parsed=parsed,
                 chapter_label="",
@@ -1923,6 +2847,7 @@ def run_library_ingestion_pipeline(
                 api_key=api_key,
                 model=model,
                 api_mode=api_mode,
+                preserve_double_spaces=is_thai_lib,
             )
             for it in rep_items:
                 it["matched"] = False
@@ -1951,6 +2876,7 @@ def run_library_ingestion_pipeline(
     lib_updates: Dict[Path, List[dict]] = {}
     step1a_mismatches: List[dict] = []
     step1b_anomalies: List[dict] = []
+    neighbor_anomalies: List[dict] = []
     saved_reports: List[str] = []
     proofread_applied_total = 0
 
@@ -1960,6 +2886,8 @@ def run_library_ingestion_pipeline(
             progress_fn(pct_base, f"正在验收检查 [{p_idx + 1}/{len(pairs)}]：{rf.name}")
         if log_fn:
             log_fn(f"\n🔍 === [{p_idx + 1}/{len(pairs)}] 第一步验收检查：{rf.name} ===")
+
+        is_thai_pair = is_thai_lib or is_thai_target(eff_lang_code, sf.name, rf.name)
 
         s_root, _, s_ns = docx_xml_utils.load_docx_xml(sf)
         r_root, _, r_ns = docx_xml_utils.load_docx_xml(rf)
@@ -2032,16 +2960,16 @@ def run_library_ingestion_pipeline(
                 r_c2_clean = r_c1_clean_text
                 r_c3_comments = get_cell_comment_texts(r_tcs[1], r_comments_map)
                 r_c3_clean_tc = copy.deepcopy(r_tcs[1])
-                clean_col23_highlights_and_artifacts(r_c3_clean_tc)
+                clean_col23_highlights_and_artifacts(r_c3_clean_tc, preserve_double_spaces=is_thai_pair)
                 r_c3_clean = docx_xml_utils.get_cell_plain_text(r_c3_clean_tc).replace("\u00A0", " ")
             else:
                 r_c2_clean_tc = copy.deepcopy(r_tcs[1])
-                clean_col23_highlights_and_artifacts(r_c2_clean_tc)
+                clean_col23_highlights_and_artifacts(r_c2_clean_tc, preserve_double_spaces=False)
                 r_c2_clean = docx_xml_utils.get_cell_plain_text(r_c2_clean_tc)
 
                 r_c3_comments = get_cell_comment_texts(r_tcs[2], r_comments_map)
                 r_c3_clean_tc = copy.deepcopy(r_tcs[2])
-                clean_col23_highlights_and_artifacts(r_c3_clean_tc)
+                clean_col23_highlights_and_artifacts(r_c3_clean_tc, preserve_double_spaces=is_thai_pair)
                 r_c3_clean = docx_xml_utils.get_cell_plain_text(r_c3_clean_tc).replace("\u00A0", " ")
 
             pair_row_contexts.append({
@@ -2049,6 +2977,7 @@ def run_library_ingestion_pipeline(
                 "is_2col_row": is_2col_row,
                 "row_title_hint": row_title_hint,
                 "s_tcs": s_tcs,
+                "r_tcs": r_tcs,
                 "s_c1_copy": s_c1_copy,
                 "s_c1_rej_text": s_c1_rej_text,
                 "r_c1_clean_text": r_c1_clean_text,
@@ -2090,11 +3019,14 @@ def run_library_ingestion_pipeline(
                         proofread_applied_total += 1
                         break
 
+        ai_neighbor_queue: List[dict] = []
+
         for ctx in pair_row_contexts:
             r_i = ctx["r_i"]
             is_2col_row = bool(ctx.get("is_2col_row"))
             row_title_hint = ctx["row_title_hint"]
             s_tcs = ctx["s_tcs"]
+            r_tcs = ctx["r_tcs"]
             s_c1_copy = ctx["s_c1_copy"]
             s_c1_rej_text = ctx["s_c1_rej_text"]
             r_c1_clean_text = ctx["r_c1_clean_text"]
@@ -2150,6 +3082,7 @@ def run_library_ingestion_pipeline(
             c3_is_excerpt = False
             true_old_c2 = s_c2_rej_full
             s_c3_aligned = s_c3_rej
+            is_thai_row = is_thai_pair or has_thai_chars(s_c3_rej) or has_thai_chars(r_c3_clean)
 
             if matched_row is not None:
                 lib_file_p = lib_index.resolve_file_path(matched_row["rel_path"]).resolve()
@@ -2183,12 +3116,22 @@ def run_library_ingestion_pipeline(
                         step1a_c2_target = str(c2_info["step1a_target"])
                         true_old_c2 = str(c2_info["true_old_baseline"])
 
-                        # Step 1A Foreign col: treat isolated RV blank-line splits (`\n\n`) identically to single spaces!
-                        norm_s3_flat = _norm_compare_flat_ws(s_c3_rej)
-                        norm_l3_flat = _norm_compare_flat_ws(lib_c3_text)
+                        is_thai_row = (
+                            is_thai_pair
+                            or is_thai_target("", lib_file_p.name)
+                            or has_thai_chars(s_c3_rej)
+                            or has_thai_chars(lib_c3_text)
+                            or has_thai_chars(r_c3_clean)
+                        )
+
+                        # Step 1A Foreign col: treat isolated RV blank-line splits (`\n\n`) identically to single/Thai-double spaces!
+                        norm_s3_flat = _norm_compare_flat_ws(s_c3_rej, preserve_double_spaces=is_thai_row)
+                        norm_l3_flat = _norm_compare_flat_ws(lib_c3_text, preserve_double_spaces=is_thai_row)
+                        s_c3_aligned = _align_sent_text_breaks_to_library(
+                            s_c3_rej, lib_c3_text, preserve_double_spaces=is_thai_row
+                        )
                         c3_is_excerpt = bool(norm_s3_flat and norm_s3_flat != norm_l3_flat and norm_s3_flat in norm_l3_flat)
-                        f_diff = (norm_s3_flat != norm_l3_flat) and not c3_is_excerpt
-                        s_c3_aligned = _align_sent_text_breaks_to_library(s_c3_rej, lib_c3_text)
+                        f_diff = (s_c3_aligned != lib_c3_text and norm_s3_flat != norm_l3_flat) and not c3_is_excerpt
 
                         norm_s1 = _norm_cn_key(s_c1_rej_text)
                         norm_r1 = _norm_cn_key(r_c1_clean_text)
@@ -2205,9 +3148,11 @@ def run_library_ingestion_pipeline(
                         )
 
                         # If library Col 3 is single-paragraph and `发稿` only had artificial RV `\n\n` breaks,
-                        # collapse any leftover `\n` in `r_c3_clean` back to space so `改后/` matches library paragraphing
+                        # collapse any leftover `\n` in `r_c3_clean` back to library's sentence separator
+                        # (preserving `"  "` 2-space sentence boundary for Thai!)
                         if "\n" not in lib_c3_text.strip() and "\n" in s_c3_rej.strip() and not f_diff and "\n" in r_c3_clean.strip():
-                            r_c3_clean = re.sub(r"\s*\n+\s*", " ", r_c3_clean).strip()
+                            nl_joiner = "  " if (is_thai_row and ("  " in lib_c3_text or "  " in r_c3_clean)) else ("  " if is_thai_row else " ")
+                            r_c3_clean = re.sub(r"[ \t]*\n+[ \t]*", nl_joiner, r_c3_clean).strip()
 
                         if en_diff or f_diff:
                             is_mismatch = True
@@ -2247,7 +3192,7 @@ def run_library_ingestion_pipeline(
                                             m_tcs[2], s_c3_aligned, lib_c3_text, author="总库现状", rev_id_counter=rev_counter
                                         )
 
-            # Step 1B: Diff `true_old_c2` vs `回稿` & check anomalies
+            # Step 1B: Diff `true_old_c2` vs `回稿`, check structural anomalies & RV/UP neighbor consistency
             if r_i < len(qa_rows):
                 qa_tcs = qa_rows[r_i].findall("w:tc", NS)
                 if is_2col_row and len(qa_tcs) >= 2:
@@ -2264,6 +3209,18 @@ def run_library_ingestion_pipeline(
                         sent_col3_clean=s_c3_aligned,
                         ret_col3_clean=r_c3_clean,
                         ret_col3_comments=r_c3_comments,
+                        is_thai=is_thai_row,
+                    )
+                    nbr_findings = check_row_neighbor_consistency(
+                        sent_tc2=s_tcs[0],
+                        ret_tc2=r_tcs[0],
+                        sent_tc3=s_tcs[1],
+                        ret_tc3=r_tcs[1],
+                        sent_c2_rej=true_old_c2,
+                        ret_c2_clean=r_c1_clean_text,
+                        sent_c3_clean=s_c3_aligned,
+                        ret_c3_clean=r_c3_clean,
+                        is_thai=is_thai_row,
                     )
                     qa_cmt_tc = qa_tcs[1]
                 else:
@@ -2280,17 +3237,119 @@ def run_library_ingestion_pipeline(
                         sent_col3_clean=s_c3_aligned,
                         ret_col3_clean=r_c3_clean,
                         ret_col3_comments=r_c3_comments,
+                        is_thai=is_thai_row,
+                    )
+                    nbr_findings = check_row_neighbor_consistency(
+                        sent_tc2=s_tcs[1],
+                        ret_tc2=r_tcs[1],
+                        sent_tc3=s_tcs[2],
+                        ret_tc3=r_tcs[2],
+                        sent_c2_rej=true_old_c2,
+                        ret_c2_clean=r_c2_clean,
+                        sent_c3_clean=s_c3_aligned,
+                        ret_c3_clean=r_c3_clean,
+                        is_thai=is_thai_row,
                     )
                     qa_cmt_tc = qa_tcs[2]
-                if anoms:
-                    comment_msg = "\n".join(anoms)
+
+                chapter_lbl = lib_file_p.name if lib_file_p else "未定位篇目"
+                combined_row_comments: List[str] = list(anoms)
+                suspect_snips: List[str] = []
+
+                for nf in nbr_findings:
+                    kind_disp = "RV(青色)" if nf["kind"] == "RV" else "UP(黄色)"
+                    nbr_summary = f"【邻句一致性告警 - {kind_disp}】{nf['issue_type']}：{nf['reason']}"
+                    combined_row_comments.append(
+                        f"{nbr_summary}\n"
+                        f"  • 英文前句：{nf['en_prev'][:120] or '（无）'}\n"
+                        f"  • 外文前句：{nf['f_prev'][:120] or '（无）'}\n"
+                        f"  • 英文后句：{nf['en_next'][:120] or '（无）'}\n"
+                        f"  • 外文后句：{nf['f_next'][:120] or '（无）'}"
+                    )
+                    if nf.get("suspect_snippet"):
+                        suspect_snips.append(str(nf["suspect_snippet"]))
+                    neighbor_anomalies.append({
+                        "file": rf.name,
+                        "chapter": chapter_lbl,
+                        "row_idx": r_i + 1,
+                        "kind": kind_disp,
+                        "issue_type": nf["issue_type"],
+                        "reason": nf["reason"],
+                        "en_prev": nf["en_prev"],
+                        "en_next": nf["en_next"],
+                        "en_block": nf["en_block"],
+                        "f_prev": nf["f_prev"],
+                        "f_next": nf["f_next"],
+                        "f_block": nf["f_block"],
+                    })
+                    if log_fn:
+                        log_fn(
+                            f"⚠️ [邻句一致性告警] {rf.name}（{chapter_lbl} 第 {r_i + 1} 行）[{kind_disp}] "
+                            f"{nf['issue_type']}：{nf['reason']}"
+                        )
+
+                # Queue optional AI semantic verification for unflagged RV/UP neighbor pairs when API Key is provided
+                if api_key:
+                    en_src_tc = s_tcs[0] if is_2col_row else r_tcs[1]
+                    f_src_tc = r_tcs[1] if is_2col_row else r_tcs[2]
+                    en_t_ai, en_sp_ai = extract_cell_edit_spans(en_src_tc, is_sent_col3=False)
+                    if not en_sp_ai and not is_2col_row:
+                        en_t_ai, en_sp_ai = extract_cell_edit_spans(s_tcs[1], is_sent_col3=False)
+                    rf_t_ai, rf_sp_ai = extract_cell_edit_spans(f_src_tc, is_sent_col3=False)
+                    if not rf_sp_ai:
+                        rf_t_ai = r_c3_clean
+                        rf_sp_ai = _infer_diff_spans_when_unhighlighted(s_c3_aligned, r_c3_clean, "UP")
+                    if en_sp_ai and rf_sp_ai:
+                        ebs_ai = _spans_to_sentence_blocks(split_sentences_with_spans(en_t_ai, is_thai=False), en_sp_ai)
+                        rbs_ai = _spans_to_sentence_blocks(split_sentences_with_spans(rf_t_ai, is_thai=is_thai_row), rf_sp_ai)
+                        if len(ebs_ai) == len(rbs_ai):
+                            flagged_sides = {(nf["kind"], nf.get("side", "")) for nf in nbr_findings}
+                            for eb_a, rb_a in zip(ebs_ai, rbs_ai):
+                                k_a = "RV" if (eb_a["kind"] == "RV" or rb_a["kind"] == "RV") else "UP"
+                                if eb_a["prev_sent"] and rb_a["prev_sent"] and (k_a, "prev") not in flagged_sides:
+                                    ai_neighbor_queue.append({
+                                        "id": len(ai_neighbor_queue),
+                                        "row_idx": r_i + 1,
+                                        "cn_preview": cn_text[:45],
+                                        "chapter": chapter_lbl,
+                                        "qa_cmt_tc": qa_cmt_tc,
+                                        "kind": k_a,
+                                        "pos_label": "前一句",
+                                        "en_sent": eb_a["prev_sent"],
+                                        "f_sent": rb_a["prev_sent"],
+                                        "eb": eb_a,
+                                        "rb": rb_a,
+                                    })
+                                if eb_a["next_sent"] and rb_a["next_sent"] and (k_a, "next") not in flagged_sides:
+                                    ai_neighbor_queue.append({
+                                        "id": len(ai_neighbor_queue),
+                                        "row_idx": r_i + 1,
+                                        "cn_preview": cn_text[:45],
+                                        "chapter": chapter_lbl,
+                                        "qa_cmt_tc": qa_cmt_tc,
+                                        "kind": k_a,
+                                        "pos_label": "后一句",
+                                        "en_sent": eb_a["next_sent"],
+                                        "f_sent": rb_a["next_sent"],
+                                        "eb": eb_a,
+                                        "rb": rb_a,
+                                    })
+
+                if suspect_snips:
+                    _highlight_suspect_neighbor_in_qa_cell(qa_cmt_tc, suspect_snips)
+                if combined_row_comments:
+                    comment_msg = "\n".join(combined_row_comments)
                     add_comment_to_cell(qa_cmt_tc, comment_msg, qa_comments_root, qa_id_alloc)
+                    issue_briefs = list(anoms) + [
+                        f"【{'RV' if nf['kind'] == 'RV' else 'UP'}邻句告警】{nf['issue_type']}：{nf['reason']}"
+                        for nf in nbr_findings
+                    ]
                     step1b_anomalies.append({
                         "file": rf.name,
-                        "chapter": lib_file_p.name if lib_file_p else "未定位篇目",
+                        "chapter": chapter_lbl,
                         "row_idx": r_i + 1,
                         "cn_preview": cn_text[:45],
-                        "issues": " | ".join(anoms),
+                        "issues": " | ".join(issue_briefs),
                     })
 
             # Queue Step 3 write-back update if matched in library
@@ -2313,10 +3372,62 @@ def run_library_ingestion_pipeline(
                     "conflict_policy": conflict_policy,
                 })
 
+        # Optional batch AI semantic verification of neighbor pairs before saving `qa_out`
+        if api_key and ai_neighbor_queue:
+            ai_nbr_res = _batch_verify_neighbor_pairs_with_ai(
+                ai_neighbor_queue, api_key=api_key, model=model, api_mode=api_mode
+            )
+            for cand in ai_neighbor_queue:
+                cid = cand["id"]
+                if cid in ai_nbr_res and not ai_nbr_res[cid][0]:
+                    ai_rsn = ai_nbr_res[cid][1] or "英外邻句语义不对应，疑似存在漏句、重句或错位"
+                    kind_disp = "RV(青色)" if cand["kind"] == "RV" else "UP(黄色)"
+                    issue_tp = f"AI核对改点{cand['pos_label']}语义不对应"
+                    eb_a = cand["eb"]
+                    rb_a = cand["rb"]
+                    qa_tc_a = cand["qa_cmt_tc"]
+                    _highlight_suspect_neighbor_in_qa_cell(qa_tc_a, [cand["f_sent"]])
+                    add_comment_to_cell(
+                        qa_tc_a,
+                        f"【邻句一致性告警 - {kind_disp}】{issue_tp}：{ai_rsn}\n"
+                        f"  • 英文{cand['pos_label']}：{cand['en_sent'][:120]}\n"
+                        f"  • 外文{cand['pos_label']}：{cand['f_sent'][:120]}",
+                        qa_comments_root,
+                        qa_id_alloc,
+                    )
+                    neighbor_anomalies.append({
+                        "file": rf.name,
+                        "chapter": cand["chapter"],
+                        "row_idx": cand["row_idx"],
+                        "kind": kind_disp,
+                        "issue_type": issue_tp,
+                        "reason": ai_rsn,
+                        "en_prev": eb_a["prev_sent"],
+                        "en_next": eb_a["next_sent"],
+                        "en_block": eb_a["text"],
+                        "f_prev": rb_a["prev_sent"],
+                        "f_next": rb_a["next_sent"],
+                        "f_block": rb_a["text"],
+                    })
+                    step1b_anomalies.append({
+                        "file": rf.name,
+                        "chapter": cand["chapter"],
+                        "row_idx": cand["row_idx"],
+                        "cn_preview": cand["cn_preview"],
+                        "issues": f"【{cand['kind']}邻句AI告警】{issue_tp}：{ai_rsn}",
+                    })
+                    if log_fn:
+                        log_fn(
+                            f"⚠️ [邻句AI核验告警] {rf.name}（{cand['chapter']} 第 {cand['row_idx']} 行）[{kind_disp}] "
+                            f"{issue_tp}：{ai_rsn}"
+                        )
+
         # Save Step 1B annotated diff doc
         safe_stem = docx_xml_utils.sanitize_filename_part(rf.stem, fallback="回稿", max_len=100)
         qa_out = docx_xml_utils.safe_join_output_file(out_d, f"步1B_英外改动痕迹验收稿_{safe_stem}_{eff_date}.docx")
         final_qa_cmts = qa_comments_root if len(qa_comments_root.findall(f"{W}comment")) > 0 else None
+        ensure_xml_space_preserve_in_element(qa_root)
+        ensure_xml_space_preserve_in_element(final_qa_cmts)
         docx_xml_utils.save_docx_xml(sf, qa_out, qa_root, s_ns, comments_root=final_qa_cmts)
         saved_reports.append(str(qa_out))
 
@@ -2333,6 +3444,7 @@ def run_library_ingestion_pipeline(
                     if m_body is not None and tbl_m in list(m_body):
                         m_body.remove(tbl_m)
             mism_out = docx_xml_utils.safe_join_output_file(out_d, f"步1A_发稿与总库不一致核对稿_{safe_stem}_{eff_date}.docx")
+            ensure_xml_space_preserve_in_element(mism_root)
             docx_xml_utils.save_docx_xml(sf, mism_out, mism_root, s_ns)
             saved_reports.append(str(mism_out))
 
@@ -2349,11 +3461,15 @@ def run_library_ingestion_pipeline(
             reason_txt = "未替换：回稿中未找到与改前列完全一致的内容"
             if warns:
                 reason_txt += "；另发现：" + "；".join(warns)
-            proofread_5col_rows.append(make_proofread_5col_row(item["source_pos"], reason_txt, r_obj))
+            proofread_5col_rows.append(
+                make_proofread_5col_row(item["source_pos"], reason_txt, r_obj, preserve_double_spaces=is_thai_lib)
+            )
         elif warns:
             pr_warn_cnt += 1
             proofread_5col_rows.append(
-                make_proofread_5col_row(item["source_pos"], "已替换（请人工复核异常）：" + "；".join(warns), r_obj)
+                make_proofread_5col_row(
+                    item["source_pos"], "已替换（请人工复核异常）：" + "；".join(warns), r_obj, preserve_double_spaces=is_thai_lib
+                )
             )
 
     if clean_pr_sources and log_fn:
@@ -2362,7 +3478,7 @@ def run_library_ingestion_pipeline(
             f"未找到完全一致/列不一致未替换 {len(proofread_5col_rows) - pr_warn_cnt} 条，改后异常提醒 {pr_warn_cnt} 条。"
         )
 
-    # Write combined Step 1A/1B + Proofread 5-Column summary report
+    # Write combined Step 1A/1B + Neighbor Consistency + Proofread 5-Column summary report
     rep_rows = []
     for m in step1a_mismatches:
         rep_rows.append(["Step 1A 发稿vs总库", m["chapter"], str(m["row_idx"]), m["cn_preview"], m["reason"]])
@@ -2370,9 +3486,38 @@ def run_library_ingestion_pipeline(
         rep_rows.append(["Step 1B 回稿验收", a["chapter"], str(a["row_idx"]), a["cn_preview"], a["issues"]])
 
     extra_secs = []
-    if proofread_5col_rows:
+    if neighbor_anomalies:
+        nbr_rows = []
+        for na in neighbor_anomalies:
+            en_digest = (
+                f"【前句】{na['en_prev'][:110] or '（段首无前句）'}\n"
+                f"【改点】{na['en_block'][:90]}\n"
+                f"【后句】{na['en_next'][:110] or '（段尾无后句）'}"
+            )
+            f_digest = (
+                f"【前句】{na['f_prev'][:110] or '（段首无前句）'}\n"
+                f"【改点】{na['f_block'][:90]}\n"
+                f"【后句】{na['f_next'][:110] or '（段尾无后句）'}"
+            )
+            nbr_rows.append([
+                f"{na['file']}\n（篇目：{na['chapter']}）",
+                f"第 {na['row_idx']} 行",
+                na["kind"],
+                f"【{na['issue_type']}】\n{na['reason']}",
+                en_digest,
+                f_digest,
+            ])
         extra_secs.append((
-            f"二、通读定稿表核查与未替换/异常明细（共 {len(proofread_5col_rows)} 条，完整列出 5 列）",
+            f"二、青色(RV)与黄色(UP)改点前后邻句英外一致性核查异常明细（共 {len(neighbor_anomalies)} 处）",
+            NEIGHBOR_REPORT_HEADERS,
+            nbr_rows,
+            NEIGHBOR_REPORT_WIDTHS,
+        ))
+
+    if proofread_5col_rows:
+        sec_num = "三" if neighbor_anomalies else "二"
+        extra_secs.append((
+            f"{sec_num}、通读定稿表核查与未替换/异常明细（共 {len(proofread_5col_rows)} 条，完整列出 5 列）",
             PROOFREAD_5COL_HEADERS,
             proofread_5col_rows,
             PROOFREAD_5COL_WIDTHS,
@@ -2385,11 +3530,11 @@ def run_library_ingestion_pipeline(
         summary_lines=[
             f"配对文档数：{len(pairs)} 组 | 定位涉及总库篇目：{len(lib_updates)} 篇",
             f"Step 1A 发稿与总库不一致段落（已拒绝发稿修订并接受青色正常差异）：{len(step1a_mismatches)} 处（策略：{'保留总库改动' if conflict_policy == 'keep_library' else '跳过不一致段落'}）",
-            f"Step 1B 回稿结构/漏改/衔接异常：{len(step1b_anomalies)} 处（已在验收痕迹稿对应位置添加 Word 批注）",
+            f"Step 1B 回稿结构/漏改/衔接总异常：{len(step1b_anomalies)} 处（其中 RV/UP 前后邻句英外一致性异常：{len(neighbor_anomalies)} 处，已在验收痕迹稿高亮并添加 Word 批注）",
             f"通读定稿表：共读取 {len(clean_pr_sources)} 个表格，成功精确替换 {proofread_applied_total} 条，需人工核查/未替换汇报 {len(proofread_5col_rows)} 条",
         ],
         headers=["检查阶段", "涉及篇目", "段落行", "中文预览", "检查结果 / 异常说明"],
-        rows_data=rep_rows or [["全部通过", "-", "-", "-", "未发现总库冲突或回稿结构异常，可放心入库。"]],
+        rows_data=rep_rows or [["全部通过", "-", "-", "-", "未发现总库冲突或回稿结构/邻句异常，可放心入库。"]],
         col_widths=[2100, 3300, 1100, 3270, 4800],
         extra_sections=extra_secs,
     )
@@ -2397,8 +3542,8 @@ def run_library_ingestion_pipeline(
 
     if log_fn:
         log_fn(
-            f"📋 验收报告已生成：总库不一致 {len(step1a_mismatches)} 处，回稿异常 {len(step1b_anomalies)} 处，"
-            f"通读表汇报项 {len(proofread_5col_rows)} 条。"
+            f"📋 验收报告已生成：总库不一致 {len(step1a_mismatches)} 处，回稿异常 {len(step1b_anomalies)} 处"
+            f"（含改点前后邻句异常 {len(neighbor_anomalies)} 处），通读表汇报项 {len(proofread_5col_rows)} 条。"
         )
 
     if check_only:
@@ -2411,6 +3556,8 @@ def run_library_ingestion_pipeline(
             "revision_files": [],
             "mismatches_count": len(step1a_mismatches),
             "anomalies_count": len(step1b_anomalies),
+            "neighbor_anomalies_count": len(neighbor_anomalies),
+            "neighbor_anomalies": neighbor_anomalies,
             "updated_chapters": 0,
             "updated_rows": 0,
             "proofread_applied": proofread_applied_total,
@@ -2611,6 +3758,8 @@ def run_library_ingestion_pipeline(
         if chapter_changed:
             updated_chapters += 1
             rev_single_p = docx_xml_utils.safe_join_output_file(rev_dir, f"修订对比_{lib_file.name}")
+            ensure_xml_space_preserve_in_element(root_rev)
+            ensure_xml_space_preserve_in_element(cmts_after)
             docx_xml_utils.save_docx_xml(before_copy, rev_single_p, root_rev, ns_after, comments_root=cmts_after)
             per_chapter_rev_docs.append((lib_file.stem, rev_single_p))
 
@@ -2653,6 +3802,8 @@ def run_library_ingestion_pipeline(
         "revision_files": revision_files,
         "mismatches_count": len(step1a_mismatches),
         "anomalies_count": len(step1b_anomalies),
+        "neighbor_anomalies_count": len(neighbor_anomalies),
+        "neighbor_anomalies": neighbor_anomalies,
         "updated_chapters": updated_chapters,
         "updated_rows": updated_rows_total,
         "proofread_applied": proofread_applied_total,
