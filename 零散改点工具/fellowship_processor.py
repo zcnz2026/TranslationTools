@@ -2566,7 +2566,15 @@ def _apply_fl_pre_quote_introducer(
         out_bolds[k] = bool(intro_bd and not fl_txt[k].isspace() and k < b_end)
 
 
-def _find_all_post_quote_citations_inclusive(text: str, quotes: List[Tuple[int, int, int, int]]) -> List[Tuple[int, int]]:
+def _is_word_char(ch: str) -> bool:
+    return ch.isalnum() or unicodedata.category(ch).startswith("L")
+
+
+def _find_all_post_quote_citations_inclusive(
+    text: str,
+    quotes: List[Tuple[int, int, int, int]],
+    require_valid_citation: bool = False,
+) -> List[Tuple[int, int]]:
     """Union `find_post_quote_citation_spans` with any balanced `(...)`/`（...）`/`[...]` immediately after a closing quote."""
     spans = list(find_post_quote_citation_spans(text))
     n = len(text)
@@ -2579,8 +2587,244 @@ def _find_all_post_quote_citations_inclusive(text: str, quotes: List[Tuple[int, 
             if k != -1:
                 inner = text[j + 1 : k - 1].strip()
                 if len(inner) >= 4 and not _SHORT_RESPONSE_EXCLUSION_RE.match(inner):
-                    spans.append((fqc, k))
+                    if not require_valid_citation or _is_valid_citation_inner(inner):
+                        spans.append((fqc, k))
     return spans
+
+
+def _match_quote_pairs_monotonic(
+    en_txt: str,
+    en_start: int,
+    en_quotes: List[Tuple[int, int, int, int]],
+    fl_txt: str,
+    fl_start: int,
+    fl_quotes: List[Tuple[int, int, int, int]],
+    en_end: Optional[int] = None,
+    fl_end: Optional[int] = None,
+) -> List[Tuple[int, int]]:
+    """
+    Monotonically pair top-level quotes in `en_txt[en_start:en_end]` with `fl_txt[fl_start:fl_end]`.
+    Supports both equal quote counts (`len(en_quotes) == len(fl_quotes)`) AND unequal quote counts
+    (via sequence-alignment DP on relative position, relative span length, and terminal punctuation).
+    """
+    e_hi = len(en_txt) if en_end is None else min(len(en_txt), en_end)
+    f_hi = len(fl_txt) if fl_end is None else min(len(fl_txt), fl_end)
+    eqs = [(idx, q) for idx, q in enumerate(en_quotes) if en_start <= q[0] and q[3] <= e_hi]
+    fqs = [(idx, q) for idx, q in enumerate(fl_quotes) if fl_start <= q[0] and q[3] <= f_hi]
+    m = len(eqs)
+    k = len(fqs)
+    if m == 0 or k == 0:
+        return []
+
+    en_len = max(1, e_hi - en_start)
+    fl_len = max(1, f_hi - fl_start)
+    max_total = max(en_len, fl_len)
+
+    if m == k:
+        if max_total <= 360:
+            return [(eqs[i][0], fqs[i][0]) for i in range(m)]
+        all_close = True
+        for i in range(m):
+            _, (eo, _, _, ec) = eqs[i]
+            _, (fo, _, _, fc) = fqs[i]
+            mid_e = (((eo + ec) / 2.0) - en_start) / en_len
+            mid_f = (((fo + fc) / 2.0) - fl_start) / fl_len
+            if abs(mid_e - mid_f) > 0.45:
+                all_close = False
+                break
+        if all_close:
+            return [(eqs[i][0], fqs[i][0]) for i in range(m)]
+
+    max_pos_diff = 0.60 if max_total <= 360 else 0.35
+    gains: List[List[float]] = [[-1e9] * k for _ in range(m)]
+    for i in range(m):
+        _, (eo, eis, eie, ec) = eqs[i]
+        mid_e = (((eo + ec) / 2.0) - en_start) / en_len
+        frac_e = max(0.005, (eie - eis) / en_len)
+        e_tail = en_txt[eis:eie].rstrip()[-1:]
+        for j in range(k):
+            _, (fo, fis, fie, fc) = fqs[j]
+            mid_f = (((fo + fc) / 2.0) - fl_start) / fl_len
+            pos_diff = abs(mid_e - mid_f)
+            if pos_diff > max_pos_diff:
+                continue
+            frac_f = max(0.005, (fie - fis) / fl_len)
+            size_ratio = min(frac_e, frac_f) / max(frac_e, frac_f)
+            if size_ratio < 0.14 and abs((eie - eis) - (fie - fis)) > 35:
+                continue
+            f_tail = fl_txt[fis:fie].rstrip()[-1:]
+            punct_bonus = 0.0
+            if (e_tail in "?？" and f_tail in "?？;;") or (e_tail in "!！" and f_tail in "!！"):
+                punct_bonus = 0.15
+            g = 1.0 - 1.6 * pos_diff + 0.35 * size_ratio + punct_bonus
+            if g >= 0.25:
+                gains[i][j] = g
+
+    dp: List[List[float]] = [[0.0] * (k + 1) for _ in range(m + 1)]
+    choice: List[List[int]] = [[0] * (k + 1) for _ in range(m + 1)]  # 1: pair, 2: skip i, 3: skip j
+    for i in range(m - 1, -1, -1):
+        for j in range(k - 1, -1, -1):
+            best = dp[i + 1][j]
+            ch_code = 2
+            if dp[i][j + 1] > best:
+                best = dp[i][j + 1]
+                ch_code = 3
+            if gains[i][j] > 0.0 and gains[i][j] + dp[i + 1][j + 1] > best + 1e-9:
+                best = gains[i][j] + dp[i + 1][j + 1]
+                ch_code = 1
+            dp[i][j] = best
+            choice[i][j] = ch_code
+
+    pairs: List[Tuple[int, int]] = []
+    ci, cj = 0, 0
+    while ci < m and cj < k:
+        c = choice[ci][cj]
+        if c == 1:
+            pairs.append((eqs[ci][0], fqs[cj][0]))
+            ci += 1
+            cj += 1
+        elif c == 2:
+            ci += 1
+        else:
+            cj += 1
+    return pairs
+
+
+def _inspect_en_quote_style(
+    en_txt: str,
+    en_cols: List[str],
+    en_bds: List[bool],
+    eq_open: int,
+    eq_in_s: int,
+    eq_in_e: int,
+    eq_close: int,
+) -> Tuple[str, str, bool, str]:
+    """
+    Inspect the style inside an English quote `[eq_in_s, eq_in_e)`.
+    Returns `(mode, inner_col, inner_bd, outer_col)` where `mode` is `'uniform'` or `'mixed'`.
+    """
+    word_styles = [
+        ("blue" if en_cols[k] == "blue" else "none", bool(en_bds[k]))
+        for k in range(eq_in_s, eq_in_e)
+        if _is_word_char(en_txt[k])
+    ]
+    if not word_styles:
+        word_styles = [
+            ("blue" if en_cols[k] == "blue" else "none", bool(en_bds[k]))
+            for k in range(eq_in_s, eq_in_e)
+            if not en_txt[k].isspace()
+        ]
+    if not word_styles:
+        outer_c = "blue" if (en_cols[eq_open] == "blue" or en_cols[eq_close - 1] == "blue") else "none"
+        return ("uniform", "none", False, outer_c)
+    distinct = set(word_styles)
+    if len(distinct) == 1:
+        in_col, in_bd = next(iter(distinct))
+        outer_c = "blue" if (in_col == "blue" or en_cols[eq_open] == "blue" or en_cols[eq_close - 1] == "blue") else "none"
+        return ("uniform", in_col, in_bd, outer_c)
+    outer_c = "blue" if (en_cols[eq_open] == "blue" and en_cols[eq_close - 1] == "blue") else "none"
+    return ("mixed", "none", False, outer_c)
+
+
+def _get_word_separated_true_runs(
+    flags: List[bool],
+    text: str,
+    start: int = 0,
+    end: Optional[int] = None,
+) -> List[Tuple[int, int]]:
+    """
+    Group styled (`flags[i] == True`) word characters into distinct semantic runs separated ONLY when
+    at least one unstyled (`flags[i] == False`) word character intervenes.
+    """
+    hi = len(text) if end is None else min(len(text), end)
+    runs: List[Tuple[int, int]] = []
+    cur_s: Optional[int] = None
+    last_e = start
+    for i in range(max(0, start), hi):
+        if not _is_word_char(text[i]):
+            continue
+        if flags[i]:
+            if cur_s is None:
+                cur_s = i
+                while cur_s > start and flags[cur_s - 1] and text[cur_s - 1] in ALL_OUTER_QUOTE_CHARS:
+                    cur_s -= 1
+            last_e = i + 1
+            while last_e < hi and flags[last_e] and text[last_e] in ALL_OUTER_QUOTE_CHARS | set(".?!,;:。？！，；：)）]"):
+                last_e += 1
+        else:
+            if cur_s is not None:
+                runs.append((cur_s, last_e))
+                cur_s = None
+    if cur_s is not None:
+        runs.append((cur_s, last_e))
+    return runs
+
+
+def _compress_word_merged_style_segments(
+    text: str,
+    colors: List[str],
+    bolds: List[bool],
+    start: int = 0,
+    end: Optional[int] = None,
+) -> List[Tuple[str, str, bool]]:
+    """
+    Compress per-character `(color, bold)` arrays on `text[start:end]` while absorbing 0-word
+    punctuation/quote-mark style transitions (such as `<BL>“</BL><BB>bless you greatly.</BB><BL>”</BL>`)
+    into their adjacent styled word segment so 0-word quote marks are NEVER aligned as standalone spans!
+    """
+    hi = len(text) if end is None else min(len(text), end)
+    if start >= hi:
+        return []
+    raw = _compress_style_segments(text[:hi], colors[:hi], bolds[:hi], start=start)
+    if not raw:
+        return []
+
+    items = [[s, c, b] for s, c, b in raw]
+
+    # Pass 1: Attach leading 0-word styled punctuation/quote (e.g. `<BL>“</BL>`) onto following same-color word span
+    i = 0
+    while i < len(items) - 1:
+        s_txt, ck, bd = items[i]
+        has_w = any(_is_word_char(ch) for ch in s_txt)
+        if not has_w and (ck != "none" or bd):
+            nxt_txt, nxt_ck, nxt_bd = items[i + 1]
+            nxt_has_w = any(_is_word_char(ch) for ch in nxt_txt)
+            if nxt_has_w and ((ck != "none" and ck == nxt_ck) or (ck == "none" and bd and nxt_bd)):
+                items[i + 1][0] = s_txt + nxt_txt
+                items.pop(i)
+                continue
+        i += 1
+
+    # Pass 2: Attach trailing 0-word styled punctuation/quote (e.g. `<BL>”</BL>` / `<BL>”,</BL>`) onto preceding same-color word span
+    i = 1
+    while i < len(items):
+        s_txt, ck, bd = items[i]
+        has_w = any(_is_word_char(ch) for ch in s_txt)
+        if not has_w and (ck != "none" or bd):
+            prv_txt, prv_ck, prv_bd = items[i - 1]
+            prv_has_w = any(_is_word_char(ch) for ch in prv_txt)
+            if prv_has_w and ((ck != "none" and ck == prv_ck) or (ck == "none" and bd and prv_bd)):
+                items[i - 1][0] = prv_txt + s_txt
+                items.pop(i)
+                continue
+        i += 1
+
+    # Pass 3: Clear any orphaned 0-word styled punctuation/whitespace glitch with no adjacent styled word
+    for it in items:
+        if (it[1] != "none" or it[2]) and not any(_is_word_char(ch) for ch in it[0]):
+            it[1] = "none"
+            it[2] = False
+
+    # Coalesce adjacent identical `(ck, bd)` segments
+    merged: List[Tuple[str, str, bool]] = []
+    for s_txt, ck, bd in items:
+        if not s_txt:
+            continue
+        if merged and merged[-1][1] == ck and merged[-1][2] == bd:
+            merged[-1] = (merged[-1][0] + s_txt, ck, bd)
+        else:
+            merged.append((s_txt, ck, bd))
+    return merged
 
 
 def _col3_existing_violates_quote_bounds(
@@ -2592,20 +2836,21 @@ def _col3_existing_violates_quote_bounds(
     fl_start: int,
     work_cols: List[str],
     work_bds: List[bool],
+    en_end: Optional[int] = None,
+    fl_end: Optional[int] = None,
 ) -> bool:
     """Return True if Col 3's existing blue/bold bleeds outside quotes or only partially covers inner quotes."""
-    en_qs = find_top_level_quotes(en_txt, start=en_start)
-    fl_qs = find_top_level_quotes(fl_txt, start=fl_start)
+    e_hi = len(en_txt) if en_end is None else min(len(en_txt), en_end)
+    f_hi = len(fl_txt) if fl_end is None else min(len(fl_txt), fl_end)
+    en_qs = [q for q in find_top_level_quotes(en_txt, start=en_start) if q[3] <= e_hi]
+    fl_qs = [q for q in find_top_level_quotes(fl_txt, start=fl_start) if q[3] <= f_hi]
     if not en_qs or not fl_qs:
         return False
 
-    en_cits = _find_all_post_quote_citations_inclusive(en_txt, en_qs)
-    fl_cits = _find_all_post_quote_citations_inclusive(fl_txt, fl_qs)
+    en_cits = _find_all_post_quote_citations_inclusive(en_txt, en_qs, require_valid_citation=True)
+    fl_cits = _find_all_post_quote_citations_inclusive(fl_txt, fl_qs, require_valid_citation=not bool(en_cits))
 
-    def _is_word_ch(ch: str) -> bool:
-        return ch.isalnum() or unicodedata.category(ch).startswith("L")
-
-    en_word_idxs = [i for i in range(en_start, len(en_txt)) if _is_word_ch(en_txt[i])]
+    en_word_idxs = [i for i in range(en_start, e_hi) if _is_word_char(en_txt[i])]
     en_bd_words = [i for i in en_word_idxs if en_bds[i]]
     en_bl_words = [i for i in en_word_idxs if en_cols[i] == "blue"]
 
@@ -2615,8 +2860,8 @@ def _col3_existing_violates_quote_bounds(
         for i in en_bl_words
     )
 
-    for k in range(fl_start, len(fl_txt)):
-        if not _is_word_ch(fl_txt[k]):
+    for k in range(fl_start, f_hi):
+        if not _is_word_char(fl_txt[k]):
             continue
         in_fq_inner = any(qs <= k < qe for _, qs, qe, _ in fl_qs)
         in_fq_outer = any(qo <= k < qc for qo, _, _, qc in fl_qs)
@@ -2626,9 +2871,36 @@ def _col3_existing_violates_quote_bounds(
         if en_bl_in_qc and work_cols[k] == "blue" and not (in_fq_outer or in_fcit):
             return True
 
-    # Check partial inner coverage inside Col 3 quotes when Col 2 quotes are fully styled
-    for _, fqs, fqe, _ in fl_qs:
-        q_words = [k for k in range(fqs, fqe) if _is_word_ch(fl_txt[k])]
+    # Per-matched-quote check (works even when the paragraph also contains unquoted blue/bold elsewhere!)
+    q_pairs = _match_quote_pairs_monotonic(en_txt, en_start, en_qs, fl_txt, fl_start, fl_qs, en_end=e_hi, fl_end=f_hi)
+    for ei, fi in q_pairs:
+        eqo, eqs, eqe, eqc = en_qs[ei]
+        fqo, fqs, fqe, fqc = fl_qs[fi]
+        q_mode, in_col, in_bd, outer_col = _inspect_en_quote_style(en_txt, en_cols, en_bds, eqo, eqs, eqe, eqc)
+        fq_words = [k for k in range(fqs, fqe) if _is_word_char(fl_txt[k])]
+        if q_mode == "uniform" and fq_words:
+            want_bl = in_col == "blue"
+            if any((work_cols[k] == "blue") != want_bl for k in fq_words):
+                return True
+            if any(bool(work_bds[k]) != in_bd for k in fq_words):
+                return True
+            if outer_col == "blue" and (work_cols[fqo] != "blue" or work_cols[fqc - 1] != "blue"):
+                return True
+        # Check immediate pre-quote bleed: if English words right before `eqo` are plain, Col 3 right before `fqo` must be plain
+        prev_en_w = [k for k in range(max(en_start, eqo - 28), eqo) if _is_word_char(en_txt[k])]
+        if prev_en_w and en_cols[prev_en_w[-1]] != "blue" and not en_bds[prev_en_w[-1]]:
+            prev_fl_w = [k for k in range(max(fl_start, fqo - 28), fqo) if _is_word_char(fl_txt[k])]
+            if prev_fl_w and (work_cols[prev_fl_w[-1]] == "blue" or work_bds[prev_fl_w[-1]]):
+                return True
+
+    # Check partial inner coverage inside any Col 3 quote when corresponding Col 2 quotes are uniformly styled
+    matched_fi_map = dict((fi, ei) for ei, fi in q_pairs)
+    for fi, (_, fqs, fqe, _) in enumerate(fl_qs):
+        if fi in matched_fi_map:
+            eqo, eqs, eqe, eqc = en_qs[matched_fi_map[fi]]
+            if _inspect_en_quote_style(en_txt, en_cols, en_bds, eqo, eqs, eqe, eqc)[0] == "mixed":
+                continue
+        q_words = [k for k in range(fqs, fqe) if _is_word_char(fl_txt[k])]
         if not q_words:
             continue
         bl_cnt = sum(1 for k in q_words if work_cols[k] == "blue")
@@ -2636,6 +2908,58 @@ def _col3_existing_violates_quote_bounds(
         if 0 < bl_cnt < len(q_words) or 0 < bd_cnt < len(q_words):
             return True
     return False
+
+
+def _subrange_col3_existing_is_trustworthy(
+    en_txt: str,
+    en_cols: List[str],
+    en_bds: List[bool],
+    en_s: int,
+    en_e: int,
+    fl_txt: str,
+    fl_s: int,
+    fl_e: int,
+    work_cols: List[str],
+    work_bds: List[bool],
+) -> bool:
+    """
+    Strictly validate whether existing Col 3 blue/bold inside `[fl_s, fl_e)` matches Col 2 `[en_s, en_e)`
+    in distinct word-separated run counts, quote boundaries, relative position, and length proportion.
+    """
+    en_bl_runs = _get_word_separated_true_runs([c == "blue" for c in en_cols], en_txt, start=en_s, end=en_e)
+    fl_bl_runs = _get_word_separated_true_runs([c == "blue" for c in work_cols], fl_txt, start=fl_s, end=fl_e)
+    if len(en_bl_runs) != len(fl_bl_runs):
+        return False
+
+    en_bd_runs = _get_word_separated_true_runs(en_bds, en_txt, start=en_s, end=en_e)
+    fl_bd_runs = _get_word_separated_true_runs(work_bds, fl_txt, start=fl_s, end=fl_e)
+    if len(en_bd_runs) != len(fl_bd_runs):
+        return False
+
+    if _col3_existing_violates_quote_bounds(
+        en_txt, en_cols, en_bds, en_s, fl_txt, fl_s, work_cols, work_bds, en_end=en_e, fl_end=fl_e
+    ):
+        return False
+
+    en_len = max(1, en_e - en_s)
+    fl_len = max(1, fl_e - fl_s)
+    check_pos = max(en_len, fl_len) >= 120
+
+    for run_pairs in (zip(en_bl_runs, fl_bl_runs), zip(en_bd_runs, fl_bd_runs)):
+        for (es0, es1), (fs0, fs1) in run_pairs:
+            if check_pos:
+                en_mid = (((es0 + es1) / 2.0) - en_s) / en_len
+                fl_mid = (((fs0 + fs1) / 2.0) - fl_s) / fl_len
+                if abs(en_mid - fl_mid) > 0.25:
+                    return False
+            en_cov = (es1 - es0) / en_len
+            fl_cov = (fs1 - fs0) / fl_len
+            if fl_cov > max(en_cov * 2.1, en_cov + 0.18):
+                return False
+            if en_cov >= 0.08 and fl_cov < en_cov * 0.35:
+                return False
+
+    return True
 
 
 def _enforce_quote_boundary_consistency(
@@ -2647,27 +2971,29 @@ def _enforce_quote_boundary_consistency(
     fl_start: int,
     work_cols: List[str],
     work_bds: List[bool],
+    en_end: Optional[int] = None,
+    fl_end: Optional[int] = None,
 ) -> None:
     """
-    Post-alignment deterministic Quote-Boundary Clamping & Inner-Quote Completion:
-      1. When all bold in Col 2 sits strictly inside top-level quotes, strip ANY bold outside quotes in Col 3.
-      2. When all blue in Col 2 sits strictly inside top-level quotes (+ citations), strip ANY blue outside quotes/citations in Col 3.
-      3. When every styled quote in Col 2 is 100% uniformly styled inside `(q_in_s, q_in_e)`, promote any partially
-         matched Col 3 quote (`>= 20%` inner words styled) to 100% inner quote coverage so leading/trailing words
-         like `sangat` are never missed!
+    Post-alignment deterministic Quote-Boundary Clamping & Per-Quote Locking:
+      1. Global guard: when all bold/blue in `[en_start, en_end)` sits strictly inside quotes (+ citations),
+         strip ANY bold/blue outside quotes/citations in `[fl_start, fl_end)`.
+      2. Per-matched-quote lock: for EVERY matched quote pair `(E_i, F_j)`, if `E_i` has uniform inner `(color, bold)`,
+         deterministically lock `F_j` from opening quote to closing quote (`[fqo, fqc)`) so words like `“sangat`
+         are never missed, strip any bleed onto plain pre-quote words (`bahwa Tuhan akan`), and clear any plain
+         inter-quote gap (`Apakah engkau mengerti? (Mengerti.)`)!
     """
-    en_qs = find_top_level_quotes(en_txt, start=en_start)
-    fl_qs = find_top_level_quotes(fl_txt, start=fl_start)
+    e_hi = len(en_txt) if en_end is None else min(len(en_txt), en_end)
+    f_hi = len(fl_txt) if fl_end is None else min(len(fl_txt), fl_end)
+    en_qs = [q for q in find_top_level_quotes(en_txt, start=en_start) if q[3] <= e_hi]
+    fl_qs = [q for q in find_top_level_quotes(fl_txt, start=fl_start) if q[3] <= f_hi]
     if not en_qs or not fl_qs:
         return
 
-    en_cits = _find_all_post_quote_citations_inclusive(en_txt, en_qs)
-    fl_cits = _find_all_post_quote_citations_inclusive(fl_txt, fl_qs)
+    en_cits = _find_all_post_quote_citations_inclusive(en_txt, en_qs, require_valid_citation=True)
+    fl_cits = _find_all_post_quote_citations_inclusive(fl_txt, fl_qs, require_valid_citation=not bool(en_cits))
 
-    def _is_word_ch(ch: str) -> bool:
-        return ch.isalnum() or unicodedata.category(ch).startswith("L")
-
-    en_word_idxs = [i for i in range(en_start, len(en_txt)) if _is_word_ch(en_txt[i])]
+    en_word_idxs = [i for i in range(en_start, e_hi) if _is_word_char(en_txt[i])]
     en_bd_words = [i for i in en_word_idxs if en_bds[i]]
     en_bl_words = [i for i in en_word_idxs if en_cols[i] == "blue"]
 
@@ -2679,8 +3005,7 @@ def _enforce_quote_boundary_consistency(
         for i in en_bl_words
     )
 
-    n_fl = len(fl_txt)
-    for k in range(fl_start, n_fl):
+    for k in range(fl_start, f_hi):
         in_fq_inner = any(qs <= k < qe for _, qs, qe, _ in fl_qs)
         in_fq_outer = any(qo <= k < qc for qo, _, _, qc in fl_qs)
         in_fcit = any(cs <= k < ce for cs, ce in fl_cits) or (
@@ -2691,49 +3016,116 @@ def _enforce_quote_boundary_consistency(
         if en_bl_strictly_in_qc and work_cols[k] == "blue" and not (in_fq_outer or in_fcit):
             work_cols[k] = "none"
 
-    # Check if every styled quote in Col 2 has uniform full-inner coverage (>= 85% of inner words)
-    en_quotes_full = True
-    en_any_styled_q = False
-    en_open_quote_blue = False
-    for qo, qs, qe, _ in en_qs:
-        qw = [i for i in range(qs, qe) if _is_word_ch(en_txt[i])]
-        if not qw:
-            continue
-        bl_n = sum(1 for i in qw if en_cols[i] == "blue")
-        bd_n = sum(1 for i in qw if en_bds[i])
-        if bl_n > 0 or bd_n > 0:
-            en_any_styled_q = True
-            if en_cols[qo] == "blue":
-                en_open_quote_blue = True
-            if (0 < bl_n < len(qw) * 0.85) or (0 < bd_n < len(qw) * 0.85):
-                en_quotes_full = False
-                break
+    q_pairs = _match_quote_pairs_monotonic(en_txt, en_start, en_qs, fl_txt, fl_start, fl_qs, en_end=e_hi, fl_end=f_hi)
+    if q_pairs:
+        for p_ord, (ei, fi) in enumerate(q_pairs):
+            eqo, eqs, eqe, eqc = en_qs[ei]
+            fqo, fqs, fqe, fqc = fl_qs[fi]
+            q_mode, in_col, in_bd, outer_col = _inspect_en_quote_style(en_txt, en_cols, en_bds, eqo, eqs, eqe, eqc)
 
-    if en_any_styled_q and en_quotes_full:
-        en_has_any_blue = bool(en_bl_words)
-        en_has_any_bold = bool(en_bd_words)
-        for fqo, fqs, fqe, fqc in fl_qs:
-            fqw = [k for k in range(fqs, fqe) if _is_word_ch(fl_txt[k])]
-            if not fqw:
-                continue
-            f_bl = sum(1 for k in fqw if work_cols[k] == "blue")
-            f_bd = sum(1 for k in fqw if work_bds[k])
-            if (f_bl / len(fqw)) >= 0.20 or (f_bd / len(fqw)) >= 0.20:
-                target_bl = (f_bl > 0) or (en_has_any_blue and en_bl_strictly_in_qc and f_bd > 0)
-                target_bd = (f_bd > 0) or (en_has_any_bold and en_bd_strictly_in_q and f_bl > 0)
+            if q_mode == "uniform":
                 b_s, b_e = fqs, fqe
                 while b_s < b_e and fl_txt[b_s].isspace():
                     b_s += 1
                 while b_e > b_s and fl_txt[b_e - 1].isspace():
                     b_e -= 1
                 for k in range(fqs, fqe):
-                    if target_bl and work_cols[k] != "red":
-                        work_cols[k] = "blue"
-                    work_bds[k] = bool(target_bd and (b_s <= k < b_e))
-                outer_c = "blue" if (target_bl and (en_open_quote_blue or work_cols[fqo] == "blue")) else work_cols[fqo]
+                    if work_cols[k] != "red":
+                        work_cols[k] = in_col
+                    work_bds[k] = bool(in_bd and (b_s <= k < b_e))
                 for k in list(range(fqo, fqs)) + list(range(fqe, fqc)):
-                    if outer_c == "blue" and work_cols[k] != "red":
-                        work_cols[k] = "blue"
+                    if work_cols[k] != "red":
+                        work_cols[k] = outer_col
+                    work_bds[k] = False
+
+            # Clamp plain gap between previous matched quote (or en_start) and current quote
+            prev_eq_end = en_start
+            prev_fq_end = fl_start
+            if p_ord > 0:
+                p_ei, p_fi = q_pairs[p_ord - 1]
+                prev_eq_end = en_qs[p_ei][3]
+                prev_fq_end = fl_qs[p_fi][3]
+                for cs, ce in en_cits:
+                    if 0 <= cs - prev_eq_end <= 4:
+                        prev_eq_end = ce + (1 if ce < e_hi and en_txt[ce] in ".。" else 0)
+                        break
+                for cs, ce in fl_cits:
+                    if 0 <= cs - prev_fq_end <= 4:
+                        prev_fq_end = ce + (1 if ce < f_hi and fl_txt[ce] in ".。։।" else 0)
+                        break
+
+            gap_en_words = [k for k in range(prev_eq_end, eqo) if _is_word_char(en_txt[k])]
+            gap_fl_words = [k for k in range(prev_fq_end, fqo) if _is_word_char(fl_txt[k])]
+            if not any(en_cols[k] == "blue" or en_bds[k] for k in gap_en_words):
+                # Check no SOV empty-after inversion on previous quote
+                if gap_en_words or not gap_fl_words or p_ord == 0:
+                    for k in range(prev_fq_end, fqo):
+                        if work_cols[k] == "blue":
+                            work_cols[k] = "none"
+                        if work_cols[k] != "red":
+                            work_bds[k] = False
+            else:
+                # Even when an earlier sentence in the gap had blue/bold, if the words immediately before `eqo` are plain,
+                # strip any blue/bold run that touches right up against `fqo`!
+                tail_plain_words = 0
+                for k in reversed(gap_en_words):
+                    if en_cols[k] != "blue" and not en_bds[k]:
+                        tail_plain_words += 1
+                    else:
+                        break
+                if tail_plain_words >= 2 and gap_fl_words:
+                    idx_trim = fqo - 1
+                    while idx_trim >= prev_fq_end and not _is_word_char(fl_txt[idx_trim]):
+                        if work_cols[idx_trim] == "blue":
+                            work_cols[idx_trim] = "none"
+                        work_bds[idx_trim] = False
+                        idx_trim -= 1
+                    # If the very last word right before `fqo` bled into blue/bold, peel back that contiguous bleed clause
+                    if idx_trim >= prev_fq_end and (work_cols[idx_trim] == "blue" or work_bds[idx_trim]):
+                        # Only peel if there is an earlier blue/bold span in the gap OR all blue in the gap bled to `fqo`
+                        bleed_s = idx_trim
+                        while bleed_s > prev_fq_end and fl_txt[bleed_s - 1] not in ".?!;。？！；\n" and (
+                            work_cols[bleed_s - 1] == "blue" or work_bds[bleed_s - 1] or fl_txt[bleed_s - 1].isspace()
+                        ):
+                            bleed_s -= 1
+                        has_earlier_styled = any(
+                            work_cols[x] == "blue" or work_bds[x]
+                            for x in range(prev_fq_end, bleed_s)
+                            if _is_word_char(fl_txt[x])
+                        )
+                        if has_earlier_styled:
+                            for k in range(bleed_s, fqo):
+                                if work_cols[k] == "blue":
+                                    work_cols[k] = "none"
+                                if work_cols[k] != "red":
+                                    work_bds[k] = False
+
+        # Also clamp tail after the last matched quote if English tail is plain (and no SOV inversion from pre-quote)
+        last_ei, last_fi = q_pairs[-1]
+        tail_eq_s = en_qs[last_ei][3]
+        tail_fq_s = fl_qs[last_fi][3]
+        for cs, ce in en_cits:
+            if 0 <= cs - tail_eq_s <= 4:
+                tail_eq_s = ce + (1 if ce < e_hi and en_txt[ce] in ".。" else 0)
+                break
+        for cs, ce in fl_cits:
+            if 0 <= cs - tail_fq_s <= 4:
+                tail_fq_s = ce + (1 if ce < f_hi and fl_txt[ce] in ".。։।" else 0)
+                break
+        tail_en_words = [k for k in range(tail_eq_s, e_hi) if _is_word_char(en_txt[k])]
+        pre_last_fq_s = fl_qs[q_pairs[-2][1]][3] if len(q_pairs) >= 2 else fl_start
+        pre_last_fl_has_words = any(_is_word_char(fl_txt[k]) for k in range(pre_last_fq_s, fl_qs[last_fi][0]))
+        pre_last_eq_s = en_qs[q_pairs[-2][0]][3] if len(q_pairs) >= 2 else en_start
+        pre_last_en_has_styled = any(
+            (en_cols[k] == "blue" or en_bds[k]) and _is_word_char(en_txt[k])
+            for k in range(pre_last_eq_s, en_qs[last_ei][0])
+        )
+        sov_inverted = pre_last_en_has_styled and not pre_last_fl_has_words and not tail_en_words
+        if not sov_inverted and not any(en_cols[k] == "blue" or en_bds[k] for k in tail_en_words):
+            for k in range(tail_fq_s, f_hi):
+                if work_cols[k] == "blue":
+                    work_cols[k] = "none"
+                if work_cols[k] != "red":
                     work_bds[k] = False
 
 
@@ -2758,13 +3150,14 @@ def _try_quote_pair_blue_bold_alignment(
     if not en_quotes or len(en_quotes) != len(fl_quotes):
         return False
 
-    en_cits = _find_all_post_quote_citations_inclusive(en_txt, en_quotes)
-    fl_cits = _find_all_post_quote_citations_inclusive(fl_txt, fl_quotes)
+    en_cits = _find_all_post_quote_citations_inclusive(en_txt, en_quotes, require_valid_citation=True)
+    fl_cits_strict = find_post_quote_citation_spans(fl_txt)
+    fl_cits_loose = _find_all_post_quote_citations_inclusive(fl_txt, fl_quotes, require_valid_citation=False)
 
     def _is_in_spans(idx: int, sp_list: List[Tuple[int, int]]) -> bool:
         return any(s0 <= idx < s1 for s0, s1 in sp_list)
 
-    def _region_bb_uniform(s0: int, s1: int, skip_cits: bool = False) -> Optional[Tuple[str, bool]]:
+    def _region_bb_uniform(s0: int, s1: int, skip_cits: bool = False, is_gap: bool = False) -> Optional[Tuple[str, bool]]:
         word_seen: Set[Tuple[str, bool]] = set()
         any_seen: Set[Tuple[str, bool]] = set()
         for k in range(s0, s1):
@@ -2777,8 +3170,11 @@ def _try_quote_pair_blue_bold_alignment(
                 continue
             ck = "blue" if en_colors[k] == "blue" else "none"
             any_seen.add((ck, en_bolds[k]))
-            if ch.isalnum() or unicodedata.category(ch).startswith("L"):
+            if _is_word_char(ch):
                 word_seen.add((ck, en_bolds[k]))
+        if is_gap and not word_seen:
+            # A wordless punctuation-only gap between quotes (e.g. stray blue comma `, `) must NOT dye foreign words blue!
+            return ("none", False)
         target_seen = word_seen if word_seen else any_seen
         if not target_seen:
             return ("none", False)
@@ -2790,12 +3186,11 @@ def _try_quote_pair_blue_bold_alignment(
     gap_specs: List[Tuple[str, Tuple]] = []
     prev_e = en_start
     for q_open, q_in_s, q_in_e, q_close in en_quotes:
-        # Advance prev_e past any post-quote citation attached to the previous quote
         for cs, ce in en_cits:
             if 0 <= cs - prev_e <= 4:
                 prev_e = ce + (1 if ce < len(en_txt) and en_txt[ce] in ".。" else 0)
                 break
-        g_style = _region_bb_uniform(prev_e, q_open, skip_cits=True)
+        g_style = _region_bb_uniform(prev_e, q_open, skip_cits=True, is_gap=True)
         if g_style is not None:
             gap_specs.append(("uniform", g_style))
         else:
@@ -2809,21 +3204,27 @@ def _try_quote_pair_blue_bold_alignment(
         if 0 <= cs - prev_e <= 4:
             prev_e = ce + (1 if ce < len(en_txt) and en_txt[ce] in ".。" else 0)
             break
-    tail_style = _region_bb_uniform(prev_e, len(en_txt), skip_cits=True)
+    tail_style = _region_bb_uniform(prev_e, len(en_txt), skip_cits=True, is_gap=True)
     if tail_style is None:
         return False
     gap_specs.append(("uniform", tail_style))
 
+    # Check SOV empty-gap inversion on introducers (if English has pre-quote introducer while Col 3 pre-quote gap has 0 words)
+    fl_probe_prev = fl_start
+    for qi, (fq_open, _, _, fq_close) in enumerate(fl_quotes):
+        if gap_specs[qi][0] == "intro" and not any(_is_word_char(fl_txt[k]) for k in range(fl_probe_prev, fq_open)):
+            return False
+        fl_probe_prev = fq_close
+
     # Verify inside each quote in en_txt has a uniform inner (blue/none, bold) style
     quote_inner_styles: List[Tuple[str, bool, str]] = []
     for q_open, q_in_s, q_in_e, q_close in en_quotes:
-        in_st = _region_bb_uniform(q_in_s, q_in_e, skip_cits=False)
+        in_st = _region_bb_uniform(q_in_s, q_in_e, skip_cits=False, is_gap=False)
         if in_st is None:
             return False
-        q_open_bl = "blue" if (en_colors[q_open] == "blue" or in_st[0] == "blue") else "none"
+        q_open_bl = "blue" if (en_colors[q_open] == "blue" or en_colors[q_close - 1] == "blue" or in_st[0] == "blue") else "none"
         quote_inner_styles.append((in_st[0], in_st[1], q_open_bl))
 
-    # Apply exact structural mapping onto fl_txt[fl_start:]!
     def _set_fl_range(s0: int, s1: int, col_val: str, bd_val: bool):
         if s0 >= s1:
             return
@@ -2857,10 +3258,10 @@ def _try_quote_pair_blue_bold_alignment(
         _set_fl_range(fq_in_s, fq_in_e, in_col, in_bd)
         _set_fl_range(fq_in_e, fq_close, outer_col, False)
 
-        # If a citation in Col 3 immediately follows this quote, match Col 2's post-quote citation color & unbold
         eq_close = en_quotes[qi][3]
         en_post_cit = next(((cs, ce) for cs, ce in en_cits if 0 <= cs - eq_close <= 4), None)
-        fl_post_cit = next(((cs, ce) for cs, ce in fl_cits if 0 <= cs - fq_close <= 4), None)
+        active_fl_cits = fl_cits_loose if en_post_cit is not None else fl_cits_strict
+        fl_post_cit = next(((cs, ce) for cs, ce in active_fl_cits if 0 <= cs - fq_close <= 4), None)
         if fl_post_cit is not None:
             cs_f, ce_f = fl_post_cit
             if en_post_cit is not None:
@@ -2880,6 +3281,159 @@ def _try_quote_pair_blue_bold_alignment(
     _, (t_col, t_bd) = gap_specs[-1]
     _set_fl_range(fl_prev, len(fl_txt), t_col, t_bd)
     return True
+
+
+def _partition_and_sync_col3_bb(
+    en_txt: str,
+    en_colors: List[str],
+    en_bolds: List[bool],
+    en_start: int,
+    fl_txt: str,
+    fl_start: int,
+    out_colors: List[str],
+    out_bolds: List[bool],
+    preserve_fl_red: List[bool],
+) -> Tuple[bool, List[Tuple[int, int, int, int]]]:
+    """
+    General Quote-Anchored Partitioning Synchronizer:
+      1. Fast path: tries full `_try_quote_pair_blue_bold_alignment`.
+      2. General path (works even when `len(en_quotes) != len(fl_quotes)`, or when some gaps contain unquoted
+         blue phrases, or when one quote is partially styled!):
+         - Pairs matching top-level quotes via `_match_quote_pairs_monotonic`;
+         - Deterministically locks every matched uniform quote `[fq_open, fq_close)` (+ post-quote citation);
+         - Deterministically clears/styles every uniform inter-quote / pre-quote / post-quote gap;
+         - Returns `(all_resolved, unresolved_subranges)` where only mixed non-uniform subranges `(en_s, en_e, fl_s, fl_e)`
+           need AI or bounded local fallback!
+    """
+    if _try_quote_pair_blue_bold_alignment(
+        en_txt, en_colors, en_bolds, en_start, fl_txt, fl_start, out_colors, out_bolds, preserve_fl_red
+    ):
+        return True, []
+
+    en_quotes = find_top_level_quotes(en_txt, start=en_start)
+    fl_quotes = find_top_level_quotes(fl_txt, start=fl_start)
+    q_pairs = _match_quote_pairs_monotonic(en_txt, en_start, en_quotes, fl_txt, fl_start, fl_quotes)
+    if not q_pairs:
+        return False, [(en_start, len(en_txt), fl_start, len(fl_txt))]
+
+    en_cits = _find_all_post_quote_citations_inclusive(en_txt, en_quotes, require_valid_citation=True)
+    fl_cits_strict = find_post_quote_citation_spans(fl_txt)
+    fl_cits_loose = _find_all_post_quote_citations_inclusive(fl_txt, fl_quotes, require_valid_citation=False)
+
+    # Pre-compute quote unit boundaries (including attached post-quote citations) and check SOV empty-gap inversion
+    unit_bounds: List[Tuple[int, int, int, int, Optional[Tuple[int, int]], Optional[Tuple[int, int]]]] = []
+    for ei, fi in q_pairs:
+        eqo, _, _, eqc = en_quotes[ei]
+        fqo, _, _, fqc = fl_quotes[fi]
+        en_pc = next(((cs, ce) for cs, ce in en_cits if 0 <= cs - eqc <= 4), None)
+        act_fc = fl_cits_loose if en_pc is not None else fl_cits_strict
+        fl_pc = next(((cs, ce) for cs, ce in act_fc if 0 <= cs - fqc <= 4), None)
+        eq_u_end = eqc
+        if en_pc is not None:
+            eq_u_end = en_pc[1] + (1 if en_pc[1] < len(en_txt) and en_txt[en_pc[1]] in ".。" else 0)
+        fq_u_end = fqc
+        if fl_pc is not None:
+            fq_u_end = fl_pc[1] + (1 if fl_pc[1] < len(fl_txt) and fl_txt[fl_pc[1]] in ".。։।" else 0)
+        unit_bounds.append((eqo, eq_u_end, fqo, fq_u_end, en_pc, fl_pc))
+
+    # Build paired gaps around matched quotes and check if any styled English gap maps to a 0-word foreign gap (SOV inversion)
+    paired_gaps: List[Tuple[int, int, int, int]] = []
+    cur_e, cur_f = en_start, fl_start
+    for eqo, eq_u_end, fqo, fq_u_end, _, _ in unit_bounds:
+        paired_gaps.append((cur_e, eqo, cur_f, fqo))
+        cur_e, cur_f = eq_u_end, fq_u_end
+    paired_gaps.append((cur_e, len(en_txt), cur_f, len(fl_txt)))
+
+    for eg_s, eg_e, fg_s, fg_e in paired_gaps:
+        en_has_styled_w = any(
+            (en_colors[k] == "blue" or en_bolds[k]) and _is_word_char(en_txt[k])
+            for k in range(eg_s, eg_e)
+        )
+        fl_has_any_w = any(_is_word_char(fl_txt[k]) for k in range(fg_s, fg_e))
+        if en_has_styled_w and not fl_has_any_w:
+            return False, [(en_start, len(en_txt), fl_start, len(fl_txt))]
+
+    def _set_fl_range(s0: int, s1: int, col_val: str, bd_val: bool):
+        if s0 >= s1:
+            return
+        b_start, b_end = s0, s1
+        if bd_val:
+            while b_start < b_end and fl_txt[b_start].isspace():
+                b_start += 1
+            while b_end > b_start and fl_txt[b_end - 1].isspace():
+                b_end -= 1
+        for k in range(s0, s1):
+            if preserve_fl_red[k] and col_val == "none":
+                out_colors[k] = "red"
+            else:
+                out_colors[k] = col_val
+            out_bolds[k] = bd_val and (b_start <= k < b_end)
+
+    matched_en_q_set = {ei for ei, _ in q_pairs}
+    unresolved: List[Tuple[int, int, int, int]] = []
+
+    for g_idx, (eg_s, eg_e, fg_s, fg_e) in enumerate(paired_gaps):
+        # 1. Process gap `g_idx`
+        if fg_s < fg_e:
+            en_gap_words = [k for k in range(eg_s, eg_e) if _is_word_char(en_txt[k])]
+            if not en_gap_words:
+                _set_fl_range(fg_s, fg_e, "none", False)
+            else:
+                w_styles = {("blue" if en_colors[k] == "blue" else "none", bool(en_bolds[k])) for k in en_gap_words}
+                if len(w_styles) == 1:
+                    g_col, g_bd = next(iter(w_styles))
+                    _set_fl_range(fg_s, fg_e, g_col, g_bd)
+                    if g_bd:
+                        for k in range(fg_s, fg_e):
+                            if fl_txt[k] in ALL_OUTER_QUOTE_CHARS:
+                                out_bolds[k] = False
+                        for c0, c1 in fl_cits_strict:
+                            if c0 >= fg_s and c1 <= fg_e:
+                                for k in range(c0, c1):
+                                    out_bolds[k] = False
+                else:
+                    has_unmatched_q = any(
+                        eg_s <= uo and uc <= eg_e
+                        for u_i, (uo, _, _, uc) in enumerate(en_quotes)
+                        if u_i not in matched_en_q_set
+                    )
+                    intro_done = False
+                    if g_idx < len(q_pairs) and not has_unmatched_q:
+                        intro_spec = _extract_pre_quote_introducer_style(en_txt, en_colors, en_bolds, eg_s, eg_e)
+                        if intro_spec is not None:
+                            _apply_fl_pre_quote_introducer(
+                                fl_txt, fg_s, fg_e, intro_spec[0], intro_spec[1], intro_spec[2],
+                                out_colors, out_bolds, preserve_fl_red,
+                            )
+                            intro_done = True
+                    if not intro_done:
+                        unresolved.append((eg_s, eg_e, fg_s, fg_e))
+
+        # 2. Process matched quote `g_idx` (if `g_idx < len(q_pairs)`)
+        if g_idx < len(q_pairs):
+            ei, fi = q_pairs[g_idx]
+            eqo, eqs, eqe, eqc = en_quotes[ei]
+            fqo, fqs, fqe, fqc = fl_quotes[fi]
+            _, _, _, fq_u_end, en_pc, fl_pc = unit_bounds[g_idx]
+            q_mode, in_col, in_bd, outer_col = _inspect_en_quote_style(en_txt, en_colors, en_bolds, eqo, eqs, eqe, eqc)
+            if q_mode == "uniform":
+                _set_fl_range(fqo, fqs, outer_col, False)
+                _set_fl_range(fqs, fqe, in_col, in_bd)
+                _set_fl_range(fqe, fqc, outer_col, False)
+            else:
+                _set_fl_range(fqo, fqs, outer_col, False)
+                _set_fl_range(fqe, fqc, outer_col, False)
+                if fqs < fqe:
+                    unresolved.append((eqs, eqe, fqs, fqe))
+
+            if fl_pc is not None:
+                if en_pc is not None:
+                    cit_col = "blue" if any(en_colors[x] == "blue" for x in range(en_pc[0], en_pc[1]) if not en_txt[x].isspace()) else "none"
+                else:
+                    cit_col = outer_col
+                _set_fl_range(fqc, fq_u_end, cit_col, False)
+
+    return len(unresolved) == 0, unresolved
 
 
 def format_annotated_source_v2(

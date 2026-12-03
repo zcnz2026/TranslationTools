@@ -187,6 +187,8 @@ def main() -> None:
         "--hidden-import",
         "sermon_checker",
         "--hidden-import",
+        "recolor_sync",
+        "--hidden-import",
         "typeset_registrar",
         "--hidden-import",
         "updater",
