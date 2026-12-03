@@ -1446,7 +1446,7 @@ def strip_trailing_spaces_in_paragraph(p: ET.Element) -> int:
                     first_child.attrib[XML_SPACE] = "preserve"
                 else:
                     first_child.attrib.pop(XML_SPACE, None)
-            if trimmed0 == "" and orig0 != "":
+            if trimmed0 == "":
                 first_r.remove(first_child)
                 if not [c for c in first_r if _local_tag(c) != "rPr"]:
                     p.remove(first_r)
@@ -3564,6 +3564,203 @@ def _write_char_styles_to_paragraph(
         set_run_bold(r_el, char_bolds[r_s])
 
 
+def _split_simple_sentence_chunks(text: str) -> List[Tuple[int, int]]:
+    """Split `text` into trimmed sentence chunks `(s, e)` on `.?!。？！` (keeping closing quotes/brackets attached)."""
+    n = len(text)
+    if n == 0:
+        return []
+    terms = set(".?!。？！;")
+    trailers = ALL_OUTER_QUOTE_CHARS | set(")）]】〕}")
+    chunks: List[Tuple[int, int]] = []
+    seg_s = 0
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch == "\n":
+            a, b = seg_s, i
+            while a < b and text[a].isspace():
+                a += 1
+            while b > a and text[b - 1].isspace():
+                b -= 1
+            if a < b:
+                chunks.append((a, b))
+            seg_s = i + 1
+            i += 1
+            continue
+        if ch in terms:
+            if ch == "." and i > 0 and i + 1 < n and text[i - 1].isdigit() and text[i + 1].isdigit():
+                i += 1
+                continue
+            j = i + 1
+            while j < n and text[j] in terms:
+                j += 1
+            while j < n and text[j] in trailers:
+                j += 1
+            a, b = seg_s, j
+            while a < b and text[a].isspace():
+                a += 1
+            while b > a and text[b - 1].isspace():
+                b -= 1
+            if a < b:
+                chunks.append((a, b))
+            seg_s = j
+            i = j
+            continue
+        i += 1
+    a, b = seg_s, n
+    while a < b and text[a].isspace():
+        a += 1
+    while b > a and text[b - 1].isspace():
+        b -= 1
+    if a < b:
+        chunks.append((a, b))
+    return chunks
+
+
+def _is_standalone_parenthetical_chunk(chunk_str: str) -> bool:
+    s = chunk_str.strip()
+    if len(s) < 2 or s[0] not in BRACKET_PAIRS:
+        return False
+    end_k = _find_balanced_bracket_end(s, 0)
+    if end_k == -1:
+        return False
+    tail = s[end_k:].strip()
+    return tail == "" or all(c in ".。!！?？" for c in tail)
+
+
+def _chunk_ends_with_question(chunk_str: str) -> bool:
+    s = chunk_str.rstrip()
+    while s and (s[-1] in ALL_OUTER_QUOTE_CHARS or s[-1] in ")）]】"):
+        s = s[:-1].rstrip()
+    return bool(s and s[-1] in "?？;")
+
+
+def _trim_spurious_qa_or_paren_sentences(sub_fl: str, en_piece: str) -> str:
+    """
+    Prevent a declarative non-parenthetical English span from accidentally swallowing an adjacent
+    standalone question sentence (e.g. `Apakah engkau mengerti?`) or standalone parenthetical Q&A
+    response (e.g. `(Mengerti.)`) when `sub_fl` spans multiple sentences.
+    """
+    if not sub_fl or not sub_fl.strip():
+        return sub_fl
+    chunks = _split_simple_sentence_chunks(sub_fl)
+    if len(chunks) < 2:
+        return sub_fl
+
+    en_has_q = ("?" in en_piece) or ("？" in en_piece)
+    en_l = en_piece.lstrip()
+    en_r = en_piece.rstrip()
+    en_starts_paren = bool(en_l and en_l[0] in BRACKET_PAIRS)
+    en_ends_paren = bool(en_r and en_r[-1] in CLOSING_TO_OPENING_BRACKET)
+
+    lo = 0
+    hi = len(chunks)
+    while hi - lo >= 2:
+        first_s = sub_fl[chunks[lo][0] : chunks[lo][1]]
+        if (not en_has_q and _chunk_ends_with_question(first_s)) or (
+            not en_starts_paren and _is_standalone_parenthetical_chunk(first_s)
+        ):
+            lo += 1
+            continue
+        break
+
+    while hi - lo >= 2:
+        last_s = sub_fl[chunks[hi - 1][0] : chunks[hi - 1][1]]
+        if (not en_has_q and _chunk_ends_with_question(last_s)) or (
+            not en_ends_paren and _is_standalone_parenthetical_chunk(last_s)
+        ):
+            hi -= 1
+            continue
+        break
+
+    # Prevent trailing 1-3 word spillover across a sentence boundary when `en_piece` ends cleanly at `.?!`
+    en_chunks = _split_simple_sentence_chunks(en_piece)
+    if hi - lo >= 2 and len(en_chunks) == 1 and en_r and en_r[-1] in ".?!。？！":
+        prev_s = sub_fl[chunks[hi - 2][0] : chunks[hi - 2][1]].rstrip()
+        last_s = sub_fl[chunks[hi - 1][0] : chunks[hi - 1][1]].rstrip()
+        last_words = len(re.findall(r"\S+", last_s))
+        if prev_s and prev_s[-1] in ".?!。？！\"”»)" and last_s and last_s[-1] not in ".?!。？！\"”»)" and last_words <= 3:
+            hi -= 1
+
+    # If `en_piece` is a single sentence and the first remaining foreign sentence already has >= 95% of `en_piece`'s word count,
+    # drop trailing extra full neighbor sentence(s) that `local_align_col3_spans` overlapped by character ratio
+    if hi - lo == 2 and len(en_chunks) == 1:
+        en_w_cnt = len([m for m in re.finditer(r"\S+", en_piece) if any(_is_word_char(c) for c in m.group(0))])
+        first_rem = sub_fl[chunks[lo][0] : chunks[lo][1]]
+        first_w_cnt = len([m for m in re.finditer(r"\S+", first_rem) if any(_is_word_char(c) for c in m.group(0))])
+        if en_w_cnt >= 6 and first_w_cnt >= round(en_w_cnt * 0.95):
+            hi -= 1
+
+    if lo == 0 and hi == len(chunks):
+        return sub_fl
+    trimmed = sub_fl[chunks[lo][0] : chunks[hi - 1][1]]
+    return trimmed if trimmed.strip() else sub_fl
+
+
+def _sanitize_ai_span_items(
+    span_items: List[Dict],
+    en_txt: str,
+    en_cols: List[str],
+    en_bds: List[bool],
+    en_s: int,
+    en_e: int,
+) -> List[Dict]:
+    """
+    Guard AI-returned span dicts against merging two separate quotes across plain inter-quote text
+    (such as `Do you understand this? (We do.)` / `Apakah engkau mengerti? (Mengerti.)`) or swallowing
+    adjacent standalone `?` / `(…)` Q&A sentences.
+    """
+    if not span_items:
+        return []
+
+    en_qs = [q for q in find_top_level_quotes(en_txt, start=en_s) if q[3] <= en_e]
+    en_bridges_quotes = False
+    if len(en_qs) >= 2:
+        for qi in range(len(en_qs) - 1):
+            gap_s, gap_e = en_qs[qi][3], en_qs[qi + 1][0]
+            gap_words = [k for k in range(gap_s, gap_e) if _is_word_char(en_txt[k])]
+            if gap_words and all(en_cols[k] == "blue" or en_bds[k] for k in gap_words):
+                en_bridges_quotes = True
+                break
+
+    en_styled_text = " ".join(
+        seg_t
+        for seg_t, ck, bd in _compress_word_merged_style_segments(en_txt, en_cols, en_bds, start=en_s, end=en_e)
+        if ck != "none" or bd
+    )
+
+    cleaned: List[Dict] = []
+    for item in span_items:
+        if not isinstance(item, dict):
+            continue
+        sub = str(item.get("text", ""))
+        if not sub.strip():
+            continue
+        bl = bool(item.get("blue", False))
+        rd = bool(item.get("red", False))
+        bd = bool(item.get("bold", False))
+        if not bl and not rd and not bd:
+            continue
+
+        if not en_bridges_quotes and (bl or bd):
+            sub_qs = find_top_level_quotes(sub)
+            if len(sub_qs) >= 2:
+                has_inter_words = any(
+                    any(_is_word_char(sub[k]) for k in range(sub_qs[qi][3], sub_qs[qi + 1][0]))
+                    for qi in range(len(sub_qs) - 1)
+                )
+                if has_inter_words:
+                    for sqo, _, _, sqc in sub_qs:
+                        cleaned.append({"text": sub[sqo:sqc], "blue": bl, "red": rd, "bold": bd})
+                    continue
+
+        if en_styled_text:
+            sub = _trim_spurious_qa_or_paren_sentences(sub, en_styled_text)
+        cleaned.append({"text": sub, "blue": bl, "red": rd, "bold": bd})
+
+    return cleaned
+
+
 def _apply_span_dicts_onto_arrays(
     fl_txt: str,
     fl_start: int,
@@ -3571,9 +3768,13 @@ def _apply_span_dicts_onto_arrays(
     char_colors: List[str],
     char_bolds: List[bool],
     en_allows_bold: bool,
+    fl_end: Optional[int] = None,
 ) -> int:
-    """Apply [{'text': ..., 'blue': bool, 'red': bool, 'bold': bool}, ...] onto `char_colors`/`char_bolds`."""
-    n = len(fl_txt)
+    """Apply [{'text': ..., 'blue': bool, 'red': bool, 'bold': bool}, ...] onto `char_colors`/`char_bolds` within `[fl_start, fl_end)`."""
+    f_hi = len(fl_txt) if fl_end is None else min(len(fl_txt), fl_end)
+    if fl_start >= f_hi:
+        return 0
+    fl_slice = fl_txt[:f_hi]
     cursor = fl_start
     matched_cnt = 0
 
@@ -3587,14 +3788,19 @@ def _apply_span_dicts_onto_arrays(
         if not bl and not rd and not bd:
             continue
 
-        loc = _locate_substring_fuzzy(fl_txt, sub, start_cursor=cursor)
+        loc = _locate_substring_fuzzy(fl_slice, sub, start_cursor=cursor, search_from=cursor)
         if loc is None:
-            loc = _locate_substring_fuzzy(fl_txt, sub.strip(), start_cursor=cursor)
-        if loc is None or loc[0] < fl_start:
+            loc = _locate_substring_fuzzy(fl_slice, sub.strip(), start_cursor=cursor, search_from=cursor)
+        if loc is None:
+            loc_any = _locate_substring_fuzzy(fl_slice, sub.strip(), start_cursor=fl_start, search_from=fl_start)
+            if loc_any is not None and loc_any[0] >= fl_start:
+                loc = loc_any
+        if loc is None or loc[0] < fl_start or loc[1] > f_hi:
             continue
 
         s0, s1 = loc
-        cursor = s1
+        if s1 > cursor:
+            cursor = s1
         matched_cnt += 1
 
         if rd:
@@ -3616,19 +3822,19 @@ def _apply_span_dicts_onto_arrays(
         return 0
 
     # Auto-extend blue to immediately adjacent outer quotation marks if omitted
-    for i in range(max(1, fl_start + 1), n):
+    for i in range(max(1, fl_start + 1), f_hi):
         if char_colors[i] == "blue" and char_colors[i - 1] == "none" and fl_txt[i - 1] in ALL_OUTER_QUOTE_CHARS:
             char_colors[i - 1] = "blue"
-    for i in range(n - 2, fl_start - 1, -1):
+    for i in range(f_hi - 2, fl_start - 1, -1):
         if char_colors[i] == "blue" and char_colors[i + 1] == "none" and fl_txt[i + 1] in ALL_OUTER_QUOTE_CHARS:
             char_colors[i + 1] = "blue"
 
     # Outer quotes & post-quote citations are never bold
-    for i in range(fl_start, n):
+    for i in range(fl_start, f_hi):
         if fl_txt[i] in ALL_OUTER_QUOTE_CHARS:
             char_bolds[i] = False
     for c0, c1 in find_post_quote_citation_spans(fl_txt):
-        if c0 >= fl_start:
+        if c0 >= fl_start and c1 <= f_hi:
             for idx in range(c0, c1):
                 char_bolds[idx] = False
 
@@ -3645,18 +3851,22 @@ def _fill_missing_red_spans_locally(
     char_colors: List[str],
     char_bolds: List[bool],
     en_allows_bold: bool,
+    en_end: Optional[int] = None,
+    fl_end: Optional[int] = None,
 ) -> int:
     """
-    Ensure every distinct red (`<RD>` / `<RB>`) span in `en_txt[en_start:]` has a corresponding red span
-    in `fl_txt[fl_start:]`. If some red spans were already matched (e.g. span 1 of 2), only fills the
+    Ensure every distinct red (`<RD>` / `<RB>`) span in `en_txt[en_start:en_end]` has a corresponding red span
+    in `fl_txt[fl_start:fl_end]`. If some red spans were already matched (e.g. span 1 of 2), only fills the
     unmatched red span(s) in the non-overlapping window without clobbering already-matched spans!
     """
-    en_sub_full = en_txt[en_start:]
-    fl_sub_full = fl_txt[fl_start:]
+    e_hi = len(en_txt) if en_end is None else min(len(en_txt), en_end)
+    f_hi = len(fl_txt) if fl_end is None else min(len(fl_txt), fl_end)
+    en_sub_full = en_txt[en_start:e_hi]
+    fl_sub_full = fl_txt[fl_start:f_hi]
     if not en_sub_full.strip() or not fl_sub_full.strip():
         return 0
 
-    raw_segs = _compress_style_segments(en_txt, en_colors, en_bolds, start=en_start)
+    raw_segs = _compress_word_merged_style_segments(en_txt, en_colors, en_bolds, start=en_start, end=e_hi)
     red_reqs: List[Dict] = []
     meta_list: List[Tuple[bool, str, int, int]] = []
     rel_pos = 0
@@ -3682,7 +3892,7 @@ def _fill_missing_red_spans_locally(
     if not red_reqs:
         return 0
 
-    got_red_runs = _count_distinct_true_runs([c == "red" for c in char_colors], fl_txt, start=fl_start)
+    got_red_runs = _count_distinct_true_runs([c == "red" for c in char_colors[:f_hi]], fl_txt[:f_hi], start=fl_start)
     if got_red_runs >= len(red_reqs):
         return 0
 
@@ -3692,20 +3902,20 @@ def _fill_missing_red_spans_locally(
 
     added = 0
     search_cur = fl_start
+    fl_slice = fl_txt[:f_hi]
     for idx_r, req in enumerate(red_reqs):
         want_bd, _, _, _ = meta_list[idx_r]
         val = aligned_map.get(req["span_id"], "")
         sub = val.get("col3_substring", "") if isinstance(val, dict) else str(val or "")
         if not sub.strip():
             continue
-        loc = _locate_substring_fuzzy(fl_txt, sub, start_cursor=search_cur, search_from=search_cur)
+        loc = _locate_substring_fuzzy(fl_slice, sub, start_cursor=search_cur, search_from=search_cur)
         if loc is None:
-            loc = _locate_substring_fuzzy(fl_txt, sub.strip(), start_cursor=search_cur)
-        if loc is None or loc[0] < fl_start:
+            loc = _locate_substring_fuzzy(fl_slice, sub.strip(), start_cursor=search_cur, search_from=search_cur)
+        if loc is None or loc[0] < fl_start or loc[1] > f_hi:
             continue
         ms, me = loc
         search_cur = me
-        # Only paint if this target window doesn't already have red coverage
         existing_red_chars = sum(1 for k in range(ms, me) if not fl_txt[k].isspace() and char_colors[k] == "red")
         non_ws_len = max(1, sum(1 for k in range(ms, me) if not fl_txt[k].isspace()))
         if existing_red_chars / non_ws_len >= 0.45:
@@ -3729,23 +3939,34 @@ def _align_spans_locally_onto_arrays(
     char_bolds: List[bool],
     align_blue_bold: bool,
     align_red: bool,
+    en_end: Optional[int] = None,
+    fl_end: Optional[int] = None,
 ) -> int:
-    """Offline proportional clause/word fallback alignment using `local_align_col3_spans`."""
-    en_sub_full = en_txt[en_start:]
-    fl_sub_full = fl_txt[fl_start:]
+    """Offline quote-aware + proportional clause/word fallback alignment using `local_align_col3_spans`."""
+    e_hi = len(en_txt) if en_end is None else min(len(en_txt), en_end)
+    f_hi = len(fl_txt) if fl_end is None else min(len(fl_txt), fl_end)
+    en_sub_full = en_txt[en_start:e_hi]
+    fl_sub_full = fl_txt[fl_start:f_hi]
     if not en_sub_full.strip() or not fl_sub_full.strip():
         return 0
 
-    raw_segs = _compress_style_segments(en_txt, en_colors, en_bolds, start=en_start)
+    # Pre-compute matched quote pairs inside `[en_start, e_hi)` <-> `[fl_start, f_hi)` for direct quote-locking!
+    en_qs_sub = find_top_level_quotes(en_sub_full, start=0)
+    fl_qs_sub = find_top_level_quotes(fl_sub_full, start=0)
+    q_pair_map = dict(
+        _match_quote_pairs_monotonic(en_sub_full, 0, en_qs_sub, fl_sub_full, 0, fl_qs_sub)
+    )
+
+    merged_segs = _compress_word_merged_style_segments(en_txt, en_colors, en_bolds, start=en_start, end=e_hi)
     spans_req: List[Dict] = []
-    meta_by_id: Dict[str, Tuple[str, bool, str]] = {}
+    meta_by_id: Dict[str, Tuple[str, bool, str, Optional[int]]] = {}
     rel_pos = 0
-    for seg_txt, ck, bd in raw_segs:
+    for seg_txt, ck, bd in merged_segs:
         seg_len = len(seg_txt)
         s0 = rel_pos
         s1 = rel_pos + seg_len
         rel_pos = s1
-        if not seg_txt.strip():
+        if not seg_txt.strip() or not any(_is_word_char(c) for c in seg_txt):
             continue
         want = False
         if ck == "red" and align_red:
@@ -3754,6 +3975,20 @@ def _align_spans_locally_onto_arrays(
             want = True
         if not want:
             continue
+
+        # Check if `[s0, s1)` matches an entire top-level quote `en_qs_sub[ei]` (with or without outer quote marks)
+        ts0, ts1 = s0, s1
+        while ts0 < ts1 and en_sub_full[ts0].isspace():
+            ts0 += 1
+        while ts1 > ts0 and en_sub_full[ts1 - 1].isspace():
+            ts1 -= 1
+        matched_fi: Optional[int] = None
+        for ei, (eqo, eqis, eqie, eqc) in enumerate(en_qs_sub):
+            if ei in q_pair_map and abs(ts0 - eqo) <= 2 and abs(ts1 - eqc) <= 2:
+                if ts0 <= eqis and ts1 >= eqie:
+                    matched_fi = q_pair_map[ei]
+                    break
+
         sid = f"sp_{len(spans_req)}"
         spans_req.append(
             {
@@ -3766,54 +4001,64 @@ def _align_spans_locally_onto_arrays(
                 "right_old_context": en_sub_full[s1 : min(len(en_sub_full), s1 + 30)],
             }
         )
-        meta_by_id[sid] = (ck, bd, seg_txt)
+        meta_by_id[sid] = (ck, bd, seg_txt, matched_fi)
 
     if not spans_req:
         return 0
 
-    aligned_map = local_align_col3_spans(fl_sub_full, en_sub_full, spans_req, _locate_substring_fuzzy)
-    if not aligned_map:
-        return 0
+    aligned_map = (
+        local_align_col3_spans(fl_sub_full, en_sub_full, spans_req, _locate_substring_fuzzy)
+        if any(meta_by_id[r["span_id"]][3] is None for r in spans_req)
+        else {}
+    )
 
-    # Track repeated identical English phrases in the same paragraph (e.g. 'winning over people’s hearts' x2)
     phrase_memory: Dict[str, str] = {}
     span_items: List[Dict] = []
     fl_search_cur = 0
 
     for req in spans_req:
         sid = req["span_id"]
-        ck, bd, en_piece = meta_by_id[sid]
+        ck, bd, en_piece, matched_fi = meta_by_id[sid]
         norm_en_key = re.sub(r"[\s.,?!;:“”\"'’()]+", " ", en_piece.strip().lower()).strip()
-        sub_fl = aligned_map.get(sid, "")
 
-        # If this exact English multi-word phrase already aligned earlier in the paragraph and the same foreign phrase
-        # appears verbatim near the proportional region, prefer that exact repeated foreign phrase!
-        if norm_en_key and " " in norm_en_key and norm_en_key in phrase_memory:
-            prev_fl_phrase = phrase_memory[norm_en_key]
-            repeat_pos = fl_sub_full.find(prev_fl_phrase, fl_search_cur)
-            if repeat_pos != -1:
-                sub_fl = prev_fl_phrase
-                if en_piece.rstrip().endswith(".") and repeat_pos + len(prev_fl_phrase) < len(fl_sub_full) and fl_sub_full[repeat_pos + len(prev_fl_phrase)] == ".":
-                    sub_fl = prev_fl_phrase + "."
+        if matched_fi is not None:
+            fqo, _, _, fqc = fl_qs_sub[matched_fi]
+            sub_fl = fl_sub_full[fqo:fqc]
+            fl_search_cur = max(fl_search_cur, fqc)
+        else:
+            sub_fl = aligned_map.get(sid, "") if aligned_map else ""
+            if norm_en_key and " " in norm_en_key and norm_en_key in phrase_memory:
+                prev_fl_phrase = phrase_memory[norm_en_key]
+                repeat_pos = fl_sub_full.find(prev_fl_phrase, fl_search_cur)
+                if repeat_pos != -1:
+                    sub_fl = prev_fl_phrase
+                    if (
+                        en_piece.rstrip().endswith(".")
+                        and repeat_pos + len(prev_fl_phrase) < len(fl_sub_full)
+                        and fl_sub_full[repeat_pos + len(prev_fl_phrase)] == "."
+                    ):
+                        sub_fl = prev_fl_phrase + "."
 
-        if not sub_fl:
-            continue
+            if not sub_fl:
+                continue
 
-        # Trim trailing sentence punctuation on local match if Col 2 span did NOT end with punctuation
-        en_r = en_piece.rstrip()
-        if en_r and en_r[-1] not in ".?!;:。？！；：)" and sub_fl[-1] in ".?!;:。？！；：)":
-            trimmed_fl = sub_fl.rstrip(".?!;:。？！；：)")
-            if trimmed_fl.strip():
-                sub_fl = trimmed_fl
+            sub_fl = _trim_spurious_qa_or_paren_sentences(sub_fl, en_piece)
+
+            # Trim trailing sentence punctuation on local match if Col 2 span did NOT end with punctuation
+            en_r = en_piece.rstrip()
+            if en_r and en_r[-1] not in ".?!;:。？！；：)" and sub_fl[-1] in ".?!;:。？！；：)":
+                trimmed_fl = sub_fl.rstrip(".?!;:。？！；：)")
+                if trimmed_fl.strip():
+                    sub_fl = trimmed_fl
+
+            loc_adv = _locate_substring_fuzzy(fl_sub_full, sub_fl, start_cursor=fl_search_cur, search_from=fl_search_cur)
+            if loc_adv is not None:
+                fl_search_cur = loc_adv[1]
 
         if norm_en_key and " " in norm_en_key and norm_en_key not in phrase_memory:
             clean_mem = sub_fl.rstrip(".?!;:。？！；：")
             if len(clean_mem) >= 4:
                 phrase_memory[norm_en_key] = clean_mem
-
-        loc_adv = _locate_substring_fuzzy(fl_sub_full, sub_fl, start_cursor=fl_search_cur)
-        if loc_adv is not None:
-            fl_search_cur = loc_adv[1]
 
         span_items.append(
             {
@@ -3824,7 +4069,7 @@ def _align_spans_locally_onto_arrays(
             }
         )
 
-    en_allows_bold = any(en_bolds[k] for k in range(en_start, len(en_txt)))
+    en_allows_bold = any(en_bolds[k] for k in range(en_start, e_hi))
     return _apply_span_dicts_onto_arrays(
         fl_txt,
         fl_start,
@@ -3832,6 +4077,7 @@ def _align_spans_locally_onto_arrays(
         char_colors,
         char_bolds,
         en_allows_bold=en_allows_bold,
+        fl_end=f_hi,
     )
 
 
@@ -3861,9 +4107,9 @@ For each item, locate the EXACT corresponding verbatim substrings inside `col3_t
 STRICT RULES:
 1. Every `text` MUST be copied character-for-character from `col3_text`. Do NOT translate or alter spelling/punctuation.
 2. NEVER set `"bold": true` on `<BL>` or `<RD>` spans! Strictly mirror English's exact `(blue, red, bold)` combination!
-3. Narrative text BETWEEN two quotes (e.g. 'Isaiah answered:' / 'Ο Ησαΐας απάντησε:') that is unstyled in English MUST be omitted from styled spans so it stays plain (neither blue nor bold)!
-4. Outer quotation marks (“ ” « » „ “ ‘ ’) and citation parentheses like `(Matio 7:23)` MUST have `"bold": false`.
-5. Punctuation INSIDE a bolded quote sentence (commas, semicolons, exclamation/question marks inside `<BB>...</BB>`) stays inside the `"bold": true` span.
+3. Narrative text or Q&A sentences BETWEEN two styled spans (e.g. 'Do you understand this? (We do.)' / 'Apakah engkau mengerti? (Mengerti.)' / 'Isaiah answered:') that are unstyled in English MUST NEVER be merged into styled spans — keep each styled span separate so unstyled bridges stay plain!
+4. When an English styled span is enclosed in quotation marks (`“...”` / `"..."` / `«...»`), its `col3_text` span MUST start right at the matching opening quote and end right at the matching closing quote (including the first word inside the quote, never bleeding onto preceding introducer words like 'that God will' / 'bahwa Tuhan akan')!
+5. Outer quotation marks (“ ” « » „ “ ‘ ’) and citation parentheses like `(Matio 7:23)` MUST have `"bold": false`, while punctuation INSIDE a bolded quote stays inside the `"bold": true` span.
 """
 
 _FELLOWSHIP_ALIGN_SCHEMA = {
@@ -3978,7 +4224,6 @@ def sync_table_col3_blue_and_bold(
             if len(distinct_en_styles) == 1:
                 u_col, u_bd = next(iter(distinct_en_styles))
                 if (u_col, u_bd) == ("none", False):
-                    # Plain Col 2: strip any stray blue/bold on Col 3 (preserving existing Col 3 red if sync_red=False)
                     zh_txt_chk, zh_cols_chk, zh_bds_chk = _extract_char_styles(p_zh, include_red=sync_red) if p_zh is not None else ("", [], [])
                     zh_plain = not any(c != "none" or b for ch, c, b in zip(zh_txt_chk, zh_cols_chk, zh_bds_chk) if not ch.isspace())
                     if zh_plain and (any(c == "blue" for c in fl_orig_cols) or any(fl_orig_bds)):
@@ -3986,7 +4231,6 @@ def sync_table_col3_blue_and_bold(
                     continue
                 else:
                     apply_whole_paragraph_style(p_fl, color_kind=u_col, bold=u_bd)
-                    # Unbold outer quotes & citations if whole paragraph is a quoted verse
                     fl_cits = find_post_quote_citation_spans(fl_txt)
                     if fl_cits and u_bd:
                         _, cur_c, cur_b = _extract_char_styles(p_fl, include_red=True)
@@ -4025,9 +4269,11 @@ def sync_table_col3_blue_and_bold(
 
             # Check what styles exist in Col 2's remainder [en_rem_start:]
             en_rem_non_ws = [i for i in range(en_rem_start, len(en_txt)) if not en_txt[i].isspace()]
-            en_rem_has_blue = any(en_cols[i] == "blue" for i in en_rem_non_ws)
-            en_rem_has_bold = any(en_bds[i] for i in en_rem_non_ws)
-            en_rem_has_red = sync_red and any(en_cols[i] == "red" for i in en_rem_non_ws)
+            en_rem_words = [i for i in en_rem_non_ws if _is_word_char(en_txt[i])]
+            active_en_idxs = en_rem_words if en_rem_words else en_rem_non_ws
+            en_rem_has_blue = any(en_cols[i] == "blue" for i in active_en_idxs)
+            en_rem_has_bold = any(en_bds[i] for i in active_en_idxs)
+            en_rem_has_red = sync_red and any(en_cols[i] == "red" for i in active_en_idxs)
 
             # If Col 2 remainder is completely plain, clear blue/bold on Col 3 remainder and finish!
             if not en_rem_has_blue and not en_rem_has_bold and not en_rem_has_red:
@@ -4038,9 +4284,7 @@ def sync_table_col3_blue_and_bold(
                 tier1_synced += 1
                 continue
 
-            # 3. Strict Decoupling Guards on Col 3 remainder:
-            #    - If Col 2 remainder has NO bold -> strip ALL bold from Col 3 remainder!
-            #    - If Col 2 remainder has NO blue -> strip ALL blue from Col 3 remainder!
+            # 3. Strict Decoupling Guards on Col 3 remainder
             if not en_rem_has_bold:
                 for k in range(fl_rem_start, n_fl):
                     work_bds[k] = False
@@ -4049,29 +4293,28 @@ def sync_table_col3_blue_and_bold(
                     if work_cols[k] == "blue":
                         work_cols[k] = "none"
 
-            # If all bold in Col 2 remainder sits strictly inside top-level quotes, strip any bold OUTSIDE quotes in Col 3!
             if en_rem_has_bold:
                 en_qs_chk = find_top_level_quotes(en_txt, start=en_rem_start)
                 fl_qs_chk = find_top_level_quotes(fl_txt, start=fl_rem_start)
                 if en_qs_chk and all(
                     any(qi_s <= idx < qi_e for _, qi_s, qi_e, _ in en_qs_chk)
-                    for idx in en_rem_non_ws
+                    for idx in active_en_idxs
                     if en_bds[idx]
                 ):
                     for k in range(fl_rem_start, n_fl):
                         if not any(fqi_s <= k < fqi_e for _, fqi_s, fqi_e, _ in fl_qs_chk):
                             work_bds[k] = False
 
-            # Check Red channel status (count distinct red spans so partial Col 3 red still completes missing spans!)
             en_red_runs = _count_distinct_true_runs([c == "red" for c in en_cols], en_txt, start=en_rem_start) if sync_red else 0
             fl_red_runs = _count_distinct_true_runs([c == "red" for c in fl_orig_cols], fl_txt, start=fl_rem_start)
             fl_rem_has_red = fl_red_runs > 0
             need_align_red = en_rem_has_red and (fl_red_runs < en_red_runs)
 
-            # 4. Try exact deterministic Quote-Pair Blue/Bold mapping
+            # 4. Quote-Anchored Partitioning & Deterministic Quote-Pair Locking
             need_align_bb = en_rem_has_blue or en_rem_has_bold
+            bb_unresolved: List[Tuple[int, int, int, int]] = []
             if need_align_bb:
-                if _try_quote_pair_blue_bold_alignment(
+                bb_all_done, bb_unresolved = _partition_and_sync_col3_bb(
                     en_txt,
                     en_cols,
                     en_bds,
@@ -4081,116 +4324,187 @@ def sync_table_col3_blue_and_bold(
                     work_cols,
                     work_bds,
                     preserve_fl_red,
-                ):
+                )
+                if bb_all_done:
                     need_align_bb = False
                     tier1_synced += 1
 
-            # 5. If Quote-Pair didn't resolve Blue/Bold, check if Col 3's existing Blue/Bold already matches Col 2
+            # 5. For any remaining unresolved Blue/Bold subranges, validate existing Col 3 strictly or queue alignment
+            pending_bb_subranges: List[Tuple[int, int, int, int]] = []
             if need_align_bb:
-                fl_rem_has_blue = any(work_cols[k] == "blue" for k in range(fl_rem_start, n_fl) if not fl_txt[k].isspace())
-                # If Col 3 already has the exact same number of valid blue runs as Col 2 and all Col 2 bold sits inside Col 2 blue runs,
-                # deterministically mirror bold/unbold per blue run (e.g. unbolding Bible verses like Job 1:21 while keeping God's Word bold)!
-                if en_rem_has_blue and fl_rem_has_blue:
-                    en_bl_spans = _get_distinct_true_run_spans([c == "blue" for c in en_cols], en_txt, start=en_rem_start)
-                    fl_bl_spans = _get_distinct_true_run_spans([c == "blue" for c in work_cols], fl_txt, start=fl_rem_start)
-                    en_bold_only_in_blue = all(en_cols[i] == "blue" for i in en_rem_non_ws if en_bds[i])
-                    if (
-                        len(en_bl_spans) == len(fl_bl_spans) > 0
-                        and en_bold_only_in_blue
-                        and not _col3_existing_violates_quote_bounds(
-                            en_txt,
-                            en_cols,
-                            [False] * len(en_bds),
-                            en_rem_start,
-                            fl_txt,
-                            fl_rem_start,
-                            work_cols,
-                            [False] * len(work_bds),
-                        )
-                    ):
-                        fl_qs_local = find_top_level_quotes(fl_txt, start=fl_rem_start)
-                        fl_cits_local = _find_all_post_quote_citations_inclusive(fl_txt, fl_qs_local)
-                        for k in range(fl_rem_start, n_fl):
+                for es, ee, fs, fe in bb_unresolved:
+                    sub_en_words = [i for i in range(es, ee) if _is_word_char(en_txt[i])]
+                    sub_has_bl = any(en_cols[i] == "blue" for i in sub_en_words)
+                    sub_has_bd = any(en_bds[i] for i in sub_en_words)
+                    if not sub_has_bl and not sub_has_bd:
+                        for k in range(fs, fe):
+                            if work_cols[k] == "blue":
+                                work_cols[k] = "none"
                             if not (fl_rem_has_red and work_cols[k] == "red"):
                                 work_bds[k] = False
-                        for (es, ee), (fs, fe) in zip(en_bl_spans, fl_bl_spans):
-                            want_bd = any(en_bds[i] for i in range(es, ee) if not en_txt[i].isspace())
-                            if want_bd:
-                                for k in range(fs, fe):
-                                    if (
-                                        fl_txt[k].isspace()
-                                        or fl_txt[k] in ALL_OUTER_QUOTE_CHARS
-                                        or any(cs <= k < ce for cs, ce in fl_cits_local)
-                                    ):
-                                        continue
-                                    # Keep trailing sentence punctuation right after citation unbolded
-                                    if any(k == ce and fl_txt[k] in ".。։।" for _, ce in fl_cits_local):
-                                        continue
-                                    work_bds[k] = True
+                        continue
 
-                fl_rem_has_bold = any(work_bds[k] for k in range(fl_rem_start, n_fl) if not fl_txt[k].isspace())
-                en_bd_runs = _count_distinct_true_runs(en_bds, en_txt, start=en_rem_start)
-                fl_bd_runs = _count_distinct_true_runs(work_bds, fl_txt, start=fl_rem_start)
-
-                if (
-                    (not en_rem_has_blue or fl_rem_has_blue)
-                    and (not en_rem_has_bold or (fl_rem_has_bold and fl_bd_runs == en_bd_runs))
-                    and not _col3_existing_violates_quote_bounds(
-                        en_txt, en_cols, en_bds, en_rem_start, fl_txt, fl_rem_start, work_cols, work_bds
-                    )
-                ):
-                    # Normalize outer quotes & post-quote citations locally
-                    fl_qs_norm = find_top_level_quotes(fl_txt, start=fl_rem_start)
-                    for k in range(fl_rem_start, n_fl):
-                        if fl_txt[k] in ALL_OUTER_QUOTE_CHARS:
-                            work_bds[k] = False
-                    for c0, c1 in _find_all_post_quote_citations_inclusive(fl_txt, fl_qs_norm):
-                        if c0 >= fl_rem_start:
-                            for k in range(c0, c1):
+                    if not sub_has_bd:
+                        for k in range(fs, fe):
+                            if not (fl_rem_has_red and work_cols[k] == "red"):
                                 work_bds[k] = False
+                    if not sub_has_bl:
+                        for k in range(fs, fe):
+                            if work_cols[k] == "blue":
+                                work_cols[k] = "none"
+
+                    # Mirror bold onto matching blue runs first if Col 2 bold sits strictly inside Col 2 blue
+                    if sub_has_bl:
+                        en_bl_wruns = _get_word_separated_true_runs([c == "blue" for c in en_cols], en_txt, start=es, end=ee)
+                        fl_bl_wruns = _get_word_separated_true_runs([c == "blue" for c in work_cols], fl_txt, start=fs, end=fe)
+                        en_bd_only_in_bl = all(en_cols[i] == "blue" for i in sub_en_words if en_bds[i])
+                        if len(en_bl_wruns) == len(fl_bl_wruns) > 0 and en_bd_only_in_bl:
+                            fl_qs_loc = [q for q in find_top_level_quotes(fl_txt, start=fs) if q[3] <= fe]
+                            fl_cits_loc = find_post_quote_citation_spans(fl_txt)
+                            for k in range(fs, fe):
+                                if not (fl_rem_has_red and work_cols[k] == "red"):
+                                    work_bds[k] = False
+                            for (eb0, eb1), (fb0, fb1) in zip(en_bl_wruns, fl_bl_wruns):
+                                want_bd = any(en_bds[i] for i in range(eb0, eb1) if _is_word_char(en_txt[i]))
+                                if want_bd:
+                                    for k in range(fb0, fb1):
+                                        if (
+                                            fl_txt[k].isspace()
+                                            or fl_txt[k] in ALL_OUTER_QUOTE_CHARS
+                                            or any(cs <= k < ce for cs, ce in fl_cits_loc)
+                                            or any(k == ce and fl_txt[k] in ".。։।" for _, ce in fl_cits_loc)
+                                        ):
+                                            continue
+                                        work_bds[k] = True
+
+                    if _subrange_col3_existing_is_trustworthy(
+                        en_txt, en_cols, en_bds, es, ee, fl_txt, fs, fe, work_cols, work_bds
+                    ):
+                        for k in range(fs, fe):
+                            if fl_txt[k] in ALL_OUTER_QUOTE_CHARS:
+                                work_bds[k] = False
+                        for c0, c1 in find_post_quote_citation_spans(fl_txt):
+                            if c0 >= fs and c1 <= fe:
+                                for k in range(c0, c1):
+                                    work_bds[k] = False
+                        skipped_existing += 1
+                    else:
+                        pending_bb_subranges.append((es, ee, fs, fe))
+
+                if not pending_bb_subranges:
                     need_align_bb = False
-                    skipped_existing += 1
 
             if not need_align_bb and not need_align_red:
                 _write_char_styles_to_paragraph(p_fl, work_cols, work_bds)
                 continue
 
-            # Clear channels that are about to be freshly aligned on [fl_rem_start:] so stale artifacts don't linger
-            for k in range(fl_rem_start, n_fl):
-                if need_align_bb:
+            zh_full_str = _get_p_text(p_zh) if p_zh is not None else ""
+
+            # If a single full-remainder BB subrange is pending, combine BB + Red into one unified task
+            if (
+                need_align_bb
+                and len(pending_bb_subranges) == 1
+                and pending_bb_subranges[0] == (en_rem_start, len(en_txt), fl_rem_start, n_fl)
+            ):
+                for k in range(fl_rem_start, n_fl):
                     if work_cols[k] == "blue":
                         work_cols[k] = "none"
                     if not (fl_rem_has_red and work_cols[k] == "red"):
                         work_bds[k] = False
-                # Preserve already-marked red runs when Col 3 has partial red (`0 < fl_red_runs < en_red_runs`),
-                # only clearing red when Col 3 had 0 red runs
-                if need_align_red and not fl_rem_has_red and work_cols[k] == "red":
-                    work_cols[k] = "none"
-
-            ai_tasks.append(
-                {
-                    "row_idx": r_idx,
-                    "p_fl": p_fl,
-                    "en_txt": en_txt,
-                    "en_cols": en_cols,
-                    "en_bds": en_bds,
-                    "en_rem_start": en_rem_start,
-                    "en_rem_has_bold": en_rem_has_bold,
-                    "en_red_runs": en_red_runs,
-                    "fl_txt": fl_txt,
-                    "fl_rem_start": fl_rem_start,
-                    "work_cols": work_cols,
-                    "work_bds": work_bds,
-                    "need_align_bb": need_align_bb,
-                    "need_align_red": need_align_red,
-                    "annotated_en": format_annotated_source_v2(
-                        _compress_style_segments(en_txt, en_cols, en_bds, start=en_rem_start),
-                        include_blue_bold=need_align_bb,
-                        include_red=need_align_red,
-                    ),
-                    "zh_text": _get_p_text(p_zh) if p_zh is not None else "",
-                }
-            )
+                    if need_align_red and not fl_rem_has_red and work_cols[k] == "red":
+                        work_cols[k] = "none"
+                ai_tasks.append(
+                    {
+                        "row_idx": r_idx,
+                        "p_fl": p_fl,
+                        "en_txt": en_txt,
+                        "en_cols": en_cols,
+                        "en_bds": en_bds,
+                        "en_rem_start": en_rem_start,
+                        "en_rem_end": len(en_txt),
+                        "en_rem_has_bold": en_rem_has_bold,
+                        "en_red_runs": en_red_runs,
+                        "fl_txt": fl_txt,
+                        "fl_rem_start": fl_rem_start,
+                        "fl_rem_end": n_fl,
+                        "work_cols": work_cols,
+                        "work_bds": work_bds,
+                        "need_align_bb": True,
+                        "need_align_red": need_align_red,
+                        "annotated_en": format_annotated_source_v2(
+                            _compress_word_merged_style_segments(en_txt, en_cols, en_bds, start=en_rem_start),
+                            include_blue_bold=True,
+                            include_red=need_align_red,
+                        ),
+                        "zh_text": zh_full_str,
+                    }
+                )
+            else:
+                # Queue bounded subrange BB task(s) without disturbing already-locked quotes/gaps!
+                for es, ee, fs, fe in pending_bb_subranges:
+                    for k in range(fs, fe):
+                        if work_cols[k] == "blue":
+                            work_cols[k] = "none"
+                        if not (fl_rem_has_red and work_cols[k] == "red"):
+                            work_bds[k] = False
+                    sub_has_bd = any(en_bds[i] for i in range(es, ee) if _is_word_char(en_txt[i]))
+                    ai_tasks.append(
+                        {
+                            "row_idx": r_idx,
+                            "p_fl": p_fl,
+                            "en_txt": en_txt,
+                            "en_cols": en_cols,
+                            "en_bds": en_bds,
+                            "en_rem_start": es,
+                            "en_rem_end": ee,
+                            "en_rem_has_bold": sub_has_bd,
+                            "en_red_runs": 0,
+                            "fl_txt": fl_txt,
+                            "fl_rem_start": fs,
+                            "fl_rem_end": fe,
+                            "work_cols": work_cols,
+                            "work_bds": work_bds,
+                            "need_align_bb": True,
+                            "need_align_red": False,
+                            "annotated_en": format_annotated_source_v2(
+                                _compress_word_merged_style_segments(en_txt, en_cols, en_bds, start=es, end=ee),
+                                include_blue_bold=True,
+                                include_red=False,
+                            ),
+                            "zh_text": zh_full_str,
+                        }
+                    )
+                if need_align_red:
+                    if not fl_rem_has_red:
+                        for k in range(fl_rem_start, n_fl):
+                            if work_cols[k] == "red":
+                                work_cols[k] = "none"
+                    ai_tasks.append(
+                        {
+                            "row_idx": r_idx,
+                            "p_fl": p_fl,
+                            "en_txt": en_txt,
+                            "en_cols": en_cols,
+                            "en_bds": en_bds,
+                            "en_rem_start": en_rem_start,
+                            "en_rem_end": len(en_txt),
+                            "en_rem_has_bold": en_rem_has_bold,
+                            "en_red_runs": en_red_runs,
+                            "fl_txt": fl_txt,
+                            "fl_rem_start": fl_rem_start,
+                            "fl_rem_end": n_fl,
+                            "work_cols": work_cols,
+                            "work_bds": work_bds,
+                            "need_align_bb": False,
+                            "need_align_red": True,
+                            "annotated_en": format_annotated_source_v2(
+                                _compress_word_merged_style_segments(en_txt, en_cols, en_bds, start=en_rem_start),
+                                include_blue_bold=False,
+                                include_red=True,
+                            ),
+                            "zh_text": zh_full_str,
+                        }
+                    )
 
     ai_synced = 0
     failed_rows: List[int] = []
@@ -4198,22 +4512,22 @@ def sync_table_col3_blue_and_bold(
         row_nums = sorted({t["row_idx"] + 1 for t in ai_tasks})
         can_use_ai = bool(enable_ai_col3 and api_pool is not None and len(api_pool) > 0)
 
-        if not can_use_ai:
-            for task in ai_tasks:
-                applied_local = _align_spans_locally_onto_arrays(
-                    task["en_txt"],
-                    task["en_cols"],
-                    task["en_bds"],
-                    task["en_rem_start"],
-                    task["fl_txt"],
-                    task["fl_rem_start"],
-                    task["work_cols"],
-                    task["work_bds"],
-                    align_blue_bold=task["need_align_bb"],
-                    align_red=task["need_align_red"],
-                )
-                if applied_local > 0:
-                    local_fallback_synced += 1
+        def _run_local_task(task: Dict) -> int:
+            applied = _align_spans_locally_onto_arrays(
+                task["en_txt"],
+                task["en_cols"],
+                task["en_bds"],
+                task["en_rem_start"],
+                task["fl_txt"],
+                task["fl_rem_start"],
+                task["work_cols"],
+                task["work_bds"],
+                align_blue_bold=task["need_align_bb"],
+                align_red=task["need_align_red"],
+                en_end=task["en_rem_end"],
+                fl_end=task["fl_rem_end"],
+            )
+            if task["need_align_bb"]:
                 _enforce_quote_boundary_consistency(
                     task["en_txt"],
                     task["en_cols"],
@@ -4223,8 +4537,16 @@ def sync_table_col3_blue_and_bold(
                     task["fl_rem_start"],
                     task["work_cols"],
                     task["work_bds"],
+                    en_end=task["en_rem_end"],
+                    fl_end=task["fl_rem_end"],
                 )
-                _write_char_styles_to_paragraph(task["p_fl"], task["work_cols"], task["work_bds"])
+            _write_char_styles_to_paragraph(task["p_fl"], task["work_cols"], task["work_bds"])
+            return applied
+
+        if not can_use_ai:
+            for task in ai_tasks:
+                if _run_local_task(task) > 0:
+                    local_fallback_synced += 1
             if log_fn:
                 mode_note = "纯本地模式" if not enable_ai_col3 else "未填写 API Key"
                 log_fn(
@@ -4237,31 +4559,8 @@ def sync_table_col3_blue_and_bold(
                 batch = ai_tasks[b_start : b_start + BATCH_SIZE]
                 if ai_dead:
                     for task in batch:
-                        applied_local = _align_spans_locally_onto_arrays(
-                            task["en_txt"],
-                            task["en_cols"],
-                            task["en_bds"],
-                            task["en_rem_start"],
-                            task["fl_txt"],
-                            task["fl_rem_start"],
-                            task["work_cols"],
-                            task["work_bds"],
-                            align_blue_bold=task["need_align_bb"],
-                            align_red=task["need_align_red"],
-                        )
-                        if applied_local > 0:
+                        if _run_local_task(task) > 0:
                             local_fallback_synced += 1
-                        _enforce_quote_boundary_consistency(
-                            task["en_txt"],
-                            task["en_cols"],
-                            task["en_bds"],
-                            task["en_rem_start"],
-                            task["fl_txt"],
-                            task["fl_rem_start"],
-                            task["work_cols"],
-                            task["work_bds"],
-                        )
-                        _write_char_styles_to_paragraph(task["p_fl"], task["work_cols"], task["work_bds"])
                     continue
 
                 payload_items = []
@@ -4271,7 +4570,7 @@ def sync_table_col3_blue_and_bold(
                             "id": local_id,
                             "col1_chinese_ref": task["zh_text"][:1500],
                             "col2_annotated_english": task["annotated_en"],
-                            "col3_text": task["fl_txt"][task["fl_rem_start"] :],
+                            "col3_text": task["fl_txt"][task["fl_rem_start"] : task["fl_rem_end"]],
                         }
                     )
                 user_prompt = (
@@ -4291,7 +4590,15 @@ def sync_table_col3_blue_and_bold(
                     res_list = resp.get("results", []) if isinstance(resp, dict) else []
                     by_id = {int(x.get("id", -1)): x.get("spans", []) for x in res_list if isinstance(x, dict)}
                     for local_id, task in enumerate(batch):
-                        spans = by_id.get(local_id, [])
+                        raw_spans = by_id.get(local_id, [])
+                        spans = _sanitize_ai_span_items(
+                            raw_spans,
+                            task["en_txt"],
+                            task["en_cols"],
+                            task["en_bds"],
+                            task["en_rem_start"],
+                            task["en_rem_end"],
+                        )
                         applied_n = _apply_span_dicts_onto_arrays(
                             task["fl_txt"],
                             task["fl_rem_start"],
@@ -4299,6 +4606,7 @@ def sync_table_col3_blue_and_bold(
                             task["work_cols"],
                             task["work_bds"],
                             en_allows_bold=task["en_rem_has_bold"],
+                            fl_end=task["fl_rem_end"],
                         )
                         if applied_n == 0:
                             applied_n = _align_spans_locally_onto_arrays(
@@ -4312,13 +4620,14 @@ def sync_table_col3_blue_and_bold(
                                 task["work_bds"],
                                 align_blue_bold=task["need_align_bb"],
                                 align_red=task["need_align_red"],
+                                en_end=task["en_rem_end"],
+                                fl_end=task["fl_rem_end"],
                             )
                         else:
-                            # Per-channel & per-span completion: if AI matched Blue/Bold but missed Red (or matched 1 of 2 Red spans), fill missing spans!
                             if task["need_align_bb"]:
                                 has_any_bb_now = any(
                                     task["work_cols"][k] == "blue" or task["work_bds"][k]
-                                    for k in range(task["fl_rem_start"], len(task["fl_txt"]))
+                                    for k in range(task["fl_rem_start"], task["fl_rem_end"])
                                     if not task["fl_txt"][k].isspace()
                                 )
                                 if not has_any_bb_now:
@@ -4333,6 +4642,8 @@ def sync_table_col3_blue_and_bold(
                                         task["work_bds"],
                                         align_blue_bold=True,
                                         align_red=False,
+                                        en_end=task["en_rem_end"],
+                                        fl_end=task["fl_rem_end"],
                                     )
                             if task["need_align_red"]:
                                 applied_n += _fill_missing_red_spans_locally(
@@ -4345,17 +4656,22 @@ def sync_table_col3_blue_and_bold(
                                     task["work_cols"],
                                     task["work_bds"],
                                     en_allows_bold=task["en_rem_has_bold"],
+                                    en_end=task["en_rem_end"],
+                                    fl_end=task["fl_rem_end"],
                                 )
-                        _enforce_quote_boundary_consistency(
-                            task["en_txt"],
-                            task["en_cols"],
-                            task["en_bds"],
-                            task["en_rem_start"],
-                            task["fl_txt"],
-                            task["fl_rem_start"],
-                            task["work_cols"],
-                            task["work_bds"],
-                        )
+                        if task["need_align_bb"]:
+                            _enforce_quote_boundary_consistency(
+                                task["en_txt"],
+                                task["en_cols"],
+                                task["en_bds"],
+                                task["en_rem_start"],
+                                task["fl_txt"],
+                                task["fl_rem_start"],
+                                task["work_cols"],
+                                task["work_bds"],
+                                en_end=task["en_rem_end"],
+                                fl_end=task["fl_rem_end"],
+                            )
                         _write_char_styles_to_paragraph(task["p_fl"], task["work_cols"], task["work_bds"])
                         if applied_n > 0:
                             ai_synced += 1
@@ -4367,31 +4683,8 @@ def sync_table_col3_blue_and_bold(
                     if log_fn:
                         log_fn(f"   ⚠️ {friendly} -> 已自动切换「本地位置估算模式」继续完成第 3 列标记")
                     for task in batch:
-                        applied_local = _align_spans_locally_onto_arrays(
-                            task["en_txt"],
-                            task["en_cols"],
-                            task["en_bds"],
-                            task["en_rem_start"],
-                            task["fl_txt"],
-                            task["fl_rem_start"],
-                            task["work_cols"],
-                            task["work_bds"],
-                            align_blue_bold=task["need_align_bb"],
-                            align_red=task["need_align_red"],
-                        )
-                        if applied_local > 0:
+                        if _run_local_task(task) > 0:
                             local_fallback_synced += 1
-                        _enforce_quote_boundary_consistency(
-                            task["en_txt"],
-                            task["en_cols"],
-                            task["en_bds"],
-                            task["en_rem_start"],
-                            task["fl_txt"],
-                            task["fl_rem_start"],
-                            task["work_cols"],
-                            task["work_bds"],
-                        )
-                        _write_char_styles_to_paragraph(task["p_fl"], task["work_cols"], task["work_bds"])
 
     return {
         "tier1_synced": tier1_synced,
@@ -5640,6 +5933,9 @@ def write_cleaned_docx(
                 )
                 _, valid_rel_ids = strip_comment_and_people_rels_bytes(pre_rels_bytes)
 
+            for tbl_el in doc_root.findall(f".//{W}tbl"):
+                clean_table_trailing_spaces_and_empty_paragraphs(tbl_el)
+
             sanitize_fellowship_ooxml(doc_root, valid_rel_ids=valid_rel_ids)
             all_decl_pfxs = set(COMMON_NAMESPACES.keys()) | {
                 pfx for pfx, _ in docx_xml_utils.STANDARD_DOC_ROOT_NS_DECLS
@@ -6058,7 +6354,8 @@ def run_fellowship_pipeline(
             next_cid_start=global_next_cid,
         )
 
-        # 11. Strip staggered gridSpan props & balance 3-column widths
+        # 11. Final cell empty-paragraph & trailing-whitespace sweep + strip staggered gridSpan props & balance 3-column widths
+        clean_table_trailing_spaces_and_empty_paragraphs(tbl)
         w_tuple = balance_three_column_widths(doc_root, tbl, lang_typo=lang_typo)
 
         merge_note = f" | 文档内合并 {merged_extra_tbls + 1} 个part表" if was_internally_merged else ""
@@ -6162,6 +6459,7 @@ def run_fellowship_pipeline(
         if len(merged_comments_root.findall(f"{W}comment")) == 0:
             merged_comments_root = None
 
+        clean_table_trailing_spaces_and_empty_paragraphs(merged_tbl)
         merged_widths = balance_three_column_widths(merged_root, merged_tbl, lang_typo=lang_typo)
         total_merged_rows = len(merged_tbl.findall(f"{W}tr"))
 

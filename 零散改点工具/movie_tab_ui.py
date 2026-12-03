@@ -1,0 +1,837 @@
+"""
+Modular GUI Tab for Movie Script & Bible Suite (场景 6 & 9):
+  - Subtab 6A: 大电影排查神话 (Mode A 已有中文选段 .docx / Mode B 电影分行 .xlsx)
+  - Subtab 6B: 圣经经文匹配 (大电影圣经经文提取与《圣经库》匹配)
+  - Subtab 9A: 排查改编稿神话 (行级差异登记表)
+  - Subtab 9B: 音频稿改点对比 (实质性改点双栏对比)
+"""
+
+from pathlib import Path
+import sys
+import threading
+import tkinter as tk
+from tkinter import filedialog, messagebox, scrolledtext, ttk
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set
+
+from ai_client import ApiKeyPool
+from lang_registry import AUTO_COMBO_LABEL, get_prioritized_combo_values, load_languages, resolve_combo_to_code
+from movie_script_processor import (
+    run_adapted_script_diff_pipeline,
+    run_audio_substantive_diff_pipeline,
+    run_movie_bible_pipeline,
+    run_movie_god_words_pipeline,
+)
+from security_utils import open_path_in_os
+import win_dnd as _win_dnd_mod
+
+_UI_FONT = "PingFang SC" if sys.platform == "darwin" else "Microsoft YaHei UI"
+_MONO_FONT = "Menlo" if sys.platform == "darwin" else "Consolas"
+_PT_9 = 12 if sys.platform == "darwin" else 9
+
+
+def _make_drop_banner(parent: tk.Misc, text: str, on_click: Callable[[], None]) -> tk.Frame:
+    zone = tk.Frame(
+        parent,
+        bg="#eff6ff",
+        highlightbackground="#93c5fd",
+        highlightthickness=1,
+        padx=12,
+        pady=6,
+        cursor="hand2",
+    )
+    lbl = tk.Label(
+        zone,
+        text=text,
+        font=(_UI_FONT, _PT_9, "bold"),
+        fg="#1d4ed8",
+        bg="#eff6ff",
+        anchor=tk.W,
+        cursor="hand2",
+    )
+    lbl.pack(fill=tk.X)
+    zone.bind("<Button-1>", lambda _e: on_click())
+    lbl.bind("<Button-1>", lambda _e: on_click())
+    zone.bind("<Enter>", lambda _e: (zone.configure(bg="#dbeafe"), lbl.configure(bg="#dbeafe")))
+    zone.bind("<Leave>", lambda _e: (zone.configure(bg="#eff6ff"), lbl.configure(bg="#eff6ff")))
+    return zone
+
+
+def _register_dnd_widget(dnd: Any, widget: tk.Misc, callback: Callable[[List[Path]], None]) -> None:
+    """Safely bind drag-and-drop using either `win_dnd.register_drop_target` or `dnd.register_target`."""
+    reg_fn = getattr(_win_dnd_mod, "register_drop_target", None)
+    if callable(reg_fn):
+        try:
+            reg_fn(dnd, widget, callback)
+            return
+        except Exception:
+            pass
+    if dnd is not None and callable(getattr(dnd, "register_target", None)):
+        try:
+            dnd.register_target(widget, callback)
+        except Exception:
+            pass
+
+
+class MovieSuiteTabPanel:
+    """
+    Self-contained controller & UI panel for Movie Script & Bible Suite (6A / 6B / 9A / 9B),
+    mounted inside `app_gui.ScatteredRevisionApp`.
+    """
+
+    def __init__(self, app: Any, parent: ttk.Frame):
+        self.app = app
+        self.parent = parent
+        self._running = False
+        self._last_out_dir = ""
+        self._subtab_needs_autoclear: Set[int] = set()
+        self._last_sub_idx: int = 0
+
+        cfg = getattr(app, "settings", {}) or {}
+
+        # 6A Vars (task paths always start clean)
+        self.m6a_script_var = tk.StringVar(value="")
+        self.m6a_lib_var = tk.StringVar(value="")
+        self.m6a_out_var = tk.StringVar(value="")
+        self.m6a_mode_var = tk.StringVar(value=str(cfg.get("movie_6a_mode", "auto")))
+        self.m6a_lang_var = tk.StringVar(value=AUTO_COMBO_LABEL)
+        self.m6a_export_tri_var = tk.BooleanVar(value=bool(cfg.get("movie_6a_export_tri", True)))
+        self.m6a_run_rev_var = tk.BooleanVar(value=bool(cfg.get("movie_6a_run_rev", False)))
+        self.m6a_rev_lib_var = tk.StringVar(value="")
+
+        # 6B Vars
+        self.m6b_script_var = tk.StringVar(value="")
+        self.m6b_bible_lib_var = tk.StringVar(value="")
+        self.m6b_out_var = tk.StringVar(value="")
+        self.m6b_sent_extract_var = tk.BooleanVar(value=bool(cfg.get("movie_6b_sent_extract", True)))
+
+        # 9A Vars
+        self.m9a_script_var = tk.StringVar(value="")
+        self.m9a_lib_var = tk.StringVar(value="")
+        self.m9a_out_var = tk.StringVar(value="")
+
+        # 9B Vars
+        self.m9b_script_var = tk.StringVar(value="")
+        self.m9b_lib_var = tk.StringVar(value="")
+        self.m9b_out_var = tk.StringVar(value="")
+        self.m9b_ignore_punct_var = tk.BooleanVar(value=bool(cfg.get("movie_9b_ignore_punct", True)))
+
+        # Shared status & progress
+        self.progress_var = tk.DoubleVar(value=0.0)
+        self.stage_var = tk.StringVar(value="状态：就绪（支持直接拖入剧本 .xlsx/.docx、圣经库、三语总库与输出目录）")
+
+        self._build_ui()
+
+    def export_settings_dict(self) -> Dict[str, Any]:
+        return {
+            "movie_6a_mode": self.m6a_mode_var.get(),
+            "movie_6a_export_tri": bool(self.m6a_export_tri_var.get()),
+            "movie_6a_run_rev": bool(self.m6a_run_rev_var.get()),
+            "movie_6b_sent_extract": bool(self.m6b_sent_extract_var.get()),
+            "movie_9b_ignore_punct": bool(self.m9b_ignore_punct_var.get()),
+        }
+
+    def _save_app_settings(self) -> None:
+        if hasattr(self.app, "_save_settings"):
+            try:
+                self.app._save_settings()
+            except Exception:
+                pass
+
+    def _ui_after(self, fn: Callable[[], None]) -> None:
+        root = getattr(self.app, "root", None)
+        target = root if root is not None else self.parent
+        target.after(0, fn)
+
+    def _get_lang_combo_values(self) -> List[str]:
+        langs = getattr(self.app, "languages", None) or load_languages()
+        recent = getattr(self.app, "recent_langs", None) or []
+        favs = getattr(self.app, "favorite_langs", None) or []
+        return get_prioritized_combo_values(langs, recent_codes=recent, favorite_codes=favs)
+
+    def _resolve_lang_code(self, disp_val: str) -> str:
+        langs = getattr(self.app, "languages", None) or load_languages()
+        return resolve_combo_to_code(disp_val, langs)
+
+    def _build_ui(self) -> None:
+        pw = ttk.Panedwindow(self.parent, orient=tk.VERTICAL)
+        pw.pack(fill=tk.BOTH, expand=True)
+
+        top_box = ttk.Frame(pw)
+        bot_box = ttk.Frame(pw)
+        pw.add(top_box, weight=3)
+        pw.add(bot_box, weight=2)
+
+        self.sub_nb = ttk.Notebook(top_box)
+        self.sub_nb.pack(fill=tk.BOTH, expand=True)
+
+        tab_6a = ttk.Frame(self.sub_nb, padding=8)
+        tab_6b = ttk.Frame(self.sub_nb, padding=8)
+        tab_9a = ttk.Frame(self.sub_nb, padding=8)
+        tab_9b = ttk.Frame(self.sub_nb, padding=8)
+
+        self.sub_nb.add(tab_6a, text="  6A 大电影排查神话  ")
+        self.sub_nb.add(tab_6b, text="  6B 圣经经文匹配  ")
+        self.sub_nb.add(tab_9a, text="  9A 排查改编稿神话  ")
+        self.sub_nb.add(tab_9b, text="  9B 音频稿改点对比  ")
+        self.sub_nb.bind("<<NotebookTabChanged>>", self._on_subtab_switched)
+
+        self._build_6a_tab(tab_6a)
+        self._build_6b_tab(tab_6b)
+        self._build_9a_tab(tab_9a)
+        self._build_9b_tab(tab_9b)
+
+        prog_row = ttk.Frame(bot_box)
+        prog_row.pack(fill=tk.X, pady=(6, 4))
+        ttk.Label(prog_row, textvariable=self.stage_var, foreground="#334155").pack(side=tk.LEFT)
+        self.open_out_btn = ttk.Button(prog_row, text="📂 打开输出目录", command=self._open_last_output)
+        self.open_out_btn.pack(side=tk.RIGHT)
+
+        ttk.Progressbar(bot_box, variable=self.progress_var, maximum=100.0).pack(fill=tk.X, pady=(0, 4))
+
+        self.log_box = scrolledtext.ScrolledText(
+            bot_box,
+            height=8,
+            font=(_MONO_FONT, _PT_9),
+            wrap=tk.WORD,
+            state=tk.DISABLED,
+        )
+        self.log_box.pack(fill=tk.BOTH, expand=True)
+
+    # ---------------- 6A UI ----------------
+
+    def _build_6a_tab(self, parent: ttk.Frame) -> None:
+        parent.columnconfigure(1, weight=1)
+        self.drop_6a = _make_drop_banner(
+            parent,
+            "📥 支持拖入电影分行 .xlsx / 中文选段 .docx、最新中英或三语神话总库、输出目录（智能识别填入）",
+            lambda: self._pick_file(self.m6a_script_var, [("剧本/选段", "*.xlsx *.docx")], 0),
+        )
+        self.drop_6a.grid(row=0, column=0, columnspan=3, sticky=tk.EW, pady=(0, 6))
+
+        self.lbl_6a_script = ttk.Label(parent, text="电影剧本/中文选段 (.xlsx/.docx)：")
+        self.lbl_6a_script.grid(row=1, column=0, sticky=tk.W, pady=3)
+        self.ent_6a_script = ttk.Entry(parent, textvariable=self.m6a_script_var)
+        self.ent_6a_script.grid(row=1, column=1, sticky=tk.EW, padx=4, pady=3)
+        ttk.Button(
+            parent,
+            text="选择文件",
+            width=14,
+            command=lambda: self._pick_file(self.m6a_script_var, [("剧本/选段", "*.xlsx *.docx")], 0),
+        ).grid(row=1, column=2, sticky=tk.W)
+
+        self.lbl_6a_lib = ttk.Label(parent, text="最新中英/三语神话总库：")
+        self.lbl_6a_lib.grid(row=2, column=0, sticky=tk.W, pady=3)
+        self.ent_6a_lib = ttk.Entry(parent, textvariable=self.m6a_lib_var)
+        self.ent_6a_lib.grid(row=2, column=1, sticky=tk.EW, padx=4, pady=3)
+        b_6a_lib = ttk.Frame(parent)
+        b_6a_lib.grid(row=2, column=2, sticky=tk.W)
+        ttk.Button(b_6a_lib, text="选文件", width=7, command=lambda: self._pick_file(self.m6a_lib_var, [("Word", "*.docx")], 0)).pack(side=tk.LEFT, padx=(0, 3))
+        ttk.Button(b_6a_lib, text="选目录", width=7, command=lambda: self._pick_dir(self.m6a_lib_var, 0)).pack(side=tk.LEFT)
+
+        self.lbl_6a_out = ttk.Label(parent, text="输出目录：")
+        self.lbl_6a_out.grid(row=3, column=0, sticky=tk.W, pady=3)
+        self.ent_6a_out = ttk.Entry(parent, textvariable=self.m6a_out_var)
+        self.ent_6a_out.grid(row=3, column=1, sticky=tk.EW, padx=4, pady=3)
+        ttk.Button(parent, text="选择目录", width=14, command=lambda: self._pick_dir(self.m6a_out_var, 0)).grid(row=3, column=2, sticky=tk.W)
+
+        opt_row = ttk.Frame(parent)
+        opt_row.grid(row=4, column=0, columnspan=3, sticky=tk.EW, pady=4)
+        ttk.Label(opt_row, text="输入模式：").pack(side=tk.LEFT)
+        ttk.Radiobutton(opt_row, text="自动识别", value="auto", variable=self.m6a_mode_var, command=self._save_app_settings).pack(side=tk.LEFT, padx=4)
+        ttk.Radiobutton(opt_row, text="Mode A (中文选段 .docx)", value="docx", variable=self.m6a_mode_var, command=self._save_app_settings).pack(side=tk.LEFT, padx=4)
+        ttk.Radiobutton(opt_row, text="Mode B (电影分行 .xlsx)", value="xlsx", variable=self.m6a_mode_var, command=self._save_app_settings).pack(side=tk.LEFT, padx=4)
+
+        ttk.Label(opt_row, text="目标语种：").pack(side=tk.LEFT, padx=(12, 4))
+        self.m6a_lang_cb = ttk.Combobox(opt_row, textvariable=self.m6a_lang_var, values=self._get_lang_combo_values(), width=26, state="readonly")
+        self.m6a_lang_cb.pack(side=tk.LEFT)
+
+        opt_row2 = ttk.Frame(parent)
+        opt_row2.grid(row=5, column=0, columnspan=3, sticky=tk.EW, pady=2)
+        ttk.Checkbutton(opt_row2, text="若总库为三语，同步导出带外文参考稿", variable=self.m6a_export_tri_var, command=self._save_app_settings).pack(side=tk.LEFT, padx=(0, 12))
+        ttk.Checkbutton(opt_row2, text="匹配后一键执行「零散改点整理」生成三语改点稿", variable=self.m6a_run_rev_var, command=self._save_app_settings).pack(side=tk.LEFT)
+
+        self.lbl_6a_rev_lib = ttk.Label(parent, text="可选：零散改点三语总库目录（若上方已选三语库可留空）：")
+        self.lbl_6a_rev_lib.grid(row=6, column=0, sticky=tk.W, pady=3)
+        self.ent_6a_rev_lib = ttk.Entry(parent, textvariable=self.m6a_rev_lib_var)
+        self.ent_6a_rev_lib.grid(row=6, column=1, sticky=tk.EW, padx=4, pady=3)
+        ttk.Button(parent, text="选择目录", width=14, command=lambda: self._pick_dir(self.m6a_rev_lib_var, 0)).grid(row=6, column=2, sticky=tk.W)
+
+        act_row = ttk.Frame(parent)
+        act_row.grid(row=7, column=0, columnspan=3, sticky=tk.EW, pady=(8, 0))
+        self.btn_6a_run = ttk.Button(act_row, text="🚀 开始大电影排查神话（生成 #DDEBF7 标色底稿）", command=self._run_6a)
+        self.btn_6a_run.pack(side=tk.LEFT)
+
+    # ---------------- 6B UI ----------------
+
+    def _build_6b_tab(self, parent: ttk.Frame) -> None:
+        parent.columnconfigure(1, weight=1)
+        self.drop_6b = _make_drop_banner(
+            parent,
+            "📥 支持拖入电影剧本 (.xlsx/.docx)、目标语种《圣经库》(.xlsx/.docx) 与输出目录",
+            lambda: self._pick_file(self.m6b_script_var, [("剧本", "*.xlsx *.docx")], 1),
+        )
+        self.drop_6b.grid(row=0, column=0, columnspan=3, sticky=tk.EW, pady=(0, 6))
+
+        self.lbl_6b_script = ttk.Label(parent, text="电影剧本 (.xlsx/.docx)：")
+        self.lbl_6b_script.grid(row=1, column=0, sticky=tk.W, pady=3)
+        self.ent_6b_script = ttk.Entry(parent, textvariable=self.m6b_script_var)
+        self.ent_6b_script.grid(row=1, column=1, sticky=tk.EW, padx=4, pady=3)
+        ttk.Button(parent, text="选择文件", width=14, command=lambda: self._pick_file(self.m6b_script_var, [("剧本", "*.xlsx *.docx")], 1)).grid(row=1, column=2, sticky=tk.W)
+
+        self.lbl_6b_lib = ttk.Label(parent, text="目标语种《圣经库》(.xlsx/.docx)：")
+        self.lbl_6b_lib.grid(row=2, column=0, sticky=tk.W, pady=3)
+        self.ent_6b_lib = ttk.Entry(parent, textvariable=self.m6b_bible_lib_var)
+        self.ent_6b_lib.grid(row=2, column=1, sticky=tk.EW, padx=4, pady=3)
+        ttk.Button(parent, text="选择文件", width=14, command=lambda: self._pick_file(self.m6b_bible_lib_var, [("圣经库", "*.xlsx *.docx")], 1)).grid(row=2, column=2, sticky=tk.W)
+
+        self.lbl_6b_out = ttk.Label(parent, text="输出目录：")
+        self.lbl_6b_out.grid(row=3, column=0, sticky=tk.W, pady=3)
+        self.ent_6b_out = ttk.Entry(parent, textvariable=self.m6b_out_var)
+        self.ent_6b_out.grid(row=3, column=1, sticky=tk.EW, padx=4, pady=3)
+        ttk.Button(parent, text="选择目录", width=14, command=lambda: self._pick_dir(self.m6b_out_var, 1)).grid(row=3, column=2, sticky=tk.W)
+
+        opt = ttk.Frame(parent)
+        opt.grid(row=4, column=0, columnspan=3, sticky=tk.EW, pady=4)
+        ttk.Checkbutton(
+            opt,
+            text="遇到「库比中文多」且句数可一对一对齐时，自动尝试句级精确截取（并保留完整圣经库参考）",
+            variable=self.m6b_sent_extract_var,
+            command=self._save_app_settings,
+        ).pack(side=tk.LEFT)
+
+        act = ttk.Frame(parent)
+        act.grid(row=5, column=0, columnspan=3, sticky=tk.EW, pady=(8, 0))
+        self.btn_6b_run = ttk.Button(act, text="📖 提取圣经经文并匹配《圣经库》（导出 .xlsx + 3列 .docx）", command=self._run_6b)
+        self.btn_6b_run.pack(side=tk.LEFT)
+
+    # ---------------- 9A UI ----------------
+
+    def _build_9a_tab(self, parent: ttk.Frame) -> None:
+        parent.columnconfigure(1, weight=1)
+        self.drop_9a = _make_drop_banner(
+            parent,
+            "📥 支持拖入改编稿剧本 (.xlsx)、最新三语神话总库目录（1-1-1 神话系列）与输出目录",
+            lambda: self._pick_file(self.m9a_script_var, [("Excel 剧本", "*.xlsx")], 2),
+        )
+        self.drop_9a.grid(row=0, column=0, columnspan=3, sticky=tk.EW, pady=(0, 6))
+
+        self.lbl_9a_script = ttk.Label(parent, text="改编稿剧本 (.xlsx)：")
+        self.lbl_9a_script.grid(row=1, column=0, sticky=tk.W, pady=3)
+        self.ent_9a_script = ttk.Entry(parent, textvariable=self.m9a_script_var)
+        self.ent_9a_script.grid(row=1, column=1, sticky=tk.EW, padx=4, pady=3)
+        ttk.Button(parent, text="选择文件", width=14, command=lambda: self._pick_file(self.m9a_script_var, [("Excel 剧本", "*.xlsx")], 2)).grid(row=1, column=2, sticky=tk.W)
+
+        self.lbl_9a_lib = ttk.Label(parent, text="最新三语神话总库目录：")
+        self.lbl_9a_lib.grid(row=2, column=0, sticky=tk.W, pady=3)
+        self.ent_9a_lib = ttk.Entry(parent, textvariable=self.m9a_lib_var)
+        self.ent_9a_lib.grid(row=2, column=1, sticky=tk.EW, padx=4, pady=3)
+        ttk.Button(parent, text="选择目录", width=14, command=lambda: self._pick_dir(self.m9a_lib_var, 2)).grid(row=2, column=2, sticky=tk.W)
+
+        self.lbl_9a_out = ttk.Label(parent, text="输出目录：")
+        self.lbl_9a_out.grid(row=3, column=0, sticky=tk.W, pady=3)
+        self.ent_9a_out = ttk.Entry(parent, textvariable=self.m9a_out_var)
+        self.ent_9a_out.grid(row=3, column=1, sticky=tk.EW, padx=4, pady=3)
+        ttk.Button(parent, text="选择目录", width=14, command=lambda: self._pick_dir(self.m9a_out_var, 2)).grid(row=3, column=2, sticky=tk.W)
+
+        ttk.Label(
+            parent,
+            text="说明：自动按时间码/行号关联 Gods words 与 Script，取最新 Target Language / Adaptation 与最新总库逐行比对，跳过一致行。",
+            foreground="#475569",
+        ).grid(row=4, column=0, columnspan=3, sticky=tk.W, pady=4)
+
+        act = ttk.Frame(parent)
+        act.grid(row=5, column=0, columnspan=3, sticky=tk.EW, pady=(8, 0))
+        self.btn_9a_run = ttk.Button(act, text="📋 开始逐行排查并导出《改编稿神话改动登记表》", command=self._run_9a)
+        self.btn_9a_run.pack(side=tk.LEFT)
+
+    # ---------------- 9B UI ----------------
+
+    def _build_9b_tab(self, parent: ttk.Frame) -> None:
+        parent.columnconfigure(1, weight=1)
+        self.drop_9b = _make_drop_banner(
+            parent,
+            "📥 支持拖入音频稿剧本 (.xlsx/.docx)、最新三语或中英总库目录与输出目录",
+            lambda: self._pick_file(self.m9b_script_var, [("剧本", "*.xlsx *.docx")], 3),
+        )
+        self.drop_9b.grid(row=0, column=0, columnspan=3, sticky=tk.EW, pady=(0, 6))
+
+        self.lbl_9b_script = ttk.Label(parent, text="音频稿剧本 (.xlsx/.docx)：")
+        self.lbl_9b_script.grid(row=1, column=0, sticky=tk.W, pady=3)
+        self.ent_9b_script = ttk.Entry(parent, textvariable=self.m9b_script_var)
+        self.ent_9b_script.grid(row=1, column=1, sticky=tk.EW, padx=4, pady=3)
+        ttk.Button(parent, text="选择文件", width=14, command=lambda: self._pick_file(self.m9b_script_var, [("剧本", "*.xlsx *.docx")], 3)).grid(row=1, column=2, sticky=tk.W)
+
+        self.lbl_9b_lib = ttk.Label(parent, text="最新神话总库目录：")
+        self.lbl_9b_lib.grid(row=2, column=0, sticky=tk.W, pady=3)
+        self.ent_9b_lib = ttk.Entry(parent, textvariable=self.m9b_lib_var)
+        self.ent_9b_lib.grid(row=2, column=1, sticky=tk.EW, padx=4, pady=3)
+        ttk.Button(parent, text="选择目录", width=14, command=lambda: self._pick_dir(self.m9b_lib_var, 3)).grid(row=2, column=2, sticky=tk.W)
+
+        self.lbl_9b_out = ttk.Label(parent, text="输出目录：")
+        self.lbl_9b_out.grid(row=3, column=0, sticky=tk.W, pady=3)
+        self.ent_9b_out = ttk.Entry(parent, textvariable=self.m9b_out_var)
+        self.ent_9b_out.grid(row=3, column=1, sticky=tk.EW, padx=4, pady=3)
+        ttk.Button(parent, text="选择目录", width=14, command=lambda: self._pick_dir(self.m9b_out_var, 3)).grid(row=3, column=2, sticky=tk.W)
+
+        opt = ttk.Frame(parent)
+        opt.grid(row=4, column=0, columnspan=3, sticky=tk.EW, pady=4)
+        ttk.Checkbutton(
+            opt,
+            text="过滤纯标点/引号/空格/大小写差异（仅保留实质性英文改点供英文组审核）",
+            variable=self.m9b_ignore_punct_var,
+            command=self._save_app_settings,
+        ).pack(side=tk.LEFT)
+
+        act = ttk.Frame(parent)
+        act.grid(row=5, column=0, columnspan=3, sticky=tk.EW, pady=(8, 0))
+        self.btn_9b_run = ttk.Button(act, text="🎙️ 开始对比并导出《音频稿实质性改点对比表》", command=self._run_9b)
+        self.btn_9b_run.pack(side=tk.LEFT)
+
+    # ---------------- Reset & Auto-clear ----------------
+
+    def reset_state(self) -> None:
+        """Clear all task paths, logs, and progress across all 4 subtabs."""
+        self.reset_subtab(None)
+
+    def reset_subtab(self, sub_idx: Optional[int] = None) -> None:
+        targets = (0, 1, 2, 3) if sub_idx is None else (sub_idx,)
+        if 0 in targets:
+            self.m6a_script_var.set("")
+            self.m6a_lib_var.set("")
+            self.m6a_out_var.set("")
+            self.m6a_rev_lib_var.set("")
+            self.m6a_lang_var.set(AUTO_COMBO_LABEL)
+            self._subtab_needs_autoclear.discard(0)
+        if 1 in targets:
+            self.m6b_script_var.set("")
+            self.m6b_bible_lib_var.set("")
+            self.m6b_out_var.set("")
+            self._subtab_needs_autoclear.discard(1)
+        if 2 in targets:
+            self.m9a_script_var.set("")
+            self.m9a_lib_var.set("")
+            self.m9a_out_var.set("")
+            self._subtab_needs_autoclear.discard(2)
+        if 3 in targets:
+            self.m9b_script_var.set("")
+            self.m9b_lib_var.set("")
+            self.m9b_out_var.set("")
+            self._subtab_needs_autoclear.discard(3)
+        self.progress_var.set(0.0)
+        self.stage_var.set("状态：就绪（上次任务记录已自动清空）")
+        if hasattr(self, "log_box"):
+            self.log_box.configure(state=tk.NORMAL)
+            self.log_box.delete("1.0", tk.END)
+            self.log_box.configure(state=tk.DISABLED)
+
+    def on_parent_tab_switched(self) -> None:
+        if self._running or not self._subtab_needs_autoclear:
+            return
+        for s_idx in list(self._subtab_needs_autoclear):
+            self.reset_subtab(s_idx)
+
+    def _consume_autoclear(self, sub_idx: int) -> None:
+        if not self._running and sub_idx in self._subtab_needs_autoclear:
+            self.reset_subtab(sub_idx)
+
+    def _on_subtab_switched(self, _event: Any = None) -> None:
+        try:
+            cur = int(self.sub_nb.index(self.sub_nb.select()))
+        except Exception:
+            return
+        prev = self._last_sub_idx
+        self._last_sub_idx = cur
+        if not self._running:
+            if prev != cur and prev in self._subtab_needs_autoclear:
+                self.reset_subtab(prev)
+            if cur in self._subtab_needs_autoclear:
+                self.reset_subtab(cur)
+
+    # ---------------- Drag & Drop ----------------
+
+    def register_dnd_targets(self, dnd: Any) -> None:
+        bindings = [
+            (self.lbl_6a_script, lambda ps: self._drop_file(ps, self.m6a_script_var, (".xlsx", ".docx"), 0, "电影剧本/选段")),
+            (self.ent_6a_script, lambda ps: self._drop_file(ps, self.m6a_script_var, (".xlsx", ".docx"), 0, "电影剧本/选段")),
+            (self.lbl_6a_lib, lambda ps: self._drop_file_or_dir(ps, self.m6a_lib_var, 0, "神话总库")),
+            (self.ent_6a_lib, lambda ps: self._drop_file_or_dir(ps, self.m6a_lib_var, 0, "神话总库")),
+            (self.lbl_6a_out, lambda ps: self._drop_dir(ps, self.m6a_out_var, 0, "输出目录")),
+            (self.ent_6a_out, lambda ps: self._drop_dir(ps, self.m6a_out_var, 0, "输出目录")),
+            (self.lbl_6a_rev_lib, lambda ps: self._drop_dir(ps, self.m6a_rev_lib_var, 0, "三语总库")),
+            (self.ent_6a_rev_lib, lambda ps: self._drop_dir(ps, self.m6a_rev_lib_var, 0, "三语总库")),
+            (self.drop_6a, lambda ps: self._smart_drop_subtab(0, ps)),
+
+            (self.lbl_6b_script, lambda ps: self._drop_file(ps, self.m6b_script_var, (".xlsx", ".docx"), 1, "电影剧本")),
+            (self.ent_6b_script, lambda ps: self._drop_file(ps, self.m6b_script_var, (".xlsx", ".docx"), 1, "电影剧本")),
+            (self.lbl_6b_lib, lambda ps: self._drop_file(ps, self.m6b_bible_lib_var, (".xlsx", ".docx"), 1, "《圣经库》")),
+            (self.ent_6b_lib, lambda ps: self._drop_file(ps, self.m6b_bible_lib_var, (".xlsx", ".docx"), 1, "《圣经库》")),
+            (self.lbl_6b_out, lambda ps: self._drop_dir(ps, self.m6b_out_var, 1, "输出目录")),
+            (self.ent_6b_out, lambda ps: self._drop_dir(ps, self.m6b_out_var, 1, "输出目录")),
+            (self.drop_6b, lambda ps: self._smart_drop_subtab(1, ps)),
+
+            (self.lbl_9a_script, lambda ps: self._drop_file(ps, self.m9a_script_var, (".xlsx",), 2, "改编稿剧本")),
+            (self.ent_9a_script, lambda ps: self._drop_file(ps, self.m9a_script_var, (".xlsx",), 2, "改编稿剧本")),
+            (self.lbl_9a_lib, lambda ps: self._drop_dir(ps, self.m9a_lib_var, 2, "三语总库")),
+            (self.ent_9a_lib, lambda ps: self._drop_dir(ps, self.m9a_lib_var, 2, "三语总库")),
+            (self.lbl_9a_out, lambda ps: self._drop_dir(ps, self.m9a_out_var, 2, "输出目录")),
+            (self.ent_9a_out, lambda ps: self._drop_dir(ps, self.m9a_out_var, 2, "输出目录")),
+            (self.drop_9a, lambda ps: self._smart_drop_subtab(2, ps)),
+
+            (self.lbl_9b_script, lambda ps: self._drop_file(ps, self.m9b_script_var, (".xlsx", ".docx"), 3, "音频稿剧本")),
+            (self.ent_9b_script, lambda ps: self._drop_file(ps, self.m9b_script_var, (".xlsx", ".docx"), 3, "音频稿剧本")),
+            (self.lbl_9b_lib, lambda ps: self._drop_dir(ps, self.m9b_lib_var, 3, "神话总库")),
+            (self.ent_9b_lib, lambda ps: self._drop_dir(ps, self.m9b_lib_var, 3, "神话总库")),
+            (self.lbl_9b_out, lambda ps: self._drop_dir(ps, self.m9b_out_var, 3, "输出目录")),
+            (self.ent_9b_out, lambda ps: self._drop_dir(ps, self.m9b_out_var, 3, "输出目录")),
+            (self.drop_9b, lambda ps: self._smart_drop_subtab(3, ps)),
+        ]
+        for w, cb in bindings:
+            _register_dnd_widget(dnd, w, cb)
+
+    def handle_fallback_drop(self, paths: Sequence[Path]) -> None:
+        try:
+            cur_sub = int(self.sub_nb.index(self.sub_nb.select()))
+        except Exception:
+            cur_sub = 0
+        self._smart_drop_subtab(cur_sub, paths)
+
+    def _drop_file(self, paths: Sequence[Path], var: tk.StringVar, exts: Sequence[str], sub_i: int, label: str) -> None:
+        self._consume_autoclear(sub_i)
+        for p in paths:
+            if p.is_file() and p.suffix.lower() in exts:
+                var.set(str(p.resolve()))
+                self._append_log(f"📥 已填入{label}：{p.name}")
+                return
+        messagebox.showwarning("提示", f"请拖入 {', '.join(exts)} 格式文件至「{label}」。")
+
+    def _drop_file_or_dir(self, paths: Sequence[Path], var: tk.StringVar, sub_i: int, label: str) -> None:
+        self._consume_autoclear(sub_i)
+        for p in paths:
+            if p.is_dir() or (p.is_file() and p.suffix.lower() == ".docx"):
+                var.set(str(p.resolve()))
+                self._append_log(f"📥 已填入{label}：{p.name}")
+                return
+
+    def _drop_dir(self, paths: Sequence[Path], var: tk.StringVar, sub_i: int, label: str) -> None:
+        self._consume_autoclear(sub_i)
+        for p in paths:
+            tgt = p.resolve() if p.is_dir() else p.resolve().parent
+            if tgt.is_dir():
+                var.set(str(tgt))
+                self._append_log(f"📥 已填入{label}：{tgt}")
+                return
+
+    def _smart_drop_subtab(self, sub_i: int, paths: Sequence[Path]) -> None:
+        self._consume_autoclear(sub_i)
+        for p in paths:
+            rp = p.resolve()
+            nm = rp.name.lower()
+            if sub_i == 0:
+                if rp.is_dir():
+                    if any(k in nm for k in ("输出", "output", "结果")):
+                        self.m6a_out_var.set(str(rp))
+                    else:
+                        self.m6a_lib_var.set(str(rp))
+                elif rp.suffix.lower() == ".xlsx":
+                    self.m6a_script_var.set(str(rp))
+                elif rp.suffix.lower() == ".docx":
+                    if any(k in nm for k in ("话在肉身", "神的显现", "总库", "全宇")):
+                        self.m6a_lib_var.set(str(rp))
+                    elif not self.m6a_script_var.get().strip():
+                        self.m6a_script_var.set(str(rp))
+                    else:
+                        self.m6a_lib_var.set(str(rp))
+            elif sub_i == 1:
+                if rp.is_dir():
+                    self.m6b_out_var.set(str(rp))
+                elif rp.suffix.lower() in (".xlsx", ".docx"):
+                    if "圣经" in nm or "bible" in nm:
+                        self.m6b_bible_lib_var.set(str(rp))
+                    elif not self.m6b_script_var.get().strip():
+                        self.m6b_script_var.set(str(rp))
+                    else:
+                        self.m6b_bible_lib_var.set(str(rp))
+            elif sub_i == 2:
+                if rp.is_dir():
+                    if any(k in nm for k in ("输出", "output", "结果")):
+                        self.m9a_out_var.set(str(rp))
+                    else:
+                        self.m9a_lib_var.set(str(rp))
+                elif rp.suffix.lower() == ".xlsx":
+                    self.m9a_script_var.set(str(rp))
+            elif sub_i == 3:
+                if rp.is_dir():
+                    if any(k in nm for k in ("输出", "output", "结果")):
+                        self.m9b_out_var.set(str(rp))
+                    else:
+                        self.m9b_lib_var.set(str(rp))
+                elif rp.suffix.lower() in (".xlsx", ".docx"):
+                    self.m9b_script_var.set(str(rp))
+
+    # ---------------- UI Helpers ----------------
+
+    def _pick_file(self, var: tk.StringVar, filetypes: List[Any], sub_i: int) -> None:
+        p = filedialog.askopenfilename(filetypes=filetypes)
+        if p:
+            self._consume_autoclear(sub_i)
+            var.set(p)
+
+    def _pick_dir(self, var: tk.StringVar, sub_i: int) -> None:
+        p = filedialog.askdirectory()
+        if p:
+            self._consume_autoclear(sub_i)
+            var.set(p)
+
+    def _open_last_output(self) -> None:
+        candidates = [
+            self._last_out_dir,
+            self.m6a_out_var.get().strip(),
+            self.m6b_out_var.get().strip(),
+            self.m9a_out_var.get().strip(),
+            self.m9b_out_var.get().strip(),
+        ]
+        for target in candidates:
+            if target and Path(target).is_dir():
+                open_path_in_os(target)
+                return
+        messagebox.showinfo("提示", "请先选择或生成有效的输出目录。")
+
+    def _append_log(self, msg: str) -> None:
+        def _do() -> None:
+            self.log_box.configure(state=tk.NORMAL)
+            self.log_box.insert(tk.END, msg + "\n")
+            self.log_box.see(tk.END)
+            self.log_box.configure(state=tk.DISABLED)
+
+        self._ui_after(_do)
+
+    def _set_progress(self, pct: float, text: str) -> None:
+        def _do() -> None:
+            self.progress_var.set(max(0.0, min(100.0, float(pct))))
+            self.stage_var.set(f"状态：{text}")
+
+        self._ui_after(_do)
+
+    def _set_busy(self, busy: bool) -> None:
+        self._running = busy
+        st = tk.DISABLED if busy else tk.NORMAL
+        for btn in (self.btn_6a_run, self.btn_6b_run, self.btn_9a_run, self.btn_9b_run):
+            btn.configure(state=st)
+
+    def _get_ai_pool(self) -> Any:
+        keys = self.app._get_all_keys_list() if hasattr(self.app, "_get_all_keys_list") else []
+        rot = self.app._get_rotation_mode_code() if hasattr(self.app, "_get_rotation_mode_code") else "round_robin"
+        return ApiKeyPool(keys, rotation_mode=rot) if keys else ""
+
+    def _get_ai_model(self) -> str:
+        return self.app._get_model_id() if hasattr(self.app, "_get_model_id") else "gemini-3.5-flash-lite"
+
+    def _get_ai_api_mode(self) -> str:
+        return self.app._get_api_mode_code() if hasattr(self.app, "_get_api_mode_code") else "auto"
+
+    # ---------------- Runners ----------------
+
+    def _run_6a(self) -> None:
+        if self._running:
+            return
+        sp = self.m6a_script_var.get().strip()
+        lp = self.m6a_lib_var.get().strip()
+        op = self.m6a_out_var.get().strip()
+        if not sp or not Path(sp).is_file():
+            messagebox.showwarning("提示", "请选择有效的电影剧本或中文选段文件。")
+            return
+        if not lp or not Path(lp).exists():
+            messagebox.showwarning("提示", "请选择有效的中英或三语神话总库路径。")
+            return
+        if not op:
+            messagebox.showwarning("提示", "请选择输出目录。")
+            return
+
+        self._save_app_settings()
+        self._last_out_dir = op
+        self._set_busy(True)
+        self._append_log("=" * 64)
+        self._append_log("🚀 启动【6A：大电影排查神话】")
+
+        lang_code = self._resolve_lang_code(self.m6a_lang_var.get())
+        pool = self._get_ai_pool()
+        model = self._get_ai_model()
+        api_mode = self._get_ai_api_mode()
+        rot_mode = self.app._get_rotation_mode_code() if hasattr(self.app, "_get_rotation_mode_code") else "round_robin"
+
+        def _worker() -> None:
+            try:
+                res = run_movie_god_words_pipeline(
+                    script_path=sp,
+                    master_or_lib_path=lp,
+                    output_dir=op,
+                    mode=self.m6a_mode_var.get(),
+                    lang=lang_code,
+                    run_scattered_rev=bool(self.m6a_run_rev_var.get()),
+                    trilingual_lib_dir=self.m6a_rev_lib_var.get().strip(),
+                    export_trilingual_copy=bool(self.m6a_export_tri_var.get()),
+                    api_key=pool,
+                    model=model,
+                    api_mode=api_mode,
+                    rotation_mode=rot_mode,
+                    enable_ai=bool(pool),
+                    log_fn=self._append_log,
+                    progress_fn=self._set_progress,
+                )
+                msg = (
+                    f"6A 大电影排查神话完成！\n"
+                    f"提取神话块：{res['total_blocks']} 处 | 匹配：{res['matched_blocks']} 处（{res['matched_paragraphs']} 段） | 未匹配：{res['unmatched_blocks']} 处\n"
+                    f"输出文件：{Path(res['shaded_cn_en_path']).name}"
+                )
+                self._ui_after(lambda: self._subtab_needs_autoclear.add(0))
+                self._ui_after(lambda: messagebox.showinfo("6A 完成", msg))
+            except Exception as ex:
+                self._append_log(f"❌ 执行失败：{ex}")
+                self._ui_after(lambda e=str(ex): messagebox.showerror("执行失败", e))
+            finally:
+                self._ui_after(lambda: self._set_busy(False))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _run_6b(self) -> None:
+        if self._running:
+            return
+        sp = self.m6b_script_var.get().strip()
+        bp = self.m6b_bible_lib_var.get().strip()
+        op = self.m6b_out_var.get().strip()
+        if not sp or not Path(sp).is_file():
+            messagebox.showwarning("提示", "请选择有效的电影剧本文件。")
+            return
+        if not bp or not Path(bp).is_file():
+            messagebox.showwarning("提示", "请选择有效的《圣经库》文件 (.xlsx/.docx)。")
+            return
+        if not op:
+            messagebox.showwarning("提示", "请选择输出目录。")
+            return
+
+        self._save_app_settings()
+        self._last_out_dir = op
+        self._set_busy(True)
+        self._append_log("=" * 64)
+        self._append_log("🚀 启动【6B：大电影圣经经文提取与匹配】")
+
+        def _worker() -> None:
+            try:
+                res = run_movie_bible_pipeline(
+                    script_path=sp,
+                    bible_lib_path=bp,
+                    output_dir=op,
+                    enable_sentence_extract=bool(self.m6b_sent_extract_var.get()),
+                    log_fn=self._append_log,
+                    progress_fn=self._set_progress,
+                )
+                sc = res["status_counts"]
+                msg = (
+                    f"6B 圣经经文匹配完成！共 {res['total_blocks']} 段：\n"
+                    f"完全一致 {sc['完全一致']} | 标点/前缀 {sc['标点或前缀差异']} | "
+                    f"库比中文多 {sc['库比中文多']} | 库比中文少 {sc['库比中文少']} | 未找到 {sc['未找到']}"
+                )
+                self._ui_after(lambda: self._subtab_needs_autoclear.add(1))
+                self._ui_after(lambda: messagebox.showinfo("6B 完成", msg))
+            except Exception as ex:
+                self._append_log(f"❌ 执行失败：{ex}")
+                self._ui_after(lambda e=str(ex): messagebox.showerror("执行失败", e))
+            finally:
+                self._ui_after(lambda: self._set_busy(False))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _run_9a(self) -> None:
+        if self._running:
+            return
+        sp = self.m9a_script_var.get().strip()
+        lp = self.m9a_lib_var.get().strip()
+        op = self.m9a_out_var.get().strip()
+        if not sp or not Path(sp).is_file():
+            messagebox.showwarning("提示", "请选择有效的改编稿剧本 (.xlsx)。")
+            return
+        if not lp or not Path(lp).exists():
+            messagebox.showwarning("提示", "请选择有效的最新三语神话总库目录。")
+            return
+        if not op:
+            messagebox.showwarning("提示", "请选择输出目录。")
+            return
+
+        self._save_app_settings()
+        self._last_out_dir = op
+        self._set_busy(True)
+        self._append_log("=" * 64)
+        self._append_log("🚀 启动【9A：排查改编稿神话（行级差异登记）】")
+
+        def _worker() -> None:
+            try:
+                res = run_adapted_script_diff_pipeline(
+                    script_path=sp,
+                    library_dir=lp,
+                    output_dir=op,
+                    log_fn=self._append_log,
+                    progress_fn=self._set_progress,
+                )
+                msg = (
+                    f"9A 排查改编稿神话完成！\n"
+                    f"共核对 {res['total_blocks']} 块 / {res['total_lines_checked']} 行\n"
+                    f"跳过一致 {res['identical_lines_skipped']} 行 | 登记变动 {res['changed_lines_count']} 行\n"
+                    f"输出：{Path(res['xlsx_path']).name}"
+                )
+                self._ui_after(lambda: self._subtab_needs_autoclear.add(2))
+                self._ui_after(lambda: messagebox.showinfo("9A 完成", msg))
+            except Exception as ex:
+                self._append_log(f"❌ 执行失败：{ex}")
+                self._ui_after(lambda e=str(ex): messagebox.showerror("执行失败", e))
+            finally:
+                self._ui_after(lambda: self._set_busy(False))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _run_9b(self) -> None:
+        if self._running:
+            return
+        sp = self.m9b_script_var.get().strip()
+        lp = self.m9b_lib_var.get().strip()
+        op = self.m9b_out_var.get().strip()
+        if not sp or not Path(sp).is_file():
+            messagebox.showwarning("提示", "请选择有效的音频稿剧本文件。")
+            return
+        if not lp or not Path(lp).exists():
+            messagebox.showwarning("提示", "请选择有效的最新神话总库目录。")
+            return
+        if not op:
+            messagebox.showwarning("提示", "请选择输出目录。")
+            return
+
+        self._save_app_settings()
+        self._last_out_dir = op
+        self._set_busy(True)
+        self._append_log("=" * 64)
+        self._append_log("🚀 启动【9B：音频稿实质性改点双栏对比】")
+
+        def _worker() -> None:
+            try:
+                res = run_audio_substantive_diff_pipeline(
+                    script_path=sp,
+                    library_dir=lp,
+                    output_dir=op,
+                    ignore_trivial_punct=bool(self.m9b_ignore_punct_var.get()),
+                    log_fn=self._append_log,
+                    progress_fn=self._set_progress,
+                )
+                msg = (
+                    f"9B 音频稿实质性改点对比完成！\n"
+                    f"共检查 {res['total_blocks']} 段 | 一致跳过 {res['identical_skipped']} | 纯标点跳过 {res['trivial_punct_skipped']}\n"
+                    f"实质性改点：{res['substantive_changes_count']} 段（未匹配 {res['unmatched_blocks']} 段）\n"
+                    f"输出：{Path(res['xlsx_path']).name}"
+                )
+                self._ui_after(lambda: self._subtab_needs_autoclear.add(3))
+                self._ui_after(lambda: messagebox.showinfo("9B 完成", msg))
+            except Exception as ex:
+                self._append_log(f"❌ 执行失败：{ex}")
+                self._ui_after(lambda e=str(ex): messagebox.showerror("执行失败", e))
+            finally:
+                self._ui_after(lambda: self._set_busy(False))
+
+        threading.Thread(target=_worker, daemon=True).start()

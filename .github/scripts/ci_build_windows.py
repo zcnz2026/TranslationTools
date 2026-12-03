@@ -187,9 +187,29 @@ def main() -> None:
         "--hidden-import",
         "sermon_checker",
         "--hidden-import",
-        "recolor_sync",
-        "--hidden-import",
         "typeset_registrar",
+        "--hidden-import",
+        "hymn_revision_processor",
+        "--hidden-import",
+        "hymn_rev_tab_ui",
+        "--hidden-import",
+        "hymn_base_ingester",
+        "--hidden-import",
+        "hymn_ingest_tab_ui",
+        "--hidden-import",
+        "movie_script_processor",
+        "--hidden-import",
+        "movie_tab_ui",
+        "--hidden-import",
+        "consistency_checker",
+        "--hidden-import",
+        "docx_perf_optimizer",
+        "--hidden-import",
+        "quality_tab_ui",
+        "--hidden-import",
+        "book_updater",
+        "--hidden-import",
+        "book_update_tab_ui",
         "--hidden-import",
         "updater",
         str(tool_dir / "app_gui.py"),
@@ -233,13 +253,19 @@ def main() -> None:
     (art_dir / "SHA256SUMS.txt").write_text(sums_txt, encoding="utf-8")
 
     notes_md = (
-        "## 多语种改点与分part稿自动整理工具 v2.0.3 (Windows & macOS 双平台免安装版)\n\n"
+        "## 多语种改点与分part稿自动整理工具 v2.0.4 (Windows & macOS 双平台免安装版)\n\n"
         "### 📥 下载与运行指引（按电脑系统选择对应压缩包）\n"
         "- **Windows 电脑 (`x64`)**：下载 `ScatteredRevisionTool-Windows-x64.zip`，解压后直接双击 `零散改点整理工具.exe` 即可运行。\n"
         "- **Mac 电脑 — Apple M1 / M2 / M3 / M4 芯片 (`arm64`)**：下载 `ScatteredRevisionTool-macOS-arm64.zip`，解压后打开 `零散改点整理工具.app`（建议拖入「应用程序 / Applications」文件夹使用）。\n"
         "- **Mac 电脑 — Intel 芯片旧款机型 (`x64`)**：下载 `ScatteredRevisionTool-macOS-x64.zip`，解压后打开 `零散改点整理工具.app`。\n"
         "- **💡 Mac 首次打开提示**：由于未绑定付费 Apple 企业公证证书，首次在 Mac 打开若弹出「无法验证开发者 / 未打开」提示，请**按住 `Control` 右键点击 `零散改点整理工具.app` → 选择「打开」**（或在 `系统设置 → 隐私与安全性` 底部点击「仍要打开」，亦可在终端执行一次 `xattr -cr \"零散改点整理工具.app\"`），之后即可正常双击启动与在线自动更新。\n"
-        "- **⚠️ 升级说明**：Windows 端与 Mac 端用户直接在软件左下角点击「检查软件更新 → 立即更新」即可一键自动升级重启至 `v2.0.3`！\n\n"
+        "- **⚠️ 升级说明**：Windows 端与 Mac 端用户直接在软件左下角点击「检查软件更新 → 立即更新」即可一键自动升级重启至 `v2.0.4`！\n\n"
+        "- **v2.0.4 全新工作台与五大核心质量升级**：\n"
+        "  - **新增「同步标记目标语颜色」独立板块 & 多专项工作台（书籍改点更新、诗歌改点、诗歌改底稿、电影排查与改编稿、术语一致性与防卡顿）**：支持人工调整第 2 列英文修订或黄/青高亮后一键重新对齐同步第 1/3 列颜色并自动重算字数（100% 保护第 2 列文字与修订痕迹）；\n"
+        "  - **改点入库与整理改点新增「黄(UP)/青(RV)前后邻句英外一致性检查」& 泰语(`TH`)双空格无损保留**：精准拦截旧译句漏删重句、相邻未改正常句被覆盖丢失及破折号半句漏译并输出专项报告与批注；泰语入库全流程强制保留双空格（`xml:space=\"preserve\"`）；\n"
+        "  - **「英文字数统计 / 改点整理 / 同步标色」新增「排除第 2 列蓝色字体（含紧贴引号/标点）」选项（默认不勾选）**：剔除蓝色引文时自动连带剔除紧贴两侧的引号、句点、逗号、问号等标点，并支持无高亮全文稿精准统计；\n"
+        "  - **「分part稿整理/合并」引号蓝字边界精准闭环 & 空段落标记 `¶` 彻底清理**：单调序列引号锚定与 0 词引号段归并，杜绝引号外引导词越界标蓝、引号首词漏标及两处蓝字间黑色问答句错误连片；彻底清除非空单元格首、中、尾空段落；\n"
+        "  - **修复改点稿第 2 列英文字体变宋体问题 & 新增「总库未找到段落报告」**：全链路显式保留西文字体（`Georgia` / 原稿西文字体）；三语总库英文未匹配段落直接从改点稿剔除并自动输出独立 `.docx` 报告。\n"
         "- **v2.0.3 全新功能升级（新增独立工作台板块「排版组登记改点」）**：\n"
         "  - **支持改前 / 改后双文件夹智能配对与防放反检测**：支持直接拖入「改前」「改后」文件夹，或拖入同时包含 `改前/` 与 `改后/` 的上级总文件夹一键识别自动配对；当检测到改前/改后疑似放反（如改后文件名含 `旧` 前缀）时实时预警并支持一键互换；\n"
         "  - **精准字号继承解析、五号字体归类与「有摘自」智能拆分**：深度解析正文、表格与脚注的样式继承链（`docDefaults -> basedOn -> pStyle -> rStyle -> rPr`），自动将纯五号字（10.5pt/10pt）改点归入「五号字体」区块；对「正文 + 五号字摘自出处」混合段落，若五号字出处未改则自动拆开仅登记正文，若出处亦有改动则保留整体并标注「有摘自」；\n"

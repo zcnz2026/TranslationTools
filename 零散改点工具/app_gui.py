@@ -150,6 +150,41 @@ except ImportError:
 IngestTabPanel = getattr(_ingest_ui_mod, "IngestTabPanel", None)
 
 try:
+    import hymn_rev_tab_ui as _hymn_rev_ui_mod
+except ImportError:
+    _hymn_rev_ui_mod = None
+
+HymnRevisionTabPanel = getattr(_hymn_rev_ui_mod, "HymnRevisionTabPanel", None)
+
+try:
+    import hymn_ingest_tab_ui as _hymn_ingest_ui_mod
+except ImportError:
+    _hymn_ingest_ui_mod = None
+
+HymnBaseIngestTabPanel = getattr(_hymn_ingest_ui_mod, "HymnBaseIngestTabPanel", None)
+
+try:
+    import movie_tab_ui as _movie_ui_mod
+except ImportError:
+    _movie_ui_mod = None
+
+MovieSuiteTabPanel = getattr(_movie_ui_mod, "MovieSuiteTabPanel", None)
+
+try:
+    import quality_tab_ui as _quality_ui_mod
+except ImportError:
+    _quality_ui_mod = None
+
+QualitySuiteTabPanel = getattr(_quality_ui_mod, "QualitySuiteTabPanel", None)
+
+try:
+    import book_update_tab_ui as _book_upd_ui_mod
+except ImportError:
+    _book_upd_ui_mod = None
+
+BookUpdateTabPanel = getattr(_book_upd_ui_mod, "BookUpdateTabPanel", None)
+
+try:
     import sermon_checker as _sermon_mod
 except ImportError:
     _sermon_mod = None
@@ -191,7 +226,7 @@ try:
 except ImportError:
     _updater_mod = None
 
-RAW_APP_VERSION = "2.0.3"
+RAW_APP_VERSION = "2.0.4"
 APP_VERSION = f"v{RAW_APP_VERSION}"
 check_for_updates = getattr(_updater_mod, "check_for_updates", None)
 download_and_apply_update = getattr(_updater_mod, "download_and_apply_update", None)
@@ -2099,13 +2134,18 @@ class ScatteredRevisionApp:
         "fel": "分part稿整理/合并",
         "sermon": "讲道稿排查神话",
         "typeset": "排版组登记改点（改前/改后对比 · 五号字与九类栏目分类 · 双方案登记表 · 黄底对比稿 · 闭环自检）",
+        "book_update": "书籍改点更新（单语书/五大项同步三语总库 · 三路合并保留改主语/截取微调 · 改前改后句表 · 闭环自检）",
+        "hymn_rev": "诗歌改点（歌名检索 · 汇总稿定稿寻址 · 最新中英标蓝 · 一键零散改点）",
+        "hymn_ingest": "诗歌改底稿（汇总表/Google表格批量拉取 · 忽略隐藏列 · 双列回写 · 改前不一致预警）",
+        "movie_suite": "电影排查与改编稿（大电影排查神话 · 圣经库匹配 · 改编稿行级差异 · 音频稿改点对比）",
+        "quality_suite": "术语一致性与防卡顿（高频/红蓝词/俗语/圣经库一致性 · 复杂文字防卡顿瘦身）",
         "settings": "系统设置",
     }
 
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title(
-            f"多语种整理工作台 {APP_VERSION}  (零散改点 · 同步标色 · 全篇对比 · 改点查重 · 改点入库 · 字数统计 · 分part合并 · 讲道稿排查神话 · 排版组登记改点)"
+            f"多语种整理工作台 {APP_VERSION}  (零散改点 · 同步标色 · 全篇对比 · 改点查重 · 改点入库 · 字数统计 · 分part合并 · 讲道稿排查神话 · 排版组登记改点 · 书籍改点更新)"
         )
 
         self.log_queue: queue.Queue = queue.Queue()
@@ -2496,6 +2536,17 @@ class ScatteredRevisionApp:
             if cb is not None:
                 cb.configure(values=vals)
             var.set(self._code_to_combo_display(cur_code))
+        for _p_attr, _m_name in (
+            ("hymn_rev_panel", "refresh_lang_combo"),
+            ("quality_panel", "_refresh_lang_combo"),
+            ("book_update_panel", "refresh_lang_combo"),
+        ):
+            _p_obj = getattr(self, _p_attr, None)
+            if _p_obj is not None and callable(getattr(_p_obj, _m_name, None)):
+                try:
+                    getattr(_p_obj, _m_name)()
+                except Exception:
+                    pass
         self._refresh_fav_summary()
 
     def _record_recent_lang_and_refresh(self, code: str, save: bool = True):
@@ -2775,14 +2826,28 @@ class ScatteredRevisionApp:
             "fel_enable_ai": self.fel_enable_ai_var.get(),
             "sm_enable_ai": self.sm_enable_ai_var.get(),
         }
-        for keep_key in ("ing_google_oauth_dpapi", "ing_col_mapping"):
+        for keep_key in (
+            "ing_google_oauth_dpapi",
+            "ing_col_mapping",
+            "hymn_ing_google_oauth_dpapi",
+            "hymn_ing_lang",
+        ):
             if keep_key in self.settings:
                 cfg[keep_key] = self.settings[keep_key]
-        if getattr(self, "ingest_panel", None) is not None:
-            try:
-                cfg.update(self.ingest_panel.export_settings_dict())
-            except Exception:
-                pass
+        for _panel_attr in (
+            "ingest_panel",
+            "hymn_rev_panel",
+            "hymn_ingest_panel",
+            "movie_panel",
+            "quality_panel",
+            "book_update_panel",
+        ):
+            _panel_obj = getattr(self, _panel_attr, None)
+            if _panel_obj is not None and callable(getattr(_panel_obj, "export_settings_dict", None)):
+                try:
+                    cfg.update(_panel_obj.export_settings_dict())
+                except Exception:
+                    pass
         self.settings = dict(cfg)
         try:
             with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
@@ -2914,6 +2979,13 @@ class ScatteredRevisionApp:
         self.nav_btn_fel = self._create_sidebar_tab(key="fel", title="分part稿整理/合并")
         self.nav_btn_sermon = self._create_sidebar_tab(key="sermon", title="讲道稿排查神话")
         self.nav_btn_typeset = self._create_sidebar_tab(key="typeset", title="排版组登记改点")
+        self.nav_btn_book_update = self._create_sidebar_tab(key="book_update", title="书籍改点更新")
+
+        self._create_sidebar_group_header("影视诗歌与质检", first=False)
+        self.nav_btn_hymn_rev = self._create_sidebar_tab(key="hymn_rev", title="诗歌改点")
+        self.nav_btn_hymn_ingest = self._create_sidebar_tab(key="hymn_ingest", title="诗歌改底稿")
+        self.nav_btn_movie_suite = self._create_sidebar_tab(key="movie_suite", title="电影排查与改编稿")
+        self.nav_btn_quality_suite = self._create_sidebar_tab(key="quality_suite", title="术语一致性与防卡顿")
 
         self._create_sidebar_group_header("全局配置", first=False)
         self.nav_btn_settings = self._create_sidebar_tab(key="settings", title="系统设置")
@@ -3024,6 +3096,11 @@ class ScatteredRevisionApp:
         self.tab_fel = ttk.Frame(self.content_area)
         self.tab_sermon = ttk.Frame(self.content_area)
         self.tab_typeset = ttk.Frame(self.content_area)
+        self.tab_book_update = ttk.Frame(self.content_area)
+        self.tab_hymn_rev = ttk.Frame(self.content_area)
+        self.tab_hymn_ingest = ttk.Frame(self.content_area)
+        self.tab_movie_suite = ttk.Frame(self.content_area)
+        self.tab_quality_suite = ttk.Frame(self.content_area)
         self.tab_settings = ttk.Frame(self.content_area)
 
         for tf in (
@@ -3036,6 +3113,11 @@ class ScatteredRevisionApp:
             self.tab_fel,
             self.tab_sermon,
             self.tab_typeset,
+            self.tab_book_update,
+            self.tab_hymn_rev,
+            self.tab_hymn_ingest,
+            self.tab_movie_suite,
+            self.tab_quality_suite,
             self.tab_settings,
         ):
             tf.grid(row=2, column=0, sticky=tk.NSEW)
@@ -3049,6 +3131,17 @@ class ScatteredRevisionApp:
         self._build_tab5_part_merge(self.tab_fel)
         self._build_tab7_sermon_checker(self.tab_sermon)
         self._build_tab8_typeset_registrar(self.tab_typeset)
+        self.book_update_panel = (
+            BookUpdateTabPanel(self, self.tab_book_update) if BookUpdateTabPanel is not None else None
+        )
+        self.hymn_rev_panel = HymnRevisionTabPanel(self, self.tab_hymn_rev) if HymnRevisionTabPanel is not None else None
+        self.hymn_ingest_panel = (
+            HymnBaseIngestTabPanel(self, self.tab_hymn_ingest) if HymnBaseIngestTabPanel is not None else None
+        )
+        self.movie_panel = MovieSuiteTabPanel(self, self.tab_movie_suite) if MovieSuiteTabPanel is not None else None
+        self.quality_panel = (
+            QualitySuiteTabPanel(self, self.tab_quality_suite) if QualitySuiteTabPanel is not None else None
+        )
         self._build_tab6_settings(self.tab_settings)
 
         self._switch_tab("main")
@@ -3242,6 +3335,21 @@ class ScatteredRevisionApp:
             self.ts_stage_var.set("状态：就绪（上次任务记录已自动清空，请拖入或选择「改前 / 改后」文件夹）")
             if getattr(self, "ts_log_text", None) is not None:
                 self._clear_log_widget(self.ts_log_text)
+        elif tab_key == "hymn_rev":
+            if getattr(self, "hymn_rev_panel", None) is not None:
+                self.hymn_rev_panel.reset_state()
+        elif tab_key == "hymn_ingest":
+            if getattr(self, "hymn_ingest_panel", None) is not None:
+                self.hymn_ingest_panel.reset_state()
+        elif tab_key == "movie_suite":
+            if getattr(self, "movie_panel", None) is not None:
+                self.movie_panel.reset_state()
+        elif tab_key == "quality_suite":
+            if getattr(self, "quality_panel", None) is not None:
+                self.quality_panel.reset_state()
+        elif tab_key == "book_update":
+            if getattr(self, "book_update_panel", None) is not None:
+                self.book_update_panel.reset_state()
 
     def _consume_tab_autoclear(self, tab_key: str) -> bool:
         """If `tab_key` completed a previous run, reset all its fields cleanly before accepting new inputs."""
@@ -3259,6 +3367,15 @@ class ScatteredRevisionApp:
                 self._reset_tab_state(key)
             if (prev_key == "ingest" or key == "ingest") and getattr(self, "ingest_panel", None) is not None:
                 self.ingest_panel.on_parent_tab_switched()
+            for _pk, _pa in (
+                ("hymn_rev", "hymn_rev_panel"),
+                ("hymn_ingest", "hymn_ingest_panel"),
+                ("movie_suite", "movie_panel"),
+                ("quality_suite", "quality_panel"),
+                ("book_update", "book_update_panel"),
+            ):
+                if (prev_key == _pk or key == _pk) and getattr(self, _pa, None) is not None:
+                    getattr(self, _pa).on_parent_tab_switched()
         self.active_tab_key = key
         self.active_section_title_var.set(self._SECTION_TITLES.get(key, "多语种整理工作台"))
         tab_map = {
@@ -3271,6 +3388,11 @@ class ScatteredRevisionApp:
             "fel": self.tab_fel,
             "sermon": self.tab_sermon,
             "typeset": self.tab_typeset,
+            "book_update": self.tab_book_update,
+            "hymn_rev": self.tab_hymn_rev,
+            "hymn_ingest": self.tab_hymn_ingest,
+            "movie_suite": self.tab_movie_suite,
+            "quality_suite": self.tab_quality_suite,
             "settings": self.tab_settings,
         }
         for k, frame in tab_map.items():
@@ -5500,6 +5622,19 @@ class ScatteredRevisionApp:
         self.dnd.register_target(self.nav_btn_fel, lambda ps: (self._switch_tab("fel"), self._fel_ingest_paths(ps)))
         self.dnd.register_target(self.nav_btn_sermon, lambda ps: (self._switch_tab("sermon"), self._handle_sermon_drop(ps)))
         self.dnd.register_target(self.nav_btn_typeset, lambda ps: (self._switch_tab("typeset"), self._handle_typeset_drop(ps)))
+        for _pk, _nb, _pa in (
+            ("book_update", self.nav_btn_book_update, getattr(self, "book_update_panel", None)),
+            ("hymn_rev", self.nav_btn_hymn_rev, getattr(self, "hymn_rev_panel", None)),
+            ("hymn_ingest", self.nav_btn_hymn_ingest, getattr(self, "hymn_ingest_panel", None)),
+            ("movie_suite", self.nav_btn_movie_suite, getattr(self, "movie_panel", None)),
+            ("quality_suite", self.nav_btn_quality_suite, getattr(self, "quality_panel", None)),
+        ):
+            if _pa is not None:
+                self.dnd.register_target(
+                    _nb,
+                    lambda ps, __pk=_pk, __pa=_pa: (self._switch_tab(__pk), __pa.handle_fallback_drop(ps)),
+                )
+                _pa.register_dnd_targets(self.dnd)
 
         # Tab 1 specific input rows
         for w in (self.lbl_input_docx, self.ent_input_docx):
@@ -5592,6 +5727,21 @@ class ScatteredRevisionApp:
             self._handle_sermon_drop(paths)
         elif self.active_tab_key == "typeset":
             self._handle_typeset_drop(paths)
+        elif self.active_tab_key == "book_update":
+            if getattr(self, "book_update_panel", None) is not None:
+                self.book_update_panel.handle_fallback_drop(paths)
+        elif self.active_tab_key == "hymn_rev":
+            if getattr(self, "hymn_rev_panel", None) is not None:
+                self.hymn_rev_panel.handle_fallback_drop(paths)
+        elif self.active_tab_key == "hymn_ingest":
+            if getattr(self, "hymn_ingest_panel", None) is not None:
+                self.hymn_ingest_panel.handle_fallback_drop(paths)
+        elif self.active_tab_key == "movie_suite":
+            if getattr(self, "movie_panel", None) is not None:
+                self.movie_panel.handle_fallback_drop(paths)
+        elif self.active_tab_key == "quality_suite":
+            if getattr(self, "quality_panel", None) is not None:
+                self.quality_panel.handle_fallback_drop(paths)
         elif self.active_tab_key == "settings":
             return
         else:
@@ -7771,7 +7921,18 @@ class ScatteredRevisionApp:
         self.log_text.delete("1.0", tk.END)
 
     def _on_clear_all_caches(self):
-        if self.is_running or (getattr(self, "ingest_panel", None) is not None and getattr(self.ingest_panel, "_running", False)):
+        _panel_running = any(
+            getattr(getattr(self, _pa, None), "_running", False)
+            for _pa in (
+                "ingest_panel",
+                "hymn_rev_panel",
+                "hymn_ingest_panel",
+                "movie_panel",
+                "quality_panel",
+                "book_update_panel",
+            )
+        )
+        if self.is_running or _panel_running:
             messagebox.showwarning("任务执行中", "当前正在后台处理文稿，请等待任务完成后再点击「清理缓存」。")
             return
 
@@ -7815,7 +7976,22 @@ class ScatteredRevisionApp:
             + len(self.wc_files)
             + len(self.sm_direct_files)
         )
-        for tk_reset in ("main", "recolor", "fa", "dd", "ingest", "wc", "fel", "sermon", "typeset"):
+        for tk_reset in (
+            "main",
+            "recolor",
+            "fa",
+            "dd",
+            "ingest",
+            "wc",
+            "fel",
+            "sermon",
+            "typeset",
+            "book_update",
+            "hymn_rev",
+            "hymn_ingest",
+            "movie_suite",
+            "quality_suite",
+        ):
             self._reset_tab_state(tk_reset)
         cleared_items.append(f"全部板块输入路径与文档列表 ({had_files} 份)")
 
@@ -9333,8 +9509,8 @@ def _run_frozen_self_test() -> int:
     from ai_client import format_friendly_api_error as _ai_friendly_err
     from ai_client import local_align_col3_spans
 
-    if RAW_APP_VERSION != "2.0.3":
-        raise RuntimeError(f"RAW_APP_VERSION expected '2.0.3', got {RAW_APP_VERSION!r}")
+    if RAW_APP_VERSION != "2.0.4":
+        raise RuntimeError(f"RAW_APP_VERSION expected '2.0.4', got {RAW_APP_VERSION!r}")
 
     is_frozen = bool(getattr(sys, "frozen", False))
     if is_frozen and hasattr(sys, "_MEIPASS"):
@@ -9503,7 +9679,7 @@ def _run_frozen_self_test() -> int:
             raise RuntimeError("pipeline.resolve_sc1_input_docx_list missing in self-test")
 
         upd_ver = str(getattr(_upd_test, "APP_VERSION", "")).lstrip("vV")
-        expected_vers = ("2.0.3",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0", "2.0.1", "2.0.2", "2.0.3")
+        expected_vers = ("2.0.4",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0", "2.0.1", "2.0.2", "2.0.3", "2.0.4")
         if upd_ver not in expected_vers:
             raise RuntimeError(f"updater.APP_VERSION mismatch: {getattr(_upd_test, 'APP_VERSION', None)!r}")
         if is_frozen or (base_d / "typeset_registrar.py").is_file():
@@ -9607,6 +9783,59 @@ def _run_frozen_self_test() -> int:
         raise RuntimeError(f"Fellowship citation self-test failed: {cit_s}")
     if find_post_quote_citation_spans("到现在《话在肉身显现》已经有七卷书了") != []:
         raise RuntimeError("Fellowship narrative exclusion self-test failed")
+
+    # Verify New Workflows & Quality Suite (Modules 6-9 + Consistency & Anti-Lag)
+    if is_frozen or (base_d / "hymn_revision_processor.py").is_file():
+        import hymn_revision_processor as _hrp_test
+        import hymn_rev_tab_ui as _hrv_ui_test
+        import hymn_base_ingester as _hbi_test
+        import hymn_ingest_tab_ui as _hbi_ui_test
+        import movie_script_processor as _msp_test
+        import movie_tab_ui as _msp_ui_test
+        import consistency_checker as _cc_test
+        import docx_perf_optimizer as _dpo_test
+        import quality_tab_ui as _q_ui_test
+
+        if not callable(getattr(_hrp_test, "run_hymn_revision_pipeline", None)):
+            raise RuntimeError("hymn_revision_processor.run_hymn_revision_pipeline missing in self-test")
+        if getattr(_hrv_ui_test, "HymnRevisionTabPanel", None) is None:
+            raise RuntimeError("hymn_rev_tab_ui.HymnRevisionTabPanel missing in self-test")
+        if not callable(getattr(_hbi_test, "run_hymn_base_ingestion_pipeline", None)):
+            raise RuntimeError("hymn_base_ingester.run_hymn_base_ingestion_pipeline missing in self-test")
+        if getattr(_hbi_ui_test, "HymnBaseIngestTabPanel", None) is None:
+            raise RuntimeError("hymn_ingest_tab_ui.HymnBaseIngestTabPanel missing in self-test")
+        for _m_fn in (
+            "t2s",
+            "run_movie_god_words_pipeline",
+            "run_movie_bible_pipeline",
+            "run_adapted_script_diff_pipeline",
+            "run_audio_substantive_diff_pipeline",
+        ):
+            if not callable(getattr(_msp_test, _m_fn, None)):
+                raise RuntimeError(f"movie_script_processor.{_m_fn} missing in self-test")
+        if getattr(_msp_ui_test, "MovieSuiteTabPanel", None) is None:
+            raise RuntimeError("movie_tab_ui.MovieSuiteTabPanel missing in self-test")
+        if not callable(getattr(_cc_test, "run_consistency_check", None)):
+            raise RuntimeError("consistency_checker.run_consistency_check missing in self-test")
+        if not callable(getattr(_dpo_test, "optimize_docx_performance", None)):
+            raise RuntimeError("docx_perf_optimizer.optimize_docx_performance missing in self-test")
+        if getattr(_q_ui_test, "QualitySuiteTabPanel", None) is None:
+            raise RuntimeError("quality_tab_ui.QualitySuiteTabPanel missing in self-test")
+
+    if is_frozen or (base_d / "book_updater.py").is_file():
+        import book_updater as _bu_test
+        import book_update_tab_ui as _bu_ui_test
+
+        for _bu_fn in (
+            "inspect_baseline_table_groups",
+            "smart_detect_book_update_inputs",
+            "run_book_update_pipeline",
+        ):
+            if not callable(getattr(_bu_test, _bu_fn, None)):
+                raise RuntimeError(f"book_updater.{_bu_fn} missing in self-test")
+        if getattr(_bu_ui_test, "BookUpdateTabPanel", None) is None:
+            raise RuntimeError("book_update_tab_ui.BookUpdateTabPanel missing in self-test")
+
     return 0
 
 
