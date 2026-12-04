@@ -164,6 +164,33 @@ _PRONOUN_LOW_SET = frozenset({
     "he", "she", "it", "they", "him", "her", "them", "his", "its", "their",
     "il", "elle", "ils", "elles", "lui", "leur", "el", "él", "ella", "ellos", "ellas", "ele", "ela", "eles", "elas",
     "er", "sie", "es", "ihm", "ihr",
+    # Hungarian pronouns
+    "ő", "ők", "őket", "neki", "nekik", "vele", "velük", "róla", "róluk", "tőle", "tőlük", "benne", "bennük", "az", "ez", "ehhez", "ahhoz", "ennek", "annak",
+})
+
+# Multilingual discourse connectors / transitional adverbs (both sentence-initial and Wackernagel 2nd-5th position)
+_MULTILINGUAL_CONNECTOR_WORDS = frozenset({
+    # Hungarian (frequently placed at 2nd-4th word position inside the clause!)
+    "tehát", "ezért", "például", "azonban", "viszont", "ugyanis", "továbbá", "egyébként", "valójában",
+    "nos", "így", "hát", "sőt", "másodszor", "először", "végül", "vagyis", "mindazonáltal",
+    "természetesen", "általában", "ráadásul", "eközben", "ugyanakkor", "hiszen", "pedig", "is",
+    # Bulgarian / Russian / Ukrainian
+    "всъщност", "затова", "следователно", "обаче", "например", "освен", "това", "и", "така", "прочее",
+    "наистина", "разбира", "се", "първо", "второ", "накрая", "при", "все", "но", "а",
+    "итак", "поэтому", "однако", "кроме", "того", "действительно", "во-первых", "во-вторых", "наконец",
+    "отже", "тому", "проте", "наприклад", "насправді", "крім",
+    # English
+    "so", "therefore", "thus", "hence", "however", "moreover", "furthermore", "for", "example", "instance",
+    "in", "fact", "actually", "besides", "additionally", "secondly", "firstly", "finally", "that", "is", "to", "say",
+    "meanwhile", "nevertheless", "nonetheless", "indeed", "of", "course", "certainly", "consequently", "but", "and",
+    # Spanish / Portuguese / French / German / Italian / Polish / Romanian
+    "entonces", "por", "lo", "tanto", "sin", "embargo", "ejemplo", "además", "de", "hecho", "así", "pues", "pero",
+    "portanto", "contudo", "porém", "além", "disso", "fato", "assim", "pois", "mas",
+    "donc", "cependant", "toutefois", "par", "exemple", "en", "fait", "plus", "ainsi", "or", "mais",
+    "also", "daher", "deshalb", "jedoch", "aber", "zum", "beispiel", "außerdem", "tatsächlich", "denn", "folglich",
+    "quindi", "pertanto", "tuttavia", "per", "esempio", "inoltre", "infatti", "dunque", "ma",
+    "dlatego", "więc", "zatem", "jednak", "na", "przykład", "ponadto", "otóż",
+    "deci", "prin", "urmare", "totuși", "exemplu", "fapt", "în", "plus",
 })
 
 
@@ -180,12 +207,23 @@ class FootnoteAtom:
 
 
 @dataclass
+class TemplateSegmentHint:
+    """Optional 1-to-1 bilingual reference hint from《五大项英文模板+批注改点.xlsx》."""
+    zh_seg: str = ""
+    en_seg: str = ""
+    remarks: str = ""
+    cite_zh: str = ""
+    cite_en: str = ""
+
+
+@dataclass
 class RichSegment:
     """One contiguous quote segment inside a `<w:p>` (split by inline `[…]` if present)."""
     seg_idx_in_para: int
     clean_text: str
     char_rprs: List[Optional[ET.Element]]
     footnotes: List[FootnoteAtom] = field(default_factory=list)
+    tmpl_hint: Optional[TemplateSegmentHint] = None
 
 
 @dataclass
@@ -199,6 +237,7 @@ class BookParagraphQuote:
     base_rpr: Optional[ET.Element]
     segments: List[RichSegment]
     separators: List[Tuple[str, Optional[ET.Element]]]  # literal ` […] ` separators between segments
+    citation_para_idx: int = -1
 
 
 @dataclass
@@ -548,6 +587,242 @@ def inspect_baseline_table_groups(table_path: Union[str, Path]) -> List[Dict[str
     return _detect_groups_from_rows(rows)
 
 
+def is_bilingual_template_table(table_path: Union[str, Path]) -> bool:
+    """
+    Return True if `table_path` is a Chinese-English excerpt/annotation reference template
+    (such as `五大项英文模板+批注改点.xlsx` with `底稿中文` / `底稿英文` headers or `末世全能神的话语` + `——《` rows).
+    """
+    try:
+        rows = _read_table_rows_any(table_path)
+    except Exception:
+        return False
+    if not rows:
+        return False
+    r0_join = " | ".join(str(c).strip() for c in rows[0][:8])
+    if "底稿中文" in r0_join or "底稿英文" in r0_join or ("标题类别" in r0_join and "备注" in r0_join):
+        return True
+    # Structural probe on first 80 rows
+    has_banner = False
+    has_zh_cite = False
+    for r in rows[:80]:
+        b = str(r[1]).strip() if len(r) > 1 else str(r[0]).strip()
+        if b == "末世全能神的话语":
+            has_banner = True
+        if b.startswith("——《") or b.startswith("——"):
+            has_zh_cite = True
+    return has_banner and has_zh_cite
+
+
+def _extract_vol_num_hint(cite_text: str) -> int:
+    """Extract canonical volume number `1..7` (or `0` for fellowship/other) from any language citation string."""
+    s = (cite_text or "").strip()
+    m_zh = re.search(r"卷([一二三四五六七1-7])", s)
+    if m_zh:
+        mp = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7}
+        ch = m_zh.group(1)
+        return mp.get(ch, int(ch) if ch.isdigit() else 0)
+    m_ar = re.search(r"(?:Vol\.?|Т\.?|Tom\.?|Band|Tome|Volumen)\s*([1-7])\b", s, re.IGNORECASE)
+    if m_ar:
+        return int(m_ar.group(1))
+    m_rom = re.search(r"\b(VII|VI|IV|V|III|II|I)\.?\s*(?:kötet|tom|vol|부분|권)?\b", s)
+    if m_rom:
+        rmp = {"I": 1, "II": 2, "III": 3, "IV": 4, "V": 5, "VI": 6, "VII": 7}
+        return rmp.get(m_rom.group(1), 0)
+    return 0
+
+
+def _load_bilingual_template_blocks(template_path: Union[str, Path]) -> Dict[int, List[Dict[str, Any]]]:
+    """
+    Parse《五大项英文模板+批注改点.xlsx》into `{section_idx(1..5): [block_dict, ...]}` where each block
+    represents one citation unit under `末世全能神的话语` (`zh_paras`, `en_paras`, `remarks`, `cite_zh`, `cite_en`, `vol`).
+    """
+    rows = _read_table_rows_any(template_path)
+    sec_blocks: Dict[int, List[Dict[str, Any]]] = {1: [], 2: [], 3: [], 4: [], 5: []}
+    if not rows:
+        return sec_blocks
+
+    # Determine zh_col and en_col from header row
+    zh_col, en_col, rem_cols = 1, 2, [3, 4]
+    r0 = [str(x).strip() for x in rows[0]]
+    for idx_c, cell_h in enumerate(r0):
+        if "底稿中文" in cell_h:
+            zh_col = idx_c
+        elif "底稿英文" in cell_h:
+            en_col = idx_c
+    rem_cols = [c_i for c_i in (zh_col + 2, zh_col + 3) if c_i < 12]
+
+    sec = 0
+    in_god = False
+    cur_zh: List[str] = []
+    cur_en: List[str] = []
+    cur_rem: List[str] = []
+    sec_map = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5}
+
+    for r in rows[1:]:
+        b = str(r[zh_col]).strip() if zh_col < len(r) else ""
+        c = str(r[en_col]).strip() if en_col < len(r) else ""
+        m_sec = re.match(r"^([一二三四五])\u3000", b)
+        if m_sec:
+            sec = sec_map[m_sec.group(1)]
+            in_god = False
+            cur_zh, cur_en, cur_rem = [], [], []
+            continue
+        if not sec:
+            continue
+        if b == "末世全能神的话语":
+            in_god = True
+            cur_zh, cur_en, cur_rem = [], [], []
+            continue
+        if in_god:
+            if (
+                b.startswith("相关")
+                or b in ("圣经中的话", "圣经中神的话")
+                or re.match(r"^\d+\u3000", b)
+                or re.match(r"^（\d+）", b)
+            ):
+                in_god = False
+                cur_zh, cur_en, cur_rem = [], [], []
+                continue
+        if not in_god:
+            continue
+
+        if b.startswith(("——", "—")) or c.startswith(("—", "——")):
+            sec_blocks[sec].append({
+                "cite_zh": b,
+                "cite_en": c,
+                "vol": _extract_vol_num_hint(b or c),
+                "zh_paras": list(cur_zh),
+                "en_paras": list(cur_en),
+                "remarks": "\n".join(x for x in cur_rem if x),
+            })
+            cur_zh, cur_en, cur_rem = [], [], []
+        elif b and not b.startswith(("注：", "註：")) and not re.match(r"^[①②③④⑤⑥⑦⑧⑨⑩ⓐⓑⓒ]", b):
+            if b not in ("……", "…", "[…]", "[...]"):
+                cur_zh.append(b)
+                cur_en.append(c)
+                r_notes = [str(r[rc]).strip() for rc in rem_cols if rc < len(r) and str(r[rc]).strip()]
+                if r_notes:
+                    cur_rem.append(" | ".join(r_notes))
+
+    return sec_blocks
+
+
+def _infer_book_section_index(book_name: str, cite_block_count: int, sec_blocks: Dict[int, List[Dict[str, Any]]]) -> int:
+    """Infer major section `1..5` for a book file from filename prefix or citation block count."""
+    bn = book_name.strip()
+    m_num = re.match(r"^0*([1-5])(?:\D|$)", bn)
+    if m_num:
+        return int(m_num.group(1))
+    for ch, idx_s in (("一", 1), ("二", 2), ("三", 3), ("四", 4), ("五", 5)):
+        if re.search(rf"(?:^|[\s_\-]){ch}(?:[\s_\-\u3000]|$)", bn):
+            return idx_s
+    # Fallback: closest citation block count
+    best_sec, best_diff = 0, 999999
+    for s_i, blks in sec_blocks.items():
+        if blks and abs(len(blks) - cite_block_count) < best_diff:
+            best_diff = abs(len(blks) - cite_block_count)
+            best_sec = s_i
+    return best_sec if best_diff <= 15 else 0
+
+
+def _attach_template_hints_to_books(
+    parsed_books: Sequence[Tuple[Path, Dict[str, bytes], ET.Element, List[BookParagraphQuote], Dict[int, str]]],
+    sec_blocks: Dict[int, List[Dict[str, Any]]],
+    log_fn: Optional[Callable[[str], None]] = None,
+) -> int:
+    """
+    Align each book's citation blocks 1-to-1 against `sec_blocks` (using direct index when counts match
+    or volume-number `SequenceMatcher` when counts differ slightly) and attach `TemplateSegmentHint` to segments.
+    Returns total segments enriched with template hints.
+    """
+    enriched = 0
+    zh_ellipsis_re = re.compile(r"(?:\s*\[\s*(?:…|\.{3,})\s*\]\s*|\s*……+\s*)")
+
+    for bf, _members, _root, q_paras, _fn_notes in parsed_books:
+        if not q_paras:
+            continue
+        # Group q_paras by `citation_para_idx` preserving document order
+        book_blocks: List[List[BookParagraphQuote]] = []
+        cur_c_idx = -999
+        for qp in q_paras:
+            if not book_blocks or qp.citation_para_idx != cur_c_idx:
+                book_blocks.append([qp])
+                cur_c_idx = qp.citation_para_idx
+            else:
+                book_blocks[-1].append(qp)
+
+        sec_i = _infer_book_section_index(bf.name, len(book_blocks), sec_blocks)
+        tmpl_list = sec_blocks.get(sec_i) or []
+        if not tmpl_list:
+            continue
+
+        pairings: List[Tuple[int, int]] = []
+        if len(book_blocks) == len(tmpl_list):
+            pairings = [(k, k) for k in range(len(book_blocks))]
+        else:
+            b_vols = [_extract_vol_num_hint(blk[0].citation_text) for blk in book_blocks]
+            t_vols = [int(tb.get("vol", 0)) for tb in tmpl_list]
+            sm = difflib.SequenceMatcher(None, b_vols, t_vols, autojunk=False)
+            for tag, i1, i2, j1, j2 in sm.get_opcodes():
+                if tag == "equal":
+                    for off in range(i2 - i1):
+                        pairings.append((i1 + off, j1 + off))
+                elif tag == "replace" and (i2 - i1) == (j2 - j1):
+                    for off in range(i2 - i1):
+                        pairings.append((i1 + off, j1 + off))
+
+        for b_bi, t_bi in pairings:
+            b_qps = book_blocks[b_bi]
+            tb = tmpl_list[t_bi]
+            zh_ps: List[str] = tb.get("zh_paras") or []
+            en_ps: List[str] = tb.get("en_paras") or []
+            rem_str = str(tb.get("remarks") or "")
+            cite_zh = str(tb.get("cite_zh") or "")
+            cite_en = str(tb.get("cite_en") or "")
+
+            # Flatten non-empty segments in `b_qps` and split template `zh_ps` / `en_ps` on inline ellipsis if counts match
+            non_empty_segs = [s for qp in b_qps for s in qp.segments if s.clean_text.strip()]
+            zh_flat: List[str] = []
+            en_flat: List[str] = []
+            for zp, ep in zip(zh_ps, en_ps + [""] * max(0, len(zh_ps) - len(en_ps))):
+                z_parts = [x.strip() for x in zh_ellipsis_re.split(zp) if x.strip()]
+                e_parts = [x.strip() for x in _INLINE_ELLIPSIS_SPLIT_RE.split(ep) if x.strip() and not _INLINE_ELLIPSIS_SPLIT_RE.fullmatch(x)]
+                zh_flat.extend(z_parts if z_parts else [zp])
+                if len(e_parts) == len(z_parts):
+                    en_flat.extend(e_parts)
+                else:
+                    en_flat.extend([ep] * max(1, len(z_parts)))
+
+            if len(non_empty_segs) == len(zh_flat):
+                for s_obj, zs, es in zip(non_empty_segs, zh_flat, en_flat):
+                    s_obj.tmpl_hint = TemplateSegmentHint(
+                        zh_seg=zs, en_seg=es, remarks=rem_str, cite_zh=cite_zh, cite_en=cite_en
+                    )
+                    enriched += 1
+            elif len(b_qps) == len(zh_ps):
+                for qp_obj, zp, ep in zip(b_qps, zh_ps, en_ps + [""] * max(0, len(zh_ps) - len(en_ps))):
+                    for s_obj in qp_obj.segments:
+                        if s_obj.clean_text.strip():
+                            s_obj.tmpl_hint = TemplateSegmentHint(
+                                zh_seg=zp, en_seg=ep, remarks=rem_str, cite_zh=cite_zh, cite_en=cite_en
+                            )
+                            enriched += 1
+            elif zh_ps:
+                joined_z = "\n".join(zh_ps)
+                joined_e = "\n".join(en_ps)
+                for s_obj in non_empty_segs:
+                    s_obj.tmpl_hint = TemplateSegmentHint(
+                        zh_seg=joined_z, en_seg=joined_e, remarks=rem_str, cite_zh=cite_zh, cite_en=cite_en
+                    )
+                    enriched += 1
+
+        if log_fn:
+            log_fn(
+                f"  📐 中英摘编模板对齐 [{bf.name}] -> 第 {sec_i} 部分：配对出处块 {len(pairings)}/{len(book_blocks)} 组"
+            )
+    return enriched
+
+
 # ---------------------------------------------------------------------------
 # Smart Input Auto-Detection (`smart_detect_book_update_inputs`)
 # ---------------------------------------------------------------------------
@@ -629,7 +904,7 @@ def _infer_lang_from_texts_and_paths(hint_strings: Sequence[str], sample_docx: O
 
 def smart_detect_book_update_inputs(dropped_paths: Sequence[Union[str, Path]]) -> Dict[str, Any]:
     """
-    Auto-detect `book_dir`, `book_files`, `corpus_dir`, `baseline_file`, and `lang_hint`
+    Auto-detect `book_dir`, `book_files`, `corpus_dir`, `baseline_file`, `template_file`, and `lang_hint`
     from dropped umbrella folder(s) or individual folders/files.
     """
     result: Dict[str, Any] = {
@@ -637,6 +912,7 @@ def smart_detect_book_update_inputs(dropped_paths: Sequence[Union[str, Path]]) -
         "book_files": [],
         "corpus_dir": "",
         "baseline_file": "",
+        "template_file": "",
         "lang_hint": "",
     }
     if not dropped_paths:
@@ -652,7 +928,10 @@ def smart_detect_book_update_inputs(dropped_paths: Sequence[Union[str, Path]]) -
     # If a single umbrella folder (like `书籍更新`) is dropped, inspect both it and its immediate children
     if len(resolved_inputs) == 1 and resolved_inputs[0].is_dir():
         top = resolved_inputs[0]
-        direct_docxs = sorted(x for x in top.glob("*.docx") if not x.name.startswith(("~$", ".")))
+        direct_docxs = sorted(
+            x for x in top.glob("*.docx")
+            if not x.name.startswith(("~$", ".")) and "问题反馈" not in x.name
+        )
         sub_dirs = sorted(
             x for x in top.iterdir()
             if x.is_dir() and not x.name.startswith(".") and not any(k in x.name for k in _SKIP_DIR_KEYWORDS)
@@ -684,29 +963,46 @@ def smart_detect_book_update_inputs(dropped_paths: Sequence[Union[str, Path]]) -
             elif rp.is_file() and not rp.name.startswith("~$"):
                 cand_files.append(rp)
 
-    # 1. Detect baseline `.csv` / `.xlsx`
+    # 1. Separate bilingual template `.xlsx` vs trilingual baseline `.csv` / `.xlsx`
     baseline_candidates: List[Tuple[int, Path]] = []
+    template_candidates: List[Tuple[int, Path]] = []
     for cf in cand_files:
         if cf.suffix.lower() in (".csv", ".xlsx") and not cf.name.startswith(_SKIP_XLSX_PREFIXES):
+            if is_bilingual_template_table(cf):
+                t_score = 20 + (10 if "模板" in cf.name else 0)
+                template_candidates.append((t_score, cf))
+                continue
             score = 0
             if any(k in cf.name for k in ("神话段落", "检查", "底表")):
                 score += 10
             if "最新快照" in cf.name:
                 score += 3
+            has_valid_grps = False
             try:
                 grps = inspect_baseline_table_groups(cf)
                 if grps:
                     score += 20
+                    has_valid_grps = True
             except Exception:
                 pass
-            baseline_candidates.append((score, cf))
+            if has_valid_grps:
+                baseline_candidates.append((score, cf))
     if baseline_candidates:
         baseline_candidates.sort(key=lambda x: (x[0], x[1].stat().st_mtime), reverse=True)
         result["baseline_file"] = str(baseline_candidates[0][1])
+    if template_candidates:
+        template_candidates.sort(key=lambda x: (x[0], x[1].stat().st_mtime), reverse=True)
+        result["template_file"] = str(template_candidates[0][1])
 
     # 2. Classify candidate directories into `book_dir` vs `corpus_dir`
+    book_dir_candidates: List[Tuple[int, Path]] = []
     for d in cand_dirs:
-        direct_docxs = sorted(x for x in d.glob("*.docx") if not x.name.startswith(("~$", ".")))
+        if any(k in d.name for k in ("软件更新", "人工更新", "更新后单语稿", "黄底审阅")):
+            continue
+        direct_docxs = sorted(
+            x for x in d.glob("*.docx")
+            if not x.name.startswith(("~$", ".")) and "问题反馈" not in x.name
+        )
         sample_list = direct_docxs[:3]
         if not sample_list:
             sub_docxs = [
@@ -722,8 +1018,11 @@ def smart_detect_book_update_inputs(dropped_paths: Sequence[Union[str, Path]]) -
             if not result["corpus_dir"]:
                 result["corpus_dir"] = str(d)
         elif "book" in kinds:
-            if not result["book_dir"]:
-                result["book_dir"] = str(d)
+            b_score = 10 if any(k in d.name for k in ("单语稿", "旧稿", "待更新")) else 0
+            book_dir_candidates.append((b_score, d))
+    if book_dir_candidates and not result["book_dir"]:
+        book_dir_candidates.sort(key=lambda x: x[0], reverse=True)
+        result["book_dir"] = str(book_dir_candidates[0][1])
 
     # 3. Classify individual `.docx` files if dropped
     dropped_book_files: List[str] = []
@@ -938,6 +1237,8 @@ def _parse_paragraph_rich_segments(
             if loc == "r":
                 if in_del:
                     continue
+                if ch.find(f"{W}commentReference") is not None:
+                    continue
                 is_fn, fn_txt = _is_footnote_run(ch)
                 if is_fn:
                     fn_atoms.append(FootnoteAtom(
@@ -1144,6 +1445,7 @@ def _extract_book_quotes(
                 base_rpr=base_rpr,
                 segments=segs,
                 separators=seps,
+                citation_para_idx=i,
             ))
 
     return members, doc_root, quote_paras, footnote_notes_map
@@ -1545,18 +1847,82 @@ def _tokenize_rich_segment(seg: RichSegment, fallback_rpr: Optional[ET.Element])
     return tokens
 
 
+def _strip_cjk_punct_ws(s: str) -> str:
+    return re.sub(r"[\s\u3000“”\"'‘’《》〈〉（）()\[\]【】—–\-….,!?;:，。！？；：]+", "", s or "")
+
+
+def _compute_template_boundary_flags(
+    tmpl_hint: Optional[TemplateSegmentHint],
+    corpus_row: Optional[CorpusRow],
+) -> Dict[str, bool]:
+    """
+    Compare `tmpl_hint.zh_seg` (or `en_seg`) against `corpus_row.zh` (or `en`) to determine:
+      - `starts_at_para_start`: excerpt begins right at the start of the full corpus paragraph
+      - `ends_at_para_end`: excerpt ends right at the end of the full corpus paragraph
+      - `cut_after_colon`: excerpt starts immediately after a colon `：` / `:` in the corpus paragraph
+      - `s1_editorial_rewrite`: Sentence 1 of `zh_seg` / `en_seg` modified words/subject vs `corpus_row`
+    """
+    flags = {
+        "starts_at_para_start": False,
+        "ends_at_para_end": False,
+        "cut_after_colon": False,
+        "s1_editorial_rewrite": False,
+    }
+    if tmpl_hint is None or corpus_row is None:
+        return flags
+
+    zh_seg = (tmpl_hint.zh_seg or "").strip()
+    full_zh = (corpus_row.zh or "").strip()
+    rem = (tmpl_hint.remarks or "").strip()
+
+    if zh_seg and full_zh:
+        zs_c = _strip_cjk_punct_ws(zh_seg)
+        fz_c = _strip_cjk_punct_ws(full_zh)
+        if len(zs_c) >= 8 and len(fz_c) >= 8:
+            probe_head = zs_c[:min(14, len(zs_c))]
+            probe_tail = zs_c[-min(14, len(zs_c)):]
+            if fz_c.startswith(probe_head):
+                flags["starts_at_para_start"] = True
+            if fz_c.endswith(probe_tail):
+                flags["ends_at_para_end"] = True
+
+            # Check if `zh_seg` starts right after a colon in `full_zh`
+            raw_head = re.sub(r"^[\s“\"'‘]+", "", zh_seg)[:10]
+            if raw_head and raw_head in full_zh:
+                pos_h = full_zh.find(raw_head)
+                prefix_raw = full_zh[:pos_h].rstrip(' “"\'‘\t')
+                if prefix_raw.endswith(("：", ":")):
+                    flags["cut_after_colon"] = True
+
+            # Check if Sentence 1 in `zh_seg` was editorially rewritten (not a verbatim substring of `full_zh`)
+            m_s1 = re.search(r"[。！？!?]", zh_seg)
+            zh_s1 = zh_seg[:m_s1.start()] if m_s1 else zh_seg
+            zs1_c = _strip_cjk_punct_ws(zh_s1)
+            if len(zs1_c) >= 6 and zs1_c not in fz_c:
+                flags["s1_editorial_rewrite"] = True
+
+    if any(k in rem for k in ("主语", "Original", "Excerpt", "修改")):
+        flags["s1_editorial_rewrite"] = True
+    return flags
+
+
 def _locate_excerpt_slice_in_tokens(
     para_tokens: Sequence[MergeToken],
     book_tokens: Sequence[MergeToken],
+    tmpl_hint: Optional[TemplateSegmentHint] = None,
+    corpus_row: Optional[CorpusRow] = None,
 ) -> Tuple[int, int]:
     """
     Locate `[s_start, s_end)` in `para_tokens` corresponding to `book_tokens`
-    using case-insensitive token matching (`autojunk=False`).
+    using dominant-cluster matching (`autojunk=False`), local edge re-alignment,
+    optional bilingual template boundary locks, and sentence/colon boundary snapping.
     """
     if not para_tokens or not book_tokens:
         return 0, len(para_tokens)
     if len(book_tokens) >= len(para_tokens) and [t.low for t in para_tokens] == [t.low for t in book_tokens]:
         return 0, len(para_tokens)
+
+    t_flags = _compute_template_boundary_flags(tmpl_hint, corpus_row)
 
     p_low = [t.low for t in para_tokens]
     b_low = [t.low for t in book_tokens]
@@ -1565,45 +1931,156 @@ def _locate_excerpt_slice_in_tokens(
     if not mblocks:
         return 0, len(para_tokens)
 
-    # Guard against tiny 1-token accidental noise blocks at far ends (e.g. a lone ',' or 'и' 500 words away!)
-    if len(mblocks) >= 2:
-        while len(mblocks) >= 2 and mblocks[0].size <= 1 and (mblocks[1].a - mblocks[0].a) > (mblocks[1].b - mblocks[0].b) + 8:
-            mblocks.pop(0)
-        while len(mblocks) >= 2 and mblocks[-1].size <= 1 and (mblocks[-1].a - (mblocks[-2].a + mblocks[-2].size)) > (mblocks[-1].b - (mblocks[-2].b + mblocks[-2].size)) + 8:
-            mblocks.pop()
+    # 1. Dominant-cluster pruning: eliminate distant outlier matches (e.g. 2-3 words from a rewritten S1
+    #    accidentally matching 300 words earlier in `para_tokens`, or 2 words matching 3 sentences after the end!)
+    clusters: List[List[difflib.Match]] = [[mblocks[0]]]
+    for mb in mblocks[1:]:
+        prev = clusters[-1][-1]
+        gap_a = mb.a - (prev.a + prev.size)
+        gap_b = mb.b - (prev.b + prev.size)
+        # Allow wider gap only if both `a` and `b` had a similarly sized retranslated sentence
+        max_allowed_gap_a = max(24, gap_b * 2 + 18)
+        if gap_a <= max_allowed_gap_a:
+            clusters[-1].append(mb)
+        else:
+            clusters.append([mb])
 
-    first_mb = mblocks[0]
-    if first_mb.b == 0:
-        s0 = first_mb.a
-    else:
-        # Walk back at most `first_mb.b` tokens, stopping right after sentence-ending punctuation
-        s0 = max(0, first_mb.a - first_mb.b)
-        for k in range(first_mb.a - 1, s0 - 1, -1):
-            if para_tokens[k].core in (".", "!", "?", "。", "！", "？", ";", "…"):
-                s0 = k + 1
-                break
+    dom_cluster = max(clusters, key=lambda cl: sum(x.size for x in cl))
+    # Still trim 1-token punctuation/article noise at exact cluster tips if stretched far
+    while len(dom_cluster) >= 2 and dom_cluster[0].size <= 1 and (dom_cluster[1].a - dom_cluster[0].a) > (dom_cluster[1].b - dom_cluster[0].b) + 6:
+        dom_cluster.pop(0)
+    while len(dom_cluster) >= 2 and dom_cluster[-1].size <= 1 and (dom_cluster[-1].a - (dom_cluster[-2].a + dom_cluster[-2].size)) > (dom_cluster[-1].b - (dom_cluster[-2].b + dom_cluster[-2].size)) + 6:
+        dom_cluster.pop()
 
-    last_mb = mblocks[-1]
+    first_mb = dom_cluster[0]
+    last_mb = dom_cluster[-1]
+
+    # 2. Local left-edge window re-alignment: if `book_tokens[0]` was e.g. `'Amikor'` before omitted `'tehát'`,
+    #    global `SequenceMatcher` may have matched `'amikor'` 200 words earlier (pruned above)! Re-align locally!
+    if first_mb.b > 0 and first_mb.a > 0:
+        win_start = max(0, first_mb.a - first_mb.b - 10)
+        local_sm = difflib.SequenceMatcher(
+            None,
+            p_low[win_start:first_mb.a],
+            b_low[0:first_mb.b],
+            autojunk=False,
+        )
+        local_mbs = [
+            difflib.Match(win_start + m.a, m.b, m.size)
+            for m in local_sm.get_matching_blocks()
+            if m.size > 0 and (first_mb.a - (win_start + m.a + m.size)) <= (first_mb.b - (m.b + m.size)) + 5
+        ]
+        if local_mbs:
+            first_mb = local_mbs[0]
+
+    # Local right-edge window re-alignment
     end_a = last_mb.a + last_mb.size
     end_b = last_mb.b + last_mb.size
     rem_b = len(book_tokens) - end_b
-    if rem_b == 0:
+    if rem_b > 0 and end_a < len(para_tokens):
+        win_end = min(len(para_tokens), end_a + rem_b + 10)
+        local_r_sm = difflib.SequenceMatcher(
+            None,
+            p_low[end_a:win_end],
+            b_low[end_b:],
+            autojunk=False,
+        )
+        local_r_mbs = [
+            difflib.Match(end_a + m.a, end_b + m.b, m.size)
+            for m in local_r_sm.get_matching_blocks()
+            if m.size > 0 and m.a <= m.b + 6
+        ]
+        if local_r_mbs:
+            last_mb = local_r_mbs[-1]
+            end_a = last_mb.a + last_mb.size
+            end_b = last_mb.b + last_mb.size
+            rem_b = len(book_tokens) - end_b
+
+    # 3. Determine left boundary `s0` (snap cleanly to paragraph start, sentence boundary, or colon `:`!)
+    if t_flags["starts_at_para_start"]:
+        s0 = 0
+    elif first_mb.b == 0:
+        s0 = first_mb.a
+        # Include immediately preceding opening quote if book didn't have it or corpus wraps sentence in quotes
+    else:
+        # Count how many full sentence-ending `.?!` marks precede `first_mb.b` in `book_tokens`
+        # (e.g. `B02 P222` where Sentence 1 was completely retranslated so `first_mb` lands on Sentence 2!)
+        skip_sent_ends = sum(
+            1 for t in book_tokens[:first_mb.b] if t.core in (".", "!", "?", "。", "！", "？")
+        )
+        max_back = max(0, first_mb.a - max(first_mb.b * 3, 32))
+        s0 = max_back
+        found_sent_break = False
+        for k in range(first_mb.a - 1, max_back - 1, -1):
+            ck = para_tokens[k].core
+            if ck in (".", "!", "?", "。", "！", "？", "…"):
+                if skip_sent_ends > 0:
+                    skip_sent_ends -= 1
+                    continue
+                cand_s0 = k + 1
+                while cand_s0 < first_mb.a and para_tokens[cand_s0].core in ('”', '"', "»", "'", "’", ")", "）"):
+                    cand_s0 += 1
+                s0 = cand_s0
+                found_sent_break = True
+                break
+            if ck in (";", "；") and skip_sent_ends == 0 and not t_flags["cut_after_colon"]:
+                s0 = k + 1
+                found_sent_break = True
+                break
+            if ck in (":", "：") and skip_sent_ends == 0:
+                if t_flags["cut_after_colon"] or (
+                    k >= first_mb.a - int(first_mb.b * 1.6) - 8
+                    and any(ch.isupper() for ch in book_tokens[0].core[:2])
+                ):
+                    s0 = k + 1
+                    found_sent_break = True
+                    break
+        if not found_sent_break and max_back == 0:
+            s0 = 0
+
+    # 4. Determine right boundary `s1` (STOP immediately at sentence end instead of spilling into next sentences!)
+    if t_flags["ends_at_para_end"]:
+        s1 = len(para_tokens)
+    elif rem_b == 0:
         s1 = end_a
-    elif rem_b == 1 and not book_tokens[-1].core.isalnum():
-        # Book excerpt ended with custom punctuation (e.g. `.` or `…` replacing `,` / `;` / `)`)
-        if end_a < len(para_tokens) and not para_tokens[end_a].core.isalnum():
+    elif rem_b == 1 and not any(ch.isalnum() for ch in book_tokens[-1].core):
+        if end_a < len(para_tokens) and not any(ch.isalnum() for ch in para_tokens[end_a].core):
             s1 = end_a + 1
         else:
             s1 = end_a
     else:
+        max_fwd = min(len(para_tokens), end_a + max(rem_b * 3, 28))
         s1 = min(len(para_tokens), end_a + rem_b)
-        for k in range(end_a, s1):
-            if para_tokens[k].core in (".", "!", "?", "。", "！", "？") and k + 1 < s1:
-                # Don't spill past sentence end if book only added 1-2 words
-                pass
+        for k in range(end_a, max_fwd):
+            if para_tokens[k].core in (".", "!", "?", "。", "！", "？"):
+                cand_s1 = k + 1
+                while cand_s1 < len(para_tokens) and para_tokens[cand_s1].core in ('”', '"', "»", "’", ")", "）"):
+                    cand_s1 += 1
+                s1 = cand_s1
+                break
 
     s0 = max(0, min(s0, len(para_tokens)))
     s1 = max(s0, min(s1, len(para_tokens)))
+
+    # 5. Guard against mid-sentence subject-borrowing false start (e.g. `B03 P546`: editor borrowed
+    # `"A becsületes ember"` from the tail of the preceding sentence `"…ez a becsületes ember egyik megnyilvánulása."`
+    # to replace `"Ezenkívül a"` in `"Ezenkívül a legfontosabb megnyilvánulás..."`)
+    if (
+        0 < s0 < s1
+        and not t_flags["cut_after_colon"]
+        and para_tokens[s0 - 1].core not in (".", "!", "?", "。", "！", "？", ":", "：", ";", "；", "…", "\n", "„", "“", '"', "«")
+    ):
+        sl_sents = _split_tokens_into_sentences(para_tokens[s0:s1])
+        b_sents_loc = _split_tokens_into_sentences(book_tokens)
+        if len(sl_sents) >= 2 and b_sents_loc and len(sl_sents) >= len(b_sents_loc) + 1:
+            bs1_low = [t.low for t in book_tokens[b_sents_loc[0][0]:b_sents_loc[0][1]]]
+            cs1_low = [t.low for t in para_tokens[s0 + sl_sents[0][0]:s0 + sl_sents[0][1]]]
+            cs2_low = [t.low for t in para_tokens[s0 + sl_sents[1][0]:s0 + sl_sents[1][1]]]
+            r_cs1 = difflib.SequenceMatcher(None, bs1_low, cs1_low, autojunk=False).ratio()
+            r_cs2 = difflib.SequenceMatcher(None, bs1_low, cs2_low, autojunk=False).ratio()
+            if r_cs2 >= 0.52 and r_cs2 > r_cs1 + 0.12:
+                s0 = s0 + sl_sents[1][0]
+
     return s0, s1
 
 
@@ -2167,96 +2644,199 @@ def _three_way_merge_segment(
 # Mode B (`direct_corpus`) Segment Merger (No Baseline Sheet)
 # ---------------------------------------------------------------------------
 
-def _direct_corpus_merge_segment(
-    seg: RichSegment,
+def _split_tokens_into_sentences(tokens: Sequence[MergeToken]) -> List[Tuple[int, int]]:
+    """Split `tokens` into `[start, end)` sentence spans at `.`, `!`, `?`, `。`, `！`, `？`."""
+    spans: List[Tuple[int, int]] = []
+    n = len(tokens)
+    if n == 0:
+        return spans
+    cur_s = 0
+    i = 0
+    while i < n:
+        ck = tokens[i].core
+        if ck in (".", "!", "?", "。", "！", "？"):
+            prev_low = tokens[i - 1].low if i > 0 else ""
+            if ck == "." and prev_low in _ABBREV_LOW_SET:
+                i += 1
+                continue
+            j = i + 1
+            while j < n and tokens[j].core in ('”', '"', "»", "’", ")", "）", "】", "』", "」"):
+                j += 1
+            spans.append((cur_s, j))
+            cur_s = j
+            i = j
+            continue
+        i += 1
+    if cur_s < n:
+        spans.append((cur_s, n))
+    return spans
+
+
+def _tokens_match_modulo_dash_and_init_case(
+    a_toks: Sequence[MergeToken],
+    b_toks: Sequence[MergeToken],
+    allow_init_case_diff: bool = False,
+) -> bool:
+    if len(a_toks) != len(b_toks):
+        return False
+    for idx_t, (ta, tb) in enumerate(zip(a_toks, b_toks)):
+        if ta.core == tb.core:
+            continue
+        if ta.core in ("–", "—", "-") and tb.core in ("–", "—", "-"):
+            continue
+        if idx_t == 0 and allow_init_case_diff and ta.low == tb.low:
+            continue
+        return False
+    return True
+
+
+def _check_opening_connector_omission(
+    b_s1: Sequence[MergeToken],
+    c_s1: Sequence[MergeToken],
+) -> bool:
+    """
+    Return True if `b_s1` (Book Sentence 1) and `c_s1` (Corpus Sentence 1) are identical
+    EXCEPT `b_s1` omitted 1..4 discourse-connector / transitional tokens (and optional comma/colon/dash)
+    within the first 8 tokens of `c_s1` (covers both word-0 connectors like `So,` / `Освен това,` and
+    2nd-5th position Wackernagel connectors like Hungarian `tehát`, `például`, `ezért`, `azonban`, `viszont`!).
+    """
+    if not b_s1 or not c_s1:
+        return False
+    if len(c_s1) <= len(b_s1) or (len(c_s1) - len(b_s1)) > 5:
+        return False
+    b_alpha_cnt = sum(1 for t in b_s1 if any(ch.isalpha() for ch in t.core))
+    if b_alpha_cnt < 4:
+        return False
+
+    c_low = [t.low for t in c_s1]
+    b_low = [t.low for t in b_s1]
+    sm = difflib.SequenceMatcher(None, c_low, b_low, autojunk=False)
+    deleted_words = 0
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            # Verify exact case match on non-initial tokens (allowing dash equivalence)
+            for off in range(i2 - i1):
+                ca = c_s1[i1 + off].core
+                ba = b_s1[j1 + off].core
+                if ca == ba:
+                    continue
+                if ca in ("–", "—", "-") and ba in ("–", "—", "-"):
+                    continue
+                if (i1 + off == 0 or j1 + off == 0) and ca.lower() == ba.lower():
+                    continue
+                return False
+        elif tag == "delete":
+            if i2 > 8:
+                return False
+            for ct in c_s1[i1:i2]:
+                if any(ch.isalnum() for ch in ct.core):
+                    if ct.low not in _MULTILINGUAL_CONNECTOR_WORDS:
+                        return False
+                    deleted_words += 1
+                elif ct.core not in (",", "，", ":", "：", ";", "；", "–", "—", "-"):
+                    return False
+        else:
+            return False
+
+    return 1 <= deleted_words <= 4
+
+
+def _needs_closing_quote_preserved(book_clean: str, corp_slice: Sequence[MergeToken]) -> str:
+    """
+    If `book_clean` ended with a closing quotation mark (`”`, `»`, `"`) that balanced an opening quote
+    inside `book_clean` (`„`, `“`, `«`, `"`), while `corp_slice` cut off mid-quotation before the closing
+    quote at the end of a later unexcerpted sentence (`B05 P1222`), return that closing quote character!
+    """
+    bs = (book_clean or "").rstrip()
+    if not bs or not corp_slice:
+        return ""
+    last_ch = bs[-1]
+    if last_ch not in ('”', '»', '"', '”'):
+        return ""
+    if corp_slice[-1].core == last_ch or corp_slice[-1].core.endswith(last_ch):
+        return ""
+    # Check quote presence inside `bs[:-1]`
+    body = bs[:-1]
+    if last_ch == "”" and ("„" in body or "“" in body):
+        if body.count("„") + body.count("“") > body.count("”"):
+            return last_ch
+    elif last_ch == "»" and "«" in body and body.count("«") > body.count("»"):
+        return last_ch
+    elif last_ch == '"' and (body.count('"') % 2 == 1):
+        return last_ch
+    return ""
+
+
+def _merge_token_sequences_clean(
+    b_tokens: Sequence[MergeToken],
+    c_tokens: Sequence[MergeToken],
     base_rpr: Optional[ET.Element],
-    corp_slice: Sequence[MergeToken],
-    book_meta: Tuple[str, int, str],
-) -> RenderedSegmentPlan:
+    protect_single_proper_subject: bool = False,
+) -> Tuple[List[Tuple[MergeToken, bool]], int, int, List[Tuple[str, str]]]:
     """
-    Mode B (`direct_corpus`) comparison between `seg` (`B`) and `corp_slice` (`C` from latest corpus):
-      - Preserves pure leading capitalization after conjunction removal (`Значението` vs `значението`, `Ако` vs `ако`)
-      - Preserves terminal excerpt punctuation (`.` / `…`) and dash style (`—` vs `–`)
-      - Protects suspected subject replacements (capitalized noun / multi-word noun in book vs pronoun in corpus) -> flags to `需人工复核清单`
-      - Applies genuine internal translation updates!
+    Token-level merge of `b_tokens` toward `c_tokens` without multi-word mid-sentence splicing bugs:
+      - Preserves dash style (`—` vs `–`) and token-0 capitalization if `b_tokens[0]` was uppercase.
+      - Preserves local `FootnoteAtom`s on replaced spans.
     """
-    lead_m = re.match(r"^(\s*)", seg.clean_text)
-    trail_m = re.search(r"(\s*)$", seg.clean_text)
-    leading_ws = lead_m.group(1) if lead_m else ""
-    trailing_ws = trail_m.group(1) if trail_m and seg.clean_text.strip() else ""
-
-    b_tokens = _tokenize_rich_segment(seg, fallback_rpr=base_rpr)
-    if not b_tokens or not corp_slice:
-        return RenderedSegmentPlan(updated=False, merged_clean_text=seg.clean_text)
-
-    c_cores = [t.core for t in corp_slice]
-    b_cores = [t.core for t in b_tokens]
-    sm = difflib.SequenceMatcher(None, c_cores, b_cores, autojunk=False)
-
     emit_items: List[Tuple[MergeToken, bool]] = []
     preserved_cnt = 0
-    applied_corpus_updates = 0
-    suspected_subjects: List[Tuple[str, str]] = []  # (book_sent, corp_sent)
+    applied_updates = 0
+    suspected_subjects: List[Tuple[str, str]] = []
+
+    c_cores = [t.core for t in c_tokens]
+    b_cores = [t.core for t in b_tokens]
+    sm = difflib.SequenceMatcher(None, c_cores, b_cores, autojunk=False)
 
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
         if tag == "equal":
             for off in range(i2 - i1):
                 bt = copy.copy(b_tokens[j1 + off])
-                if i1 + off < len(corp_slice) - 1:
-                    bt.ws = corp_slice[i1 + off].ws
+                if i1 + off < len(c_tokens) - 1:
+                    bt.ws = c_tokens[i1 + off].ws
                 emit_items.append((bt, False))
             continue
 
-        c_sub = corp_slice[i1:i2]
+        c_sub = c_tokens[i1:i2]
         b_sub = b_tokens[j1:j2]
 
-        # 1. Opening capitalization (e.g. `01 P202` `Значението` vs `значението`, `05 P740` `Ако` vs `ако`)
         if (
             j1 == 0
             and len(c_sub) == 1
             and len(b_sub) == 1
             and _is_pure_initial_case_edit(c_sub[0].core, b_sub[0].core) == "upper"
         ):
-            emit_items.append((copy.copy(b_sub[0]), False))
+            bt0 = copy.copy(b_sub[0])
+            bt0.ws = c_sub[0].ws if len(c_tokens) > 1 else bt0.ws
+            emit_items.append((bt0, False))
             preserved_cnt += 1
             continue
 
-        # 2. Terminal excerpt punctuation (e.g. `.` or `…` at end of excerpt) or dash variant (`—` vs `–`)
-        if (
-            j2 == len(b_tokens)
-            and len(b_sub) == 1
-            and b_sub[0].core in (".", "…")
-            and all(not t.core.isalnum() for t in c_sub)
-        ):
-            emit_items.append((copy.copy(b_sub[0]), False))
-            preserved_cnt += 1
-            continue
         if len(c_sub) == 1 and len(b_sub) == 1 and c_sub[0].core in ("–", "—", "-") and b_sub[0].core in ("–", "—"):
-            emit_items.append((copy.copy(b_sub[0]), False))
+            bt_d = copy.copy(b_sub[0])
+            bt_d.ws = c_sub[0].ws
+            emit_items.append((bt_d, False))
             preserved_cnt += 1
             continue
 
-        # 3. Suspected pronoun -> proper noun / subject replacement in book:
-        #    Corpus has a pronoun (`той`, `тя`, `те`, `него`, etc.) while Book has a capitalized noun or multi-word noun phrase!
-        c_words = [t for t in c_sub if any(ch.isalpha() for ch in t.core)]
-        b_words = [t for t in b_sub if any(ch.isalpha() for ch in t.core)]
-        is_suspected_subject = (
-            len(c_words) == 1
-            and c_words[0].low in _PRONOUN_LOW_SET
-            and len(b_words) >= 1
-            and b_words[0].low not in _PRONOUN_LOW_SET
-            and (b_words[0].core[0].isupper() or len(b_words) >= 2)
-        )
-        if is_suspected_subject:
-            for bt in b_sub:
-                emit_items.append((copy.copy(bt), False))
-            preserved_cnt += 1
-            b_sent = _extract_local_sentence_around_token(b_tokens, min(j1, len(b_tokens) - 1))
-            c_sent = _extract_local_sentence_around_token(corp_slice, min(i1, len(corp_slice) - 1))
-            suspected_subjects.append((b_sent, c_sent))
-            continue
+        # Only protect single capitalized proper noun replacing a single pronoun at sentence start if requested
+        if protect_single_proper_subject and j1 <= 2:
+            c_words = [t for t in c_sub if any(ch.isalpha() for ch in t.core)]
+            b_words = [t for t in b_sub if any(ch.isalpha() for ch in t.core)]
+            if (
+                len(c_words) == 1
+                and len(b_words) == 1
+                and c_words[0].low in _PRONOUN_LOW_SET
+                and b_words[0].low not in _PRONOUN_LOW_SET
+                and b_words[0].core[:1].isupper()
+            ):
+                for bt in b_sub:
+                    emit_items.append((copy.copy(bt), False))
+                preserved_cnt += 1
+                b_sent = _extract_local_sentence_around_token(b_tokens, min(j1, len(b_tokens) - 1))
+                c_sent = _extract_local_sentence_around_token(c_tokens, min(i1, len(c_tokens) - 1))
+                suspected_subjects.append((b_sent, c_sent))
+                continue
 
-        # 4. Otherwise apply latest corpus translation update (preserving any local book FootnoteAtoms!)
         ref_rpr = b_sub[0].rpr if b_sub and b_sub[0].rpr is not None else (emit_items[-1][0].rpr if emit_items else base_rpr)
         b_fns = [fa for bt in b_sub for fa in bt.book_footnotes]
         out_c: List[MergeToken] = []
@@ -2276,7 +2856,373 @@ def _direct_corpus_merge_segment(
                 emit_items[-1][0].book_footnotes.extend(b_fns)
         for oc in out_c:
             emit_items.append((oc, True))
-        applied_corpus_updates += 1
+        applied_updates += 1
+
+    return emit_items, preserved_cnt, applied_updates, suspected_subjects
+
+
+def _verify_ai_text_grounded_in_corpus(
+    ai_text: str,
+    corpus_tgt: str,
+    book_s1_text: str = "",
+) -> bool:
+    """
+    Ensure `ai_text` is 100% grounded in official `corpus_tgt` (or `book_s1_text` + `corpus_tgt`),
+    allowing only initial-letter capitalization and optional terminal closing quote (`”`, `»`, `"`).
+    Prevents any AI hallucination on canonical texts!
+    """
+    cand = _norm_compare_text(ai_text).rstrip('”»"')
+    corp_n = _norm_compare_text(corpus_tgt)
+    if not cand or not corp_n:
+        return False
+    if cand in corp_n or (cand[:1].lower() + cand[1:]) in corp_n:
+        return True
+    if book_s1_text:
+        bs1_n = _norm_compare_text(book_s1_text)
+        if bs1_n and cand.startswith(bs1_n):
+            rem = cand[len(bs1_n):].lstrip()
+            if not rem or rem in corp_n or (rem[:1].lower() + rem[1:]) in corp_n:
+                return True
+    return False
+
+
+def _call_ai_mode_b_arbiter_single(
+    book_text: str,
+    cand_slice_text: str,
+    corpus_row: CorpusRow,
+    tmpl_hint: Optional[TemplateSegmentHint],
+    api_key_pool: Any,
+    model_name: str,
+    api_mode: str = "auto",
+) -> Optional[Dict[str, str]]:
+    """
+    Invoke Gemini AI (`call_gemini_json` across arbitrary-sized `api_key_pool`) to adjudicate
+    hard excerpt boundaries, Wackernagel connector deletions, and opening subject adaptations!
+    """
+    if api_key_pool is None or not callable(call_gemini_json):
+        return None
+
+    sys_instruction = (
+        "你是多语种摘编书籍改点同步与边界裁决专家。任务是将《最新三语总库》中的真实译文修订同步到《单语书节选片段》（old_book_excerpt），同时严格保护单语书成书时的【截取起止边界】、【删去句首/句中连接词】与【补充/改写句首主语】。\n"
+        "请严格遵守以下 4 条裁决准则，返回 JSON：\n"
+        "1. NO_UPDATE_KEEP_BOOK：如果单语书片段与最新总库对应部分在意思和译法上并无实质修订，差异仅仅是因为单语书节选时删去了连接词（如英文 So/For example/However，或匈牙利语/德语等夹在句中第2~4词位置的 tehát/például/ezért/azonban/viszont 等）、删去了 `, mások;`（are different;），或在节选开头补充/浓缩了明确主语（如把代词或长铺垫改为 `Minden gonosztevő`、`Az antikrisztusok...`、`A házasság...`、`A becsületes ember...`、`Hogyan érheted el, hogy...`、`Hogy megtapasztald...`），请返回 decision='NO_UPDATE_KEEP_BOOK'，updated_text 留空！绝不要把删掉的连词改回去，也绝不要把改好的主语冲掉！\n"
+        "2. KEEP_BOOK_S1_UPDATE_REST：如果单语书片段的【第一句】做了上述改主语/删连词微调（且第一句本身无需重译，例如 `Jób tökéletes ember volt...` 替换了 `Az emberek első benyomása Jóbról...`），但【后面的句子】在最新总库中确实发生了译文更新，请返回 decision='KEEP_BOOK_S1_UPDATE_REST'，并在 updated_text 中输出【保留单语书原第一句 + 拼接最新总库对应后续句子（严格停在节选结尾句，绝不多截后面的句子）】的完整外文文本！\n"
+        "3. APPLY_UPDATED_EXCERPT：如果单语书并未改写主语（可结合提供的《五大项中英摘编参考》确认：例如中文摘编本来就是原段正开头或冒号 `：` 后原样截取），只是旧版译文与最新总库译文不同（如 `Csak szavakban vagytok hűségesek` 更新为 `Hűségetek nem több üres szavaknál`，或冒号后 `Aki a megtestesült Isten` 更新为 `Mivel Ő Isten megtestesült hús-vér teste`），请从 `latest_corpus_target_full` 中精准截取与 `old_book_excerpt`（及中英摘编参考）语义范围 100% 对应的外文片段填入 updated_text（注意：绝不能把冒号前的半句或结尾之后未摘取的句子带进来！若从冒号/分号后开始截取，首字母必须大写；若原片段末尾有闭合引号 `”` 需保留），返回 decision='APPLY_UPDATED_EXCERPT'！updated_text 的正文词句必须100%取自 latest_corpus_target_full，严禁自行自由翻译！\n"
+        "4. AMBIGUOUS_NEEDS_HUMAN_COMMENT：如果同一句话既包含复杂的跨句提主语改写，同时最新总库又对这句话的核心词句做了大幅重译，导致自动拼接可能语义不通或丢失主语，请返回 decision='AMBIGUOUS_NEEDS_HUMAN_COMMENT'，并在 reason_zh 用简明中文写明原因供插入 Word 批注人工核对。\n"
+        '输出严格 JSON 格式：{"decision": "...", "updated_text": "...", "reason_zh": "..."}'
+    )
+
+    tmpl_block = ""
+    if tmpl_hint is not None and (tmpl_hint.zh_seg or tmpl_hint.en_seg or tmpl_hint.remarks):
+        tmpl_block = (
+            f"\n【五大项中英摘编精确范围参考（用于100%锁定起止边界与是否改主语）】\n"
+            f"- 摘编中文：{tmpl_hint.zh_seg}\n"
+            f"- 摘编英文：{tmpl_hint.en_seg}\n"
+            f"- 摘编备注：{tmpl_hint.remarks or '无'}\n"
+        )
+
+    user_prompt = (
+        f"【最新三语总库·完整中文】：\n{corpus_row.zh}\n\n"
+        f"【最新三语总库·完整英文】：\n{corpus_row.en}\n"
+        f"{tmpl_block}\n"
+        f"【最新三语总库·完整外文 (latest_corpus_target_full)】：\n{corpus_row.tgt}\n\n"
+        f"【单语书当前外文片段 (old_book_excerpt)】：\n{book_text}\n\n"
+        f"【初步定位切片参考】：\n{cand_slice_text}\n"
+    )
+
+    resp: Any = None
+    last_err: Optional[Exception] = None
+    for attempt in range(4):
+        try:
+            resp = call_gemini_json(
+                api_key=api_key_pool,
+                model=model_name or "gemini-2.5-flash",
+                system_instruction=sys_instruction,
+                user_prompt=user_prompt,
+                api_mode=api_mode or "auto",
+            )
+            last_err = None
+            break
+        except Exception as ex:
+            last_err = ex
+            err_s = str(ex)
+            if attempt < 3 and any(code in err_s for code in ("429", "503", "超时", "繁忙", "额度", "timeout", "Timeout")):
+                time.sleep(2.2 * (attempt + 1))
+                continue
+            raise
+    if last_err is not None:
+        raise last_err
+    if not isinstance(resp, dict):
+        return None
+    return {
+        "decision": str(resp.get("decision") or "").strip(),
+        "updated_text": str(resp.get("updated_text") or "").strip(),
+        "reason_zh": str(resp.get("reason_zh") or "").strip(),
+    }
+
+
+def _direct_corpus_merge_segment(
+    seg: RichSegment,
+    base_rpr: Optional[ET.Element],
+    c_toks: Sequence[MergeToken],
+    c0: int,
+    c1: int,
+    book_meta: Tuple[str, int, str],
+    corpus_row: Optional[CorpusRow] = None,
+    ai_verdict: Optional[Dict[str, str]] = None,
+) -> RenderedSegmentPlan:
+    """
+    Upgraded Mode B (`direct_corpus`) merger:
+      - Auto-capitalizes post-colon/semicolon excerpt starts (`: mivel` -> `Mivel`)
+      - Preserves balancing closing quote at excerpt end (`szeretetét.”`)
+      - Detects & preserves both word-0 and in-sentence (Wackernagel) discourse connector deletions (`tehát`, `például`, `azonban`, etc.)
+      - Protects Sentence-1 editorial subject/opening adaptations (via AI verdict, bilingual template hint, and unchanged-body invariant)
+      - Replaces updated sentences cleanly without mid-sentence pronoun splice corruption!
+    """
+    lead_m = re.match(r"^(\s*)", seg.clean_text)
+    trail_m = re.search(r"(\s*)$", seg.clean_text)
+    leading_ws = lead_m.group(1) if lead_m else ""
+    trailing_ws = trail_m.group(1) if trail_m and seg.clean_text.strip() else ""
+
+    b_tokens = _tokenize_rich_segment(seg, fallback_rpr=base_rpr)
+    raw_slice = list(c_toks[c0:c1])
+    if not b_tokens or not raw_slice:
+        return RenderedSegmentPlan(updated=False, merged_clean_text=seg.clean_text)
+
+    # 1. Post-colon / sub-clause excerpt start capitalization (e.g. `: mivel Ő...` -> `Mivel Ő...` in B01 P210)
+    corp_slice: List[MergeToken] = [copy.copy(t) for t in raw_slice]
+    if (
+        c0 > 0
+        and c_toks[c0 - 1].core in (":", "：", ";", "；", ",", "，", "—", "–")
+        and b_tokens[0].core[:1].isupper()
+        and corp_slice[0].core[:1].islower()
+    ):
+        corp_slice[0].core = _apply_initial_case(corp_slice[0].core, "upper")
+
+    # 2. Preserve balancing closing quote at end of mid-paragraph excerpt (`B05 P1222` `szeretetét.”`)
+    closing_q = _needs_closing_quote_preserved(seg.clean_text, corp_slice)
+    if closing_q:
+        corp_slice[-1].ws = ""
+        corp_slice.append(MergeToken(
+            core=closing_q,
+            ws="",
+            low=closing_q,
+            char_start=corp_slice[-1].char_end,
+            char_end=corp_slice[-1].char_end,
+            rpr=b_tokens[-1].rpr or base_rpr,
+        ))
+    else:
+        corp_slice[-1].ws = ""
+
+    # Fast check: already identical after post-colon cap & closing-quote normalization?
+    if _tokens_match_modulo_dash_and_init_case(b_tokens, corp_slice, allow_init_case_diff=True):
+        return RenderedSegmentPlan(
+            updated=False,
+            merged_clean_text=seg.clean_text,
+            preserved_edits_count=1 if [t.core for t in b_tokens] != [t.core for t in raw_slice] else 0,
+        )
+
+    b_sents = _split_tokens_into_sentences(b_tokens)
+    c_sents = _split_tokens_into_sentences(corp_slice)
+    b_s1 = b_tokens[b_sents[0][0]:b_sents[0][1]] if b_sents else b_tokens
+    c_s1 = corp_slice[c_sents[0][0]:c_sents[0][1]] if c_sents else corp_slice
+    b_rest = b_tokens[b_sents[0][1]:] if len(b_sents) >= 2 else []
+    c_rest = corp_slice[c_sents[0][1]:] if len(c_sents) >= 2 else []
+
+    # 3. Handle AI Verdict first if Gemini AI adjudicated this segment!
+    if ai_verdict is not None:
+        dec = ai_verdict.get("decision", "")
+        ai_txt = ai_verdict.get("updated_text", "").strip()
+        ai_reason = ai_verdict.get("reason_zh", "").strip()
+
+        if dec == "NO_UPDATE_KEEP_BOOK":
+            # Protect Sentence 1's adaptation, AND if later sentences (`S2..end`) are 1-to-1 aligned and have real corpus updates, still apply `S2..end`!
+            if (
+                len(b_sents) >= 2
+                and len(c_sents) == len(b_sents)
+                and not _tokens_match_modulo_dash_and_init_case(b_rest, c_rest, allow_init_case_diff=False)
+            ):
+                emit_s1_ai: List[Tuple[MergeToken, bool]] = [(copy.copy(t), False) for t in b_s1]
+                if emit_s1_ai and c_rest:
+                    emit_s1_ai[-1][0].ws = " "
+                emit_rest_ai, pres_rai, app_rai, _ = _merge_token_sequences_clean(
+                    b_rest, c_rest, base_rpr=base_rpr, protect_single_proper_subject=False
+                )
+                if app_rai > 0:
+                    merged_clean_nai, pieces_nai = _assemble_pieces_from_emit_items(
+                        emit_s1_ai + emit_rest_ai, leading_ws=leading_ws, trailing_ws=trailing_ws, default_rpr=base_rpr
+                    )
+                    changed_nai = (_norm_ws_only(merged_clean_nai) != _norm_ws_only(seg.clean_text))
+                    return RenderedSegmentPlan(
+                        updated=changed_nai,
+                        merged_clean_text=merged_clean_nai if changed_nai else seg.clean_text,
+                        pieces=pieces_nai if changed_nai else [],
+                        preserved_edits_count=1 + pres_rai,
+                        in_excerpt_changed=changed_nai,
+                    )
+            return RenderedSegmentPlan(
+                updated=False,
+                merged_clean_text=seg.clean_text,
+                preserved_edits_count=1,
+            )
+        if dec == "AMBIGUOUS_NEEDS_HUMAN_COMMENT":
+            m_item = {
+                "book_name": book_meta[0],
+                "para_idx": book_meta[1],
+                "citation": book_meta[2],
+                "book_snippet": _norm_ws_only(_format_segment_with_footnotes_visible(seg)),
+                "old_snippet": _tokens_slice_surface(b_s1),
+                "new_snippet": _tokens_slice_surface(corp_slice),
+                "suggested_text": _norm_ws_only(_format_segment_with_footnotes_visible(seg)),
+                "reason": ai_reason or "涉及复杂截取/改主语且总库同句存在译文差异，已原样保留并请人工核对",
+                "zh_ref": seg.tmpl_hint.zh_seg if seg.tmpl_hint else "",
+            }
+            return RenderedSegmentPlan(
+                updated=False,
+                merged_clean_text=seg.clean_text,
+                preserved_edits_count=1,
+                manual_review_item=m_item,
+                in_excerpt_changed=True,
+            )
+        if dec == "KEEP_BOOK_S1_UPDATE_REST" and len(b_sents) >= 2 and len(c_sents) == len(b_sents) and len(b_tokens) > 180:
+            # If `corp_slice` ALREADY stripped a pre-comma/colon ordinal/connector (`Másodszor, tudnotok...` -> `Tudnotok...`)
+            # so `b_s1` and `c_s1` already share the exact same opening words, merge `b_s1 -> c_s1` too so mid-S1 updates (`szeret -> kedvel`) aren't lost!
+            if len(b_s1) >= 3 and len(c_s1) >= 3 and [t.low for t in b_s1[:3]] == [t.low for t in c_s1[:3]]:
+                emit_all_kl, pres_akl, app_akl, _ = _merge_token_sequences_clean(
+                    b_tokens, corp_slice, base_rpr=base_rpr, protect_single_proper_subject=False
+                )
+                if app_akl > 0:
+                    merged_clean_akl, pieces_akl = _assemble_pieces_from_emit_items(
+                        emit_all_kl, leading_ws=leading_ws, trailing_ws=trailing_ws, default_rpr=base_rpr
+                    )
+                    changed_akl = (_norm_ws_only(merged_clean_akl) != _norm_ws_only(seg.clean_text))
+                    return RenderedSegmentPlan(
+                        updated=changed_akl,
+                        merged_clean_text=merged_clean_akl if changed_akl else seg.clean_text,
+                        pieces=pieces_akl if changed_akl else [],
+                        preserved_edits_count=max(1, pres_akl),
+                        in_excerpt_changed=changed_akl,
+                    )
+            emit_s1_long: List[Tuple[MergeToken, bool]] = [(copy.copy(t), False) for t in b_s1]
+            if emit_s1_long and c_rest:
+                emit_s1_long[-1][0].ws = " "
+            emit_rest_long, pres_rl, app_rl, _ = _merge_token_sequences_clean(
+                b_rest, c_rest, base_rpr=base_rpr, protect_single_proper_subject=False
+            )
+            if app_rl > 0:
+                merged_clean_kl, pieces_kl = _assemble_pieces_from_emit_items(
+                    emit_s1_long + emit_rest_long, leading_ws=leading_ws, trailing_ws=trailing_ws, default_rpr=base_rpr
+                )
+                changed_kl = (_norm_ws_only(merged_clean_kl) != _norm_ws_only(seg.clean_text))
+                return RenderedSegmentPlan(
+                    updated=changed_kl,
+                    merged_clean_text=merged_clean_kl if changed_kl else seg.clean_text,
+                    pieces=pieces_kl if changed_kl else [],
+                    preserved_edits_count=1 + pres_rl,
+                    in_excerpt_changed=changed_kl,
+                )
+        if dec in ("APPLY_UPDATED_EXCERPT", "KEEP_BOOK_S1_UPDATE_REST") and ai_txt and corpus_row is not None:
+            b_s1_str = _tokens_slice_surface(b_s1)
+            if closing_q and not ai_txt.endswith(closing_q):
+                ai_txt = ai_txt + closing_q
+            if _verify_ai_text_grounded_in_corpus(ai_txt, corpus_row.tgt, book_s1_text=b_s1_str if dec == "KEEP_BOOK_S1_UPDATE_REST" else ""):
+                ai_toks = _tokenize_plain_with_footnotes(ai_txt)
+                if ai_toks:
+                    if b_tokens[0].core[:1].isupper() and ai_toks[0].core[:1].islower():
+                        probe_pos = corpus_row.tgt.find(ai_txt[: min(40, len(ai_txt))])
+                        prev_non_ws = corpus_row.tgt[:probe_pos].rstrip()[-1:] if probe_pos > 0 else ""
+                        if prev_non_ws in (":", "：", ";", "；", ",", "，", "—", "–") or (
+                            c0 > 0 and c_toks[c0 - 1].core in (":", "：", ";", "；", ",", "，", "—", "–")
+                        ):
+                            ai_toks[0].core = _apply_initial_case(ai_toks[0].core, "upper")
+                    emit_ai, pres_ai, app_ai, _ = _merge_token_sequences_clean(
+                        b_tokens, ai_toks, base_rpr=base_rpr, protect_single_proper_subject=False
+                    )
+                    if dec == "KEEP_BOOK_S1_UPDATE_REST":
+                        pres_ai = max(1, pres_ai)
+                    if app_ai > 0:
+                        merged_clean_ai, pieces_ai = _assemble_pieces_from_emit_items(
+                            emit_ai, leading_ws=leading_ws, trailing_ws=trailing_ws, default_rpr=base_rpr
+                        )
+                        changed_ai = (_norm_ws_only(merged_clean_ai) != _norm_ws_only(seg.clean_text))
+                        return RenderedSegmentPlan(
+                            updated=changed_ai,
+                            merged_clean_text=merged_clean_ai if changed_ai else seg.clean_text,
+                            pieces=pieces_ai if changed_ai else [],
+                            preserved_edits_count=pres_ai,
+                            in_excerpt_changed=changed_ai,
+                        )
+                    return RenderedSegmentPlan(updated=False, merged_clean_text=seg.clean_text, preserved_edits_count=pres_ai)
+
+    # 4. Deterministic Rule A: Opening / Wackernagel Connector Omission (`tehát`, `például`, `ezért`, `azonban`, `viszont`, etc.)
+    if _check_opening_connector_omission(b_s1, c_s1):
+        if _tokens_match_modulo_dash_and_init_case(b_rest, c_rest, allow_init_case_diff=False):
+            return RenderedSegmentPlan(
+                updated=False,
+                merged_clean_text=seg.clean_text,
+                preserved_edits_count=1,
+            )
+        # Sentence 1 omitted a connector, while later sentences (`b_rest` -> `c_rest`, e.g. `B05 P432`) updated!
+        emit_s1: List[Tuple[MergeToken, bool]] = [(copy.copy(t), False) for t in b_s1]
+        if emit_s1 and b_rest:
+            emit_s1[-1][0].ws = " "
+        emit_rest, pres_r, app_r, _ = _merge_token_sequences_clean(
+            b_rest, c_rest, base_rpr=base_rpr, protect_single_proper_subject=False
+        )
+        full_emit = emit_s1 + emit_rest
+        merged_clean_c, pieces_c = _assemble_pieces_from_emit_items(
+            full_emit, leading_ws=leading_ws, trailing_ws=trailing_ws, default_rpr=base_rpr
+        )
+        changed_c = (_norm_ws_only(merged_clean_c) != _norm_ws_only(seg.clean_text))
+        return RenderedSegmentPlan(
+            updated=changed_c,
+            merged_clean_text=merged_clean_c if changed_c else seg.clean_text,
+            pieces=pieces_c if changed_c else [],
+            preserved_edits_count=1 + pres_r,
+            in_excerpt_changed=changed_c,
+        )
+
+    # 5. Deterministic Rule B: Editorial Subject / Clause Adaptation on Sentence 1
+    t_flags = _compute_template_boundary_flags(seg.tmpl_hint, corpus_row)
+    rest_unchanged = bool(len(b_sents) >= 2 and len(b_rest) >= 12 and _tokens_match_modulo_dash_and_init_case(b_rest, c_rest))
+    s1_diverged = not _tokens_match_modulo_dash_and_init_case(b_s1, c_s1, allow_init_case_diff=True)
+
+    if s1_diverged and (t_flags["s1_editorial_rewrite"] or (rest_unchanged and c0 > 0)):
+        if rest_unchanged:
+            # S2..end are 100% untouched in corpus & S1 is a mid-paragraph excerpt/subject adaptation -> keep as-is!
+            return RenderedSegmentPlan(
+                updated=False,
+                merged_clean_text=seg.clean_text,
+                preserved_edits_count=1,
+            )
+        if t_flags["s1_editorial_rewrite"] and len(b_sents) >= 2 and len(c_sents) >= 2:
+            # E.g. `B05 P1758`: S1 was rewritten (`Jób tökéletes ember volt...`), S2..end updated in corpus!
+            emit_s1_keep: List[Tuple[MergeToken, bool]] = [(copy.copy(t), False) for t in b_s1]
+            if emit_s1_keep and c_rest:
+                emit_s1_keep[-1][0].ws = " "
+            emit_rest_u, pres_ru, app_ru, _ = _merge_token_sequences_clean(
+                b_rest, c_rest, base_rpr=base_rpr, protect_single_proper_subject=False
+            )
+            if app_ru > 0:
+                merged_clean_s1k, pieces_s1k = _assemble_pieces_from_emit_items(
+                    emit_s1_keep + emit_rest_u, leading_ws=leading_ws, trailing_ws=trailing_ws, default_rpr=base_rpr
+                )
+                changed_s1k = (_norm_ws_only(merged_clean_s1k) != _norm_ws_only(seg.clean_text))
+                return RenderedSegmentPlan(
+                    updated=changed_s1k,
+                    merged_clean_text=merged_clean_s1k if changed_s1k else seg.clean_text,
+                    pieces=pieces_s1k if changed_s1k else [],
+                    preserved_edits_count=1 + pres_ru,
+                    in_excerpt_changed=changed_s1k,
+                )
+
+    # 6. Standard clean token merge across `b_tokens` and `corp_slice`
+    emit_items, preserved_cnt, applied_corpus_updates, suspected_subjects = _merge_token_sequences_clean(
+        b_tokens,
+        corp_slice,
+        base_rpr=base_rpr,
+        protect_single_proper_subject=(not t_flags["starts_at_para_start"] and c0 > 0),
+    )
 
     manual_item: Optional[Dict[str, Any]] = None
     if suspected_subjects:
@@ -2289,7 +3235,8 @@ def _direct_corpus_merge_segment(
             "old_snippet": "（无检查底表）",
             "new_snippet": cs0,
             "suggested_text": bs0,
-            "reason": "无底表模式：检测到单语书疑似改主语（具体名词替换代词），已自动保留原书主语并请人工确认",
+            "reason": "无底表模式：检测到单语书句首疑似改主语（具体名词替换代词），已自动保留原书主语并请人工确认",
+            "zh_ref": seg.tmpl_hint.zh_seg if seg.tmpl_hint else "",
         }
 
     if applied_corpus_updates == 0:
@@ -2316,6 +3263,188 @@ def _direct_corpus_merge_segment(
         manual_review_item=manual_item,
         in_excerpt_changed=actually_changed or bool(manual_item),
     )
+
+
+def _sanity_validate_segment_plan(
+    seg: RichSegment,
+    plan: RenderedSegmentPlan,
+    book_meta: Tuple[str, int, str],
+) -> RenderedSegmentPlan:
+    """
+    Post-update sanity self-check (per feedback `[09:25 -> 09:58]`):
+      - Rejects & rolls back any update that starts with a lowercase fragment when original started uppercase,
+        or exhibits abnormal length/sentence explosion or truncation, marking it for human Word-comment review!
+    """
+    if not plan.updated:
+        return plan
+    orig_s = seg.clean_text.strip()
+    new_s = plan.merged_clean_text.strip()
+    if not orig_s or not new_s:
+        return plan
+
+    def _first_alpha_char(txt: str) -> str:
+        for ch in txt:
+            if ch.isalpha():
+                return ch
+        return ""
+
+    orig_c0 = _first_alpha_char(orig_s)
+    new_c0 = _first_alpha_char(new_s)
+    bad_reason = ""
+
+    if orig_c0 and orig_c0.isupper() and new_c0 and new_c0.islower():
+        bad_reason = f"自检拦截：更新后段首变为小写单词（“{new_s[:35]}…”），疑似截取起点偏移，已自动回退保留原稿并请人工核对"
+    elif len(orig_s) >= 120:
+        ratio = len(new_s) / max(1, len(orig_s))
+        if ratio > 1.35 and (len(new_s) - len(orig_s)) > 90:
+            bad_reason = f"自检拦截：更新后篇幅异常暴增（原 {len(orig_s)} 字 -> {len(new_s)} 字），疑似多截入了前后未引用句，已自动回退保留原稿并请人工核对"
+        elif ratio < 0.70 and (len(orig_s) - len(new_s)) > 80:
+            bad_reason = f"自检拦截：更新后篇幅异常缩水（原 {len(orig_s)} 字 -> {len(new_s)} 字），疑似截丢了原有句子，已自动回退保留原稿并请人工核对"
+
+    if not bad_reason:
+        return plan
+
+    m_item = {
+        "book_name": book_meta[0],
+        "para_idx": book_meta[1],
+        "citation": book_meta[2],
+        "book_snippet": _norm_ws_only(_format_segment_with_footnotes_visible(seg)),
+        "old_snippet": orig_s[:240],
+        "new_snippet": new_s[:240],
+        "suggested_text": _norm_ws_only(_format_segment_with_footnotes_visible(seg)),
+        "reason": bad_reason,
+        "zh_ref": seg.tmpl_hint.zh_seg if seg.tmpl_hint else "",
+    }
+    return RenderedSegmentPlan(
+        updated=False,
+        merged_clean_text=seg.clean_text,
+        pieces=[],
+        preserved_edits_count=plan.preserved_edits_count,
+        manual_review_item=m_item,
+        matched_ref_id=plan.matched_ref_id,
+        in_excerpt_changed=True,
+    )
+
+
+def _inject_word_comments_into_docx(
+    members: Dict[str, bytes],
+    doc_root: ET.Element,
+    para_comment_items: Sequence[Tuple[ET.Element, Dict[str, Any]]],
+    date_iso: str = "",
+) -> Dict[str, bytes]:
+    """
+    Inject native Word `<w:comment>` annotations directly onto paragraphs in `doc_root` that require
+    human verification, returning an updated shallow copy of `members` with valid `word/comments.xml`,
+    `word/_rels/document.xml.rels`, and `[Content_Types].xml`.
+    """
+    if not para_comment_items:
+        return members
+
+    out_members = dict(members)
+    dt_val = date_iso or datetime.now().strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    # Find highest existing `w:id` across `doc_root` and any existing `word/comments.xml`
+    max_id = 0
+    for el in doc_root.iter():
+        wid = el.get(f"{W}id")
+        if wid and wid.isdigit():
+            max_id = max(max_id, int(wid))
+
+    if "word/comments.xml" in out_members:
+        comments_root = _parse_xml_bytes_safe(out_members["word/comments.xml"])
+        for el in comments_root.iter():
+            wid = el.get(f"{W}id")
+            if wid and wid.isdigit():
+                max_id = max(max_id, int(wid))
+    else:
+        comments_root = ET.Element(f"{W}comments")
+
+    next_cid = max_id + 1
+    for p_el, m_item in para_comment_items:
+        cid_str = str(next_cid)
+        next_cid += 1
+
+        # Insert `<w:commentRangeStart>` right after `<w:pPr>` (or at index 0)
+        insert_pos = 0
+        if len(p_el) > 0 and _local_name(p_el[0].tag) == "pPr":
+            insert_pos = 1
+        crs = ET.Element(f"{W}commentRangeStart")
+        crs.set(f"{W}id", cid_str)
+        p_el.insert(insert_pos, crs)
+
+        cre = ET.Element(f"{W}commentRangeEnd")
+        cre.set(f"{W}id", cid_str)
+        p_el.append(cre)
+
+        r_ref = ET.Element(f"{W}r")
+        cref = ET.SubElement(r_ref, f"{W}commentReference")
+        cref.set(f"{W}id", cid_str)
+        p_el.append(r_ref)
+
+        # Build `<w:comment>` entry in `word/comments.xml`
+        c_el = ET.SubElement(comments_root, f"{W}comment")
+        c_el.set(f"{W}id", cid_str)
+        c_el.set(f"{W}author", "书籍更新核查")
+        c_el.set(f"{W}date", dt_val)
+        c_el.set(f"{W}initials", "核查")
+
+        lines = [f"【需人工核对】{m_item.get('reason', '')}"]
+        new_snip = str(m_item.get("new_snippet") or "").strip()
+        if new_snip:
+            lines.append(f"▶ 最新总库对应句：{new_snip[:450]}")
+        zh_ref = str(m_item.get("zh_ref") or "").strip()
+        if zh_ref:
+            lines.append(f"▶ 中英模板摘编中文：{zh_ref[:260]}")
+
+        for ln in lines:
+            cp = ET.SubElement(c_el, f"{W}p")
+            cr_run = ET.SubElement(cp, f"{W}r")
+            ct_el = ET.SubElement(cr_run, f"{W}t")
+            ct_el.text = ln
+
+    ET.register_namespace("w", W_URI)
+    ET.register_namespace("r", R_URI)
+    out_members["word/comments.xml"] = ET.tostring(comments_root, encoding="utf-8", xml_declaration=True)
+
+    # Ensure `word/_rels/document.xml.rels` links `comments.xml`
+    rels_name = "word/_rels/document.xml.rels"
+    rels_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
+    comments_rel_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments"
+    if rels_name in out_members:
+        rels_root = _parse_xml_bytes_safe(out_members[rels_name])
+    else:
+        rels_root = ET.Element(f"{{{rels_ns}}}Relationships")
+    has_c_rel = any(
+        (rel.get("Type") == comments_rel_type or str(rel.get("Target", "")).endswith("comments.xml"))
+        for rel in rels_root
+    )
+    if not has_c_rel:
+        used_rids = {str(rel.get("Id") or "") for rel in rels_root}
+        rid_num = 1
+        while f"rId{rid_num}" in used_rids:
+            rid_num += 1
+        ET.register_namespace("", rels_ns)
+        new_rel = ET.SubElement(rels_root, f"{{{rels_ns}}}Relationship")
+        new_rel.set("Id", f"rId{rid_num}")
+        new_rel.set("Type", comments_rel_type)
+        new_rel.set("Target", "comments.xml")
+        out_members[rels_name] = ET.tostring(rels_root, encoding="utf-8", xml_declaration=True)
+
+    # Ensure `[Content_Types].xml` declares `/word/comments.xml`
+    ct_name = "[Content_Types].xml"
+    ct_ns = "http://schemas.openxmlformats.org/package/2006/content-types"
+    comments_ct = "application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml"
+    if ct_name in out_members:
+        ct_root = _parse_xml_bytes_safe(out_members[ct_name])
+        has_ct = any(str(ov.get("PartName") or "").lower() == "/word/comments.xml" for ov in ct_root)
+        if not has_ct:
+            ET.register_namespace("", ct_ns)
+            ov_el = ET.SubElement(ct_root, f"{{{ct_ns}}}Override")
+            ov_el.set("PartName", "/word/comments.xml")
+            ov_el.set("ContentType", comments_ct)
+            out_members[ct_name] = ET.tostring(ct_root, encoding="utf-8", xml_declaration=True)
+
+    return out_members
 
 
 # ---------------------------------------------------------------------------
@@ -2955,12 +4084,15 @@ def run_book_update_pipeline(
     output_dir: Union[str, Path],
     baseline_table_path: Optional[Union[str, Path]] = None,
     baseline_group_label: str = "auto",
+    template_xlsx_path: Optional[Union[str, Path]] = None,
     date_suffix: str = "",
     export_highlight_copy: bool = True,
     export_baseline_snapshot: bool = True,
-    enable_ai_conflict_assist: bool = False,
+    insert_word_comments: bool = True,
+    enable_ai_conflict_assist: bool = True,
     api_key_pool: Any = None,
     model_name: str = "gemini-2.5-flash",
+    api_mode: str = "auto",
     lang: str = "",
     log_fn: Optional[Callable[[str], None]] = None,
     progress_fn: Optional[Callable[[float, str], None]] = None,
@@ -3010,6 +4142,37 @@ def run_book_update_pipeline(
     eff_date = raw_dt or datetime.now().strftime("%Y%m%d")
     snap_mmdd = eff_date[4:8] if re.fullmatch(r"20\d{6}", eff_date) else eff_date
 
+    # Smart safeguard: if user placed a bilingual template `.xlsx` (`五大项英文模板+批注改点.xlsx`) into `baseline_table_path`,
+    # automatically reroute it to `template_xlsx_path` instead of failing header detection!
+    eff_baseline_path: Optional[Path] = Path(baseline_table_path).resolve() if (baseline_table_path and str(baseline_table_path).strip()) else None
+    eff_template_path: Optional[Path] = Path(template_xlsx_path).resolve() if (template_xlsx_path and str(template_xlsx_path).strip()) else None
+    if eff_baseline_path is not None and eff_baseline_path.is_file() and is_bilingual_template_table(eff_baseline_path):
+        if eff_template_path is None:
+            eff_template_path = eff_baseline_path
+            _log(f"ℹ️ 识别到所选底表 `{eff_baseline_path.name}` 为《五大项中英摘编模板》，已自动切换为中英模板辅助定位模式。")
+        eff_baseline_path = None
+
+    # Auto-discover sibling `*模板*.xlsx` next to book folder if none explicitly specified
+    if eff_template_path is None:
+        search_roots = {book_files[0].parent, book_files[0].parent.parent, corp_p.parent}
+        for sr in search_roots:
+            if sr and sr.is_dir():
+                for cand_x in sorted(sr.glob("*.xlsx")):
+                    if not cand_x.name.startswith(("~$", *_SKIP_XLSX_PREFIXES)) and is_bilingual_template_table(cand_x):
+                        eff_template_path = cand_x.resolve()
+                        _log(f"📐 自动发现同目录《中英摘编参考模板》：{eff_template_path.name}")
+                        break
+            if eff_template_path is not None:
+                break
+
+    # Normalize `api_key_pool` to support any number of keys (`1..N`)
+    eff_pool: Optional[ApiKeyPool] = None
+    if enable_ai_conflict_assist and api_key_pool is not None and ApiKeyPool is not None:
+        try:
+            eff_pool = api_key_pool if isinstance(api_key_pool, ApiKeyPool) else ApiKeyPool(api_key_pool)
+        except Exception:
+            eff_pool = None
+
     # 1. Load latest trilingual corpus & build inverted index
     _prog(8.0, "正在并发读取最新三语总库并构建倒排索引...")
     corpus_rows, zh_map, en_map = _load_trilingual_corpus(corp_p, log_fn=_log)
@@ -3045,7 +4208,17 @@ def run_book_update_pipeline(
         parsed_books.append((bf, members, doc_root, q_paras, fn_notes))
         _log(f"  📖 [{b_idx + 1}/{len(book_files)}] {bf.name}：识别神话引文段落 {len(q_paras)} 段（{seg_cnt} 处连续引文片段）")
 
-    has_baseline = bool(baseline_table_path and str(baseline_table_path).strip())
+    # 2.5 Attach 1-to-1 Bilingual Template Hints (`五大项英文模板+批注改点.xlsx`) if available
+    if eff_template_path is not None and eff_template_path.is_file():
+        try:
+            _prog(28.0, f"正在解析中英摘编模板：{eff_template_path.name}...")
+            sec_blocks = _load_bilingual_template_blocks(eff_template_path)
+            enriched_cnt = _attach_template_hints_to_books(parsed_books, sec_blocks, log_fn=_log)
+            _log(f"✨ 中英摘编模板已挂载：共为 {enriched_cnt} 处外文引文片段提供精确中英边界与改主语参考。")
+        except Exception as ex:
+            _log(f"⚠️ 读取中英摘编模板失败（将继续使用纯总库检索）：{ex}")
+
+    has_baseline = bool(eff_baseline_path is not None and eff_baseline_path.is_file())
     mode_name = "baseline_three_way" if has_baseline else "direct_corpus"
     selected_baseline_label = ""
 
@@ -3067,7 +4240,8 @@ def run_book_update_pipeline(
     baseline_groups: List[Dict[str, Any]] = []
 
     if mode_name == "baseline_three_way":
-        base_p = Path(baseline_table_path).resolve()  # type: ignore[arg-type]
+        base_p = eff_baseline_path  # type: ignore[assignment]
+        assert base_p is not None
         _prog(35.0, f"正在读取《神话段落检查底表》：{base_p.name}...")
         baseline_raw_rows = _read_table_rows_any(base_p)
         baseline_groups = _detect_groups_from_rows(baseline_raw_rows)
@@ -3153,7 +4327,6 @@ def run_book_update_pipeline(
             [be.old_tgt_norm for be in baseline_entries],
             [be.words_low for be in baseline_entries],
         )
-        # Cache tokenized `(old_tokens, new_tokens)` only for the changed baseline rows!
         changed_tok_cache: Dict[int, Tuple[List[MergeToken], List[MergeToken]]] = {}
         for be in baseline_entries:
             if be.changed:
@@ -3162,7 +4335,6 @@ def run_book_update_pipeline(
                     _tokenize_plain_with_footnotes(be.latest_tgt),
                 )
 
-        # Track references to changed baseline rows across books for `涉及改点段落汇总表`
         ref_books_by_row: Dict[int, Counter[str]] = defaultdict(Counter)
         row_in_slice_updated: Set[int] = set()
         row_in_slice_conflict: Set[int] = set()
@@ -3184,7 +4356,6 @@ def run_book_update_pipeline(
                     ns = _norm_compare_text(seg.clean_text)
                     best_ri, conf = base_index.find_best(ns)
                     if best_ri < 0 or conf < 0.60:
-                        # Fallback check directly against latest corpus in case a quote wasn't in the baseline sheet
                         c_ri, c_conf = corpus_index.find_best(ns)
                         if c_ri >= 0 and c_conf == 1.0:
                             exact_unchanged_count += 1
@@ -3199,6 +4370,7 @@ def run_book_update_pipeline(
                             "new_snippet": "",
                             "suggested_text": _norm_ws_only(_format_segment_with_footnotes_visible(seg)),
                             "reason": "未在《神话段落检查底表》中匹配到对应段落，已原样保留并请人工核查",
+                            "zh_ref": seg.tmpl_hint.zh_seg if seg.tmpl_hint else "",
                         }
                         manual_review_items.append(m_item)
                         seg_plans_for_p.append(RenderedSegmentPlan(
@@ -3210,7 +4382,6 @@ def run_book_update_pipeline(
 
                     be = baseline_entries[best_ri]
                     if not be.changed:
-                        # CRITICAL GUARANTEE: Unchanged corpus paragraph -> DO NOTHING, 0 false diffs!
                         exact_unchanged_count += 1
                         seg_plans_for_p.append(RenderedSegmentPlan(
                             updated=False,
@@ -3222,7 +4393,7 @@ def run_book_update_pipeline(
                     ref_books_by_row[best_ri][book_short] += 1
                     old_toks, new_toks = changed_tok_cache[best_ri]
                     bk_toks = _tokenize_rich_segment(seg, fallback_rpr=qp.base_rpr)
-                    s0, s1 = _locate_excerpt_slice_in_tokens(old_toks, bk_toks)
+                    s0, s1 = _locate_excerpt_slice_in_tokens(old_toks, bk_toks, tmpl_hint=seg.tmpl_hint)
                     n0, n1 = _project_slice_to_new_tokens(old_toks, new_toks, s0, s1)
                     old_slice = old_toks[s0:s1]
                     new_slice = new_toks[n0:n1]
@@ -3243,12 +4414,13 @@ def run_book_update_pipeline(
                         old_slice=old_slice,
                         new_slice=new_slice,
                         book_meta=(bf.name, qp.para_idx, qp.citation_text),
-                        enable_ai_conflict_assist=enable_ai_conflict_assist,
-                        api_key_pool=api_key_pool,
+                        enable_ai_conflict_assist=bool(eff_pool is not None),
+                        api_key_pool=eff_pool,
                         model_name=model_name,
                         log_fn=_log,
                     )
                     plan.matched_ref_id = best_ri
+                    plan = _sanity_validate_segment_plan(seg, plan, (bf.name, qp.para_idx, qp.citation_text))
                     preserved_book_edits_count += plan.preserved_edits_count
 
                     if plan.manual_review_item is not None:
@@ -3285,7 +4457,6 @@ def run_book_update_pipeline(
                 book_plans_2d.append(seg_plans_for_p)
             per_book_plans.append((q_paras, book_plans_2d, fn_notes))
 
-        # Build `涉及改点段落汇总表` rows for all changed baseline paragraphs (referenced or in baseline)
         for be in baseline_entries:
             if not be.changed:
                 continue
@@ -3312,7 +4483,8 @@ def run_book_update_pipeline(
 
     else:
         # 3B. Mode B (`direct_corpus` — no baseline check sheet provided)
-        _log("🧭 当前未提供历史《神话段落检查底表》，已启用「无底表总库直连倒排检索模式」。")
+        ai_status_str = f"已启用 AI 智能边界与主语裁决（并发密钥池：{len(eff_pool)} 个 Key）" if eff_pool is not None else "离线规则模式（未配置或未启用 AI Key）"
+        _log(f"🧭 当前未提供历史外文底表，已启用「总库直连检索模式」｜ {ai_status_str}")
         corp_tok_cache: Dict[int, List[MergeToken]] = {}
         matched_corpus_order: List[int] = []
         matched_corpus_seen: Set[int] = set()
@@ -3320,23 +4492,159 @@ def run_book_update_pipeline(
         changed_cids: Set[int] = set()
         conflict_cids: Set[int] = set()
 
+        def _locate_best_corpus_cid(seg_obj: RichSegment, ns_txt: str) -> Tuple[int, float]:
+            # If bilingual template hint is attached, try matching Chinese excerpt against corpus Chinese first!
+            if seg_obj.tmpl_hint and seg_obj.tmpl_hint.zh_seg:
+                zh_q = _norm_compare_text(seg_obj.tmpl_hint.zh_seg)
+                if len(zh_q) >= 12:
+                    zh_exact = zh_index.find_exact_substring_hits(zh_q)
+                    if not zh_exact and len(zh_q) >= 28:
+                        # Sentence 1 might have rewritten subject in Chinese; probe body tail!
+                        zh_exact = zh_index.find_exact_substring_hits(zh_q[len(zh_q) // 3:])
+                    if len(zh_exact) == 1:
+                        return zh_exact[0], 0.99
+                    if len(zh_exact) > 1:
+                        # Tie-break among candidate rows by target-language word overlap
+                        q_wset = set(_extract_words_lower(ns_txt))
+                        best_c = max(zh_exact, key=lambda idx_c: len(q_wset & corpus_rows[idx_c].word_set))
+                        return best_c, 0.98
+                    z_cid, z_sc = zh_index.find_best(zh_q)
+                    if z_cid >= 0 and z_sc >= 0.72:
+                        return z_cid, z_sc
+            return corpus_index.find_best(ns_txt)
+
+        # Pass 1: Locate slices & collect deduplicated hard boundary/subject candidates for concurrent AI arbitration
+        # Key: `(ns_txt, cid)` -> `(book_vis_txt, cand_slice_txt, CorpusRow, Optional[TemplateSegmentHint])`
+        pending_ai_jobs: Dict[Tuple[str, int], Tuple[str, str, CorpusRow, Optional[TemplateSegmentHint]]] = {}
+        precomputed_slices: Dict[Tuple[int, int, int], Tuple[int, float, int, int]] = {}
+
+        for b_idx, (_bf, _members, _root, q_paras, _fn_notes) in enumerate(parsed_books):
+            for q_i, qp in enumerate(q_paras):
+                for s_i, seg in enumerate(qp.segments):
+                    if not seg.clean_text.strip():
+                        continue
+                    ns = _norm_compare_text(seg.clean_text)
+                    exact_hits = corpus_index.find_exact_substring_hits(ns)
+                    if exact_hits:
+                        precomputed_slices[(b_idx, q_i, s_i)] = (exact_hits[0], 1.0, -1, -1)
+                        continue
+
+                    cid, conf = _locate_best_corpus_cid(seg, ns)
+                    if cid < 0 or conf < 0.55:
+                        precomputed_slices[(b_idx, q_i, s_i)] = (-1, conf, 0, 0)
+                        continue
+
+                    if cid not in corp_tok_cache:
+                        corp_tok_cache[cid] = _tokenize_plain_with_footnotes(corpus_rows[cid].tgt)
+                    c_toks = corp_tok_cache[cid]
+                    b_toks = _tokenize_rich_segment(seg, fallback_rpr=qp.base_rpr)
+                    c0, c1 = _locate_excerpt_slice_in_tokens(
+                        c_toks, b_toks, tmpl_hint=seg.tmpl_hint, corpus_row=corpus_rows[cid]
+                    )
+                    precomputed_slices[(b_idx, q_i, s_i)] = (cid, conf, c0, c1)
+
+                    if eff_pool is not None and c1 > c0:
+                        raw_sl = c_toks[c0:c1]
+                        b_sents_chk = _split_tokens_into_sentences(b_toks)
+                        c_sents_chk = _split_tokens_into_sentences(raw_sl)
+                        b_s1_chk = b_toks[b_sents_chk[0][0]:b_sents_chk[0][1]] if b_sents_chk else b_toks
+                        c_s1_chk = raw_sl[c_sents_chk[0][0]:c_sents_chk[0][1]] if c_sents_chk else raw_sl
+                        b_rest_chk = b_toks[b_sents_chk[0][1]:] if len(b_sents_chk) >= 2 else []
+                        c_rest_chk = raw_sl[c_sents_chk[0][1]:] if len(c_sents_chk) >= 2 else []
+
+                        # Skip confirmed Wackernagel/opening connector omissions with 1-to-1 sentence alignment (handled 100% deterministically)
+                        if _check_opening_connector_omission(b_s1_chk, c_s1_chk) and len(b_sents_chk) == len(c_sents_chk):
+                            continue
+
+                        t_fl = _compute_template_boundary_flags(seg.tmpl_hint, corpus_rows[cid])
+                        # Skip pre-comma/colon ordinal/connector-stripped excerpts whose opening 3+ words already match 1-to-1 and sentence counts match (`Másodszor, tudnotok...` -> `Tudnotok...`)
+                        if (
+                            c0 > 0
+                            and c_toks[c0 - 1].core in (",", "，", ":", "：", ";", "；")
+                            and len(b_s1_chk) >= 3
+                            and len(c_s1_chk) >= 3
+                            and [t.low for t in b_s1_chk[:3]] == [t.low for t in c_s1_chk[:3]]
+                            and len(b_sents_chk) == len(c_sents_chk)
+                            and (c1 == len(c_toks) or t_fl["ends_at_para_end"])
+                        ):
+                            continue
+                        if (
+                            t_fl["starts_at_para_start"]
+                            and t_fl["ends_at_para_end"]
+                            and not t_fl["s1_editorial_rewrite"]
+                            and c0 == 0
+                            and c1 == len(c_toks)
+                        ):
+                            continue
+
+                        s1_diff = not _tokens_match_modulo_dash_and_init_case(b_s1_chk, c_s1_chk, allow_init_case_diff=True)
+                        sl_surface = _tokens_slice_surface(raw_sl)
+                        len_ratio = len(sl_surface) / max(1, len(seg.clean_text.strip()))
+
+                        needs_ai = (
+                            (c0 > 0 and s1_diff)
+                            or (c1 < len(c_toks) and len(b_sents_chk) != len(c_sents_chk))
+                            or t_fl["s1_editorial_rewrite"]
+                            or t_fl["cut_after_colon"]
+                            or len_ratio < 0.86
+                            or len_ratio > 1.16
+                            or (s1_diff and len(b_sents_chk) >= 2 and _tokens_match_modulo_dash_and_init_case(b_rest_chk, c_rest_chk))
+                            or (c0 > 0 and b_toks[0].low != raw_sl[0].low)
+                        )
+                        if needs_ai and (ns, cid) not in pending_ai_jobs:
+                            pending_ai_jobs[(ns, cid)] = (
+                                seg.clean_text.strip(),
+                                sl_surface,
+                                corpus_rows[cid],
+                                seg.tmpl_hint,
+                            )
+
+        ai_verdict_cache: Dict[Tuple[str, int], Dict[str, str]] = {}
+        if pending_ai_jobs and eff_pool is not None:
+            pool_workers = max(1, min(12, len(eff_pool)))
+            _prog(48.0, f"正在调用 AI 并发裁决 {len(pending_ai_jobs)} 处疑难截取/改主语边界（{len(eff_pool)} Key 并发）...")
+            _log(f"🤖 启动 AI 智能边界与主语微调裁决：去重后共 {len(pending_ai_jobs)} 处疑难片段（并发线程：{pool_workers}）...")
+
+            def _run_one_ai(job_item: Tuple[Tuple[str, int], Tuple[str, str, CorpusRow, Optional[TemplateSegmentHint]]]) -> Tuple[Tuple[str, int], Optional[Dict[str, str]]]:
+                j_key, (b_txt, sl_txt, cr_obj, th_obj) = job_item
+                try:
+                    res_d = _call_ai_mode_b_arbiter_single(
+                        book_text=b_txt,
+                        cand_slice_text=sl_txt,
+                        corpus_row=cr_obj,
+                        tmpl_hint=th_obj,
+                        api_key_pool=eff_pool,
+                        model_name=model_name,
+                        api_mode=api_mode,
+                    )
+                    return j_key, res_d
+                except Exception as ex_ai:
+                    _log(f"  ⚠️ AI 裁决单条回退本地规则：{ex_ai}")
+                    return j_key, None
+
+            with ThreadPoolExecutor(max_workers=pool_workers) as ex_pool:
+                for j_k, j_res in ex_pool.map(_run_one_ai, list(pending_ai_jobs.items())):
+                    if j_res is not None:
+                        ai_verdict_cache[j_k] = j_res
+            _log(f"✅ AI 疑难边界裁决完成：成功获取 {len(ai_verdict_cache)}/{len(pending_ai_jobs)} 条裁决结果。")
+
+        # Pass 2: Execute segment merging & post-merge sanity self-check across all books
         for b_idx, (bf, _members, _root, q_paras, fn_notes) in enumerate(parsed_books):
-            pct = 40.0 + (b_idx / max(1, len(parsed_books))) * 34.0
-            _prog(pct, f"正在直连三语总库检索合并第 {b_idx + 1}/{len(parsed_books)} 册：{bf.name}...")
+            pct = 56.0 + (b_idx / max(1, len(parsed_books))) * 20.0
+            _prog(pct, f"正在合并与自检第 {b_idx + 1}/{len(parsed_books)} 册：{bf.name}...")
             book_short = bf.stem
             book_plans_2d = []
 
-            for qp in q_paras:
+            for q_i, qp in enumerate(q_paras):
                 seg_plans_for_p = []
-                for seg in qp.segments:
+                for s_i, seg in enumerate(qp.segments):
                     if not seg.clean_text.strip():
                         seg_plans_for_p.append(RenderedSegmentPlan(updated=False, merged_clean_text=seg.clean_text))
                         continue
 
                     ns = _norm_compare_text(seg.clean_text)
-                    exact_hits = corpus_index.find_exact_substring_hits(ns)
-                    if exact_hits:
-                        cid = exact_hits[0]
+                    cid, conf, c0, c1 = precomputed_slices.get((b_idx, q_i, s_i), (-1, 0.0, 0, 0))
+                    if cid >= 0 and c0 == -1 and c1 == -1:
                         if cid not in matched_corpus_seen:
                             matched_corpus_seen.add(cid)
                             matched_corpus_order.append(cid)
@@ -3349,8 +4657,7 @@ def run_book_update_pipeline(
                         ))
                         continue
 
-                    cid, conf = corpus_index.find_best(ns)
-                    if cid < 0 or conf < 0.58:
+                    if cid < 0 or conf < 0.55:
                         m_item = {
                             "book_name": bf.name,
                             "para_idx": qp.para_idx,
@@ -3360,6 +4667,7 @@ def run_book_update_pipeline(
                             "new_snippet": "",
                             "suggested_text": _norm_ws_only(_format_segment_with_footnotes_visible(seg)),
                             "reason": "无底表模式：未在最新三语总库中检索到高置信度对应段落，已原样保留并请人工核查",
+                            "zh_ref": seg.tmpl_hint.zh_seg if seg.tmpl_hint else "",
                         }
                         manual_review_items.append(m_item)
                         seg_plans_for_p.append(RenderedSegmentPlan(
@@ -3374,20 +4682,20 @@ def run_book_update_pipeline(
                         matched_corpus_order.append(cid)
                     ref_books_by_cid[cid][book_short] += 1
 
-                    if cid not in corp_tok_cache:
-                        corp_tok_cache[cid] = _tokenize_plain_with_footnotes(corpus_rows[cid].tgt)
                     c_toks = corp_tok_cache[cid]
-                    b_toks = _tokenize_rich_segment(seg, fallback_rpr=qp.base_rpr)
-                    c0, c1 = _locate_excerpt_slice_in_tokens(c_toks, b_toks)
-                    c_slice = c_toks[c0:c1]
-
+                    ai_verd = ai_verdict_cache.get((ns, cid))
                     plan = _direct_corpus_merge_segment(
                         seg=seg,
                         base_rpr=qp.base_rpr,
-                        corp_slice=c_slice,
+                        c_toks=c_toks,
+                        c0=c0,
+                        c1=c1,
                         book_meta=(bf.name, qp.para_idx, qp.citation_text),
+                        corpus_row=corpus_rows[cid],
+                        ai_verdict=ai_verd,
                     )
                     plan.matched_ref_id = cid
+                    plan = _sanity_validate_segment_plan(seg, plan, (bf.name, qp.para_idx, qp.citation_text))
                     preserved_book_edits_count += plan.preserved_edits_count
 
                     if plan.manual_review_item is not None:
@@ -3400,7 +4708,7 @@ def run_book_update_pipeline(
                         vis_before = _format_segment_with_footnotes_visible(seg)
                         vis_after = _format_pieces_with_footnotes_visible(plan.pieces)
                         sent_pairs = _extract_sentence_diff_pairs(vis_before, vis_after)
-                        rem_parts = ["无底表直连更新"]
+                        rem_parts = ["AI+模板辅助同步" if ai_verd else "无底表直连更新"]
                         if plan.preserved_edits_count > 0:
                             rem_parts.append(f"已保留原书局部微调 {plan.preserved_edits_count} 处")
                         if seg.footnotes:
@@ -3412,7 +4720,7 @@ def run_book_update_pipeline(
                                 "citation": qp.citation_text,
                                 "before_sent": sb_s,
                                 "after_sent": sa_s,
-                                "status": "已直连同步(含复核项)" if plan.manual_review_item else "已直连同步",
+                                "status": "已同步(含批注复核)" if plan.manual_review_item else "已自动同步",
                                 "remark": "；".join(rem_parts),
                             })
                     else:
@@ -3428,7 +4736,7 @@ def run_book_update_pipeline(
         for cid in all_involved_cids:
             cr = corpus_rows[cid]
             ref_desc = "；".join(f"{bk} ({cnt}次)" for bk, cnt in ref_books_by_cid[cid].items())
-            scope_desc = "是（已同步更新单语稿截取片段）" if cid in changed_cids else "是（疑似改主语已保护，待人工确认）"
+            scope_desc = "是（已同步更新单语稿截取片段）" if cid in changed_cids else "是（疑难截取/改主语已保护并加批注）"
             para_summary_records.append({
                 "sheet_row": f"总库#{cid + 1}",
                 "src_file": cr.src_file,
@@ -3461,8 +4769,10 @@ def run_book_update_pipeline(
                 changed=False,
             ))
 
-    # 4. Write clean updated `.docx` (`更新后单语稿/`) and optional yellow-highlighted `.docx` (`更新黄底审阅稿/`)
+    # 4. Write clean updated `.docx` (`更新后单语稿/`, with optional Word `<w:comment>` on review items)
+    #    and optional yellow-highlighted `.docx` (`更新黄底审阅稿/`)
     _prog(78.0, "正在外科手术式写入《更新后单语稿》" + ("与《更新黄底审阅稿》..." if export_highlight_copy else "..."))
+    total_comments_injected = 0
     for b_idx, (bf, members, doc_root, _q_paras_orig, _fn_notes) in enumerate(parsed_books):
         q_paras, book_plans_2d, _ = per_book_plans[b_idx]
         any_para_updated = any(
@@ -3470,8 +4780,12 @@ def run_book_update_pipeline(
             for p_plans in book_plans_2d
             for plan in p_plans
         )
-        if not any_para_updated:
-            # Byte-identical copy when zero segments changed in this volume!
+        has_review_comments = bool(insert_word_comments and any(
+            plan.manual_review_item is not None
+            for p_plans in book_plans_2d
+            for plan in p_plans
+        ))
+        if not any_para_updated and not has_review_comments:
             _write_docx_members(updated_books_dir / bf.name, members, members["word/document.xml"])
             if export_highlight_copy:
                 _write_docx_members(highlight_books_dir / bf.name, members, members["word/document.xml"])
@@ -3481,6 +4795,7 @@ def run_book_update_pipeline(
             hl_root = copy.deepcopy(doc_root)
             hl_body = hl_root.find(f"{W}body")
             hl_p_list = hl_body.findall(f"{W}p") if hl_body is not None else []
+            hl_comments: List[Tuple[ET.Element, Dict[str, Any]]] = []
             for q_i, qp in enumerate(q_paras):
                 if any(pl.updated for pl in book_plans_2d[q_i]):
                     _surgically_replace_paragraph_runs(
@@ -3489,9 +4804,16 @@ def run_book_update_pipeline(
                         book_plans_2d[q_i],
                         highlight_mode=True,
                     )
-            _write_docx_members(highlight_books_dir / bf.name, members, _serialize_doc_xml(hl_root))
+                if insert_word_comments:
+                    for pl in book_plans_2d[q_i]:
+                        if pl.manual_review_item is not None and qp.para_idx < len(hl_p_list):
+                            hl_comments.append((hl_p_list[qp.para_idx], pl.manual_review_item))
+                            break
+            hl_members = _inject_word_comments_into_docx(members, hl_root, hl_comments) if hl_comments else members
+            _write_docx_members(highlight_books_dir / bf.name, hl_members, _serialize_doc_xml(hl_root))
 
         # Mutate `doc_root` for clean `更新后单语稿/`
+        clean_comments: List[Tuple[ET.Element, Dict[str, Any]]] = []
         for q_i, qp in enumerate(q_paras):
             if any(pl.updated for pl in book_plans_2d[q_i]):
                 _surgically_replace_paragraph_runs(
@@ -3500,9 +4822,17 @@ def run_book_update_pipeline(
                     book_plans_2d[q_i],
                     highlight_mode=False,
                 )
-        _write_docx_members(updated_books_dir / bf.name, members, _serialize_doc_xml(doc_root))
+            if insert_word_comments:
+                for pl in book_plans_2d[q_i]:
+                    if pl.manual_review_item is not None:
+                        clean_comments.append((qp.p_el, pl.manual_review_item))
+                        break
+        total_comments_injected += len(clean_comments)
+        clean_members = _inject_word_comments_into_docx(members, doc_root, clean_comments) if clean_comments else members
+        _write_docx_members(updated_books_dir / bf.name, clean_members, _serialize_doc_xml(doc_root))
 
-    _log(f"📄 已导出纯净版《更新后单语稿》：{len(book_files)} 册 -> {updated_books_dir.name}/")
+    comment_note = f"（已为 {total_comments_injected} 处需人工核对段落插入 Word 批注）" if total_comments_injected else ""
+    _log(f"📄 已导出纯净版《更新后单语稿》：{len(book_files)} 册 -> {updated_books_dir.name}/ {comment_note}")
     if export_highlight_copy:
         _log(f"🟨 已导出审阅版《更新黄底审阅稿》：{len(book_files)} 册 -> {highlight_books_dir.name}/")
 
@@ -3677,13 +5007,16 @@ def run_book_update_pipeline(
     _log(
         f"📊 统计完成（耗时 {elapsed:.2f}s）：扫描引文 {total_quotes_scanned} 处 ｜ 未改动原样跳过 {exact_unchanged_count} 处 ｜ "
         f"截取外改动跳过 {outside_excerpt_skipped_count} 处 ｜ 实际更新 {updated_quotes_count} 处（{updated_sentences_count} 句） ｜ "
-        f"保留原书微调 {preserved_book_edits_count} 处 ｜ 人工复核 {manual_review_count} 处。"
+        f"保留原书微调 {preserved_book_edits_count} 处 ｜ 人工复核 {manual_review_count} 处"
+        + (f"（已插入 Word 批注 {total_comments_injected} 处）" if total_comments_injected else "")
+        + "。"
     )
     _prog(100.0, "✅ 书籍同步更新与闭环校验全部完成！")
 
     return {
         "mode": mode_name,
         "selected_baseline_label": selected_baseline_label,
+        "template_used": str(eff_template_path) if eff_template_path is not None else "",
         "book_count": len(book_files),
         "total_quotes_scanned": total_quotes_scanned,
         "exact_unchanged_count": exact_unchanged_count,
@@ -3693,6 +5026,7 @@ def run_book_update_pipeline(
         "updated_sentences_count": updated_sentences_count,
         "preserved_book_edits_count": preserved_book_edits_count,
         "manual_review_count": manual_review_count,
+        "injected_comments_count": total_comments_injected,
         "self_check_passed": self_check_passed,
         "self_check_details": self_check_details,
         "output_dir": str(out_p),

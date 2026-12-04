@@ -35,11 +35,13 @@ import win_dnd as _win_dnd_mod
 try:
     from book_updater import (
         inspect_baseline_table_groups,
+        is_bilingual_template_table,
         run_book_update_pipeline,
         smart_detect_book_update_inputs,
     )
 except ImportError:
     inspect_baseline_table_groups = None  # type: ignore[assignment]
+    is_bilingual_template_table = None  # type: ignore[assignment]
     run_book_update_pipeline = None  # type: ignore[assignment]
     smart_detect_book_update_inputs = None  # type: ignore[assignment]
 
@@ -53,7 +55,7 @@ AUTO_BASELINE_LABEL = "自动识别 (推荐)"
 
 def _ensure_book_updater_loaded() -> bool:
     """Ensure `book_updater` symbols are imported into module globals."""
-    global inspect_baseline_table_groups, run_book_update_pipeline, smart_detect_book_update_inputs
+    global inspect_baseline_table_groups, is_bilingual_template_table, run_book_update_pipeline, smart_detect_book_update_inputs
     if (
         callable(inspect_baseline_table_groups)
         and callable(smart_detect_book_update_inputs)
@@ -63,6 +65,7 @@ def _ensure_book_updater_loaded() -> bool:
     try:
         mod = importlib.import_module("book_updater")
         inspect_baseline_table_groups = getattr(mod, "inspect_baseline_table_groups", None)
+        is_bilingual_template_table = getattr(mod, "is_bilingual_template_table", None)
         smart_detect_book_update_inputs = getattr(mod, "smart_detect_book_update_inputs", None)
         run_book_update_pipeline = getattr(mod, "run_book_update_pipeline", None)
         return callable(run_book_update_pipeline)
@@ -193,6 +196,7 @@ class BookUpdateTabPanel:
         self.corpus_dir_var = tk.StringVar(value="")
         self.baseline_file_var = tk.StringVar(value="")
         self.baseline_group_var = tk.StringVar(value=AUTO_BASELINE_LABEL)
+        self.template_file_var = tk.StringVar(value="")
         self.output_dir_var = tk.StringVar(value="")
 
         # Options (non-path toggles persisted in settings)
@@ -200,7 +204,8 @@ class BookUpdateTabPanel:
         self.date_var = tk.StringVar(value=datetime.now().strftime("%Y%m%d"))
         self.export_highlight_var = tk.BooleanVar(value=bool(cfg.get("book_upd_export_highlight", True)))
         self.export_baseline_snap_var = tk.BooleanVar(value=bool(cfg.get("book_upd_export_baseline_snapshot", True)))
-        self.enable_ai_conflict_var = tk.BooleanVar(value=bool(cfg.get("book_upd_enable_ai_conflict", False)))
+        self.enable_ai_conflict_var = tk.BooleanVar(value=bool(cfg.get("book_upd_enable_ai_v2", True)))
+        self.insert_comments_var = tk.BooleanVar(value=bool(cfg.get("book_upd_insert_word_comments", True)))
 
         # Live summary, progress, timer & stage vars
         self.summary_var = tk.StringVar(
@@ -220,6 +225,7 @@ class BookUpdateTabPanel:
         self.corpus_dir_var.trace_add("write", self._schedule_summary_refresh)
         self.baseline_file_var.trace_add("write", self._on_baseline_path_changed)
         self.baseline_group_var.trace_add("write", self._schedule_summary_refresh)
+        self.template_file_var.trace_add("write", self._schedule_summary_refresh)
 
         app_dnd = getattr(app, "dnd", None)
         if app_dnd is not None or callable(getattr(_win_dnd_mod, "register_drop_target", None)):
@@ -231,7 +237,9 @@ class BookUpdateTabPanel:
         return {
             "book_upd_export_highlight": bool(self.export_highlight_var.get()),
             "book_upd_export_baseline_snapshot": bool(self.export_baseline_snap_var.get()),
+            "book_upd_enable_ai_v2": bool(self.enable_ai_conflict_var.get()),
             "book_upd_enable_ai_conflict": bool(self.enable_ai_conflict_var.get()),
+            "book_upd_insert_word_comments": bool(self.insert_comments_var.get()),
         }
 
     def _save_app_settings(self) -> None:
@@ -442,13 +450,33 @@ class BookUpdateTabPanel:
             command=self._clear_baseline_file,
         ).pack(side=tk.LEFT)
 
-        # Row 3: 输出保存目录
+        # Row 3: 中英摘编模板（可选，如《五大项英文模板+批注改点.xlsx》）
+        self.lbl_template_file = ttk.Label(paths_grid, text="中英摘编模板（可选）：")
+        self.lbl_template_file.grid(row=3, column=0, sticky=tk.W, pady=2)
+        self.ent_template_file = ttk.Entry(paths_grid, textvariable=self.template_file_var)
+        self.ent_template_file.grid(row=3, column=1, sticky=tk.EW, pady=2, padx=(4, 6))
+        tpl_btns = ttk.Frame(paths_grid)
+        tpl_btns.grid(row=3, column=2, sticky=tk.W, pady=2)
+        ttk.Button(
+            tpl_btns,
+            text="选模板.xlsx",
+            style="Compact.TButton",
+            command=self._browse_template_file,
+        ).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(
+            tpl_btns,
+            text="清空",
+            style="Compact.TButton",
+            command=self._clear_template_file,
+        ).pack(side=tk.LEFT)
+
+        # Row 4: 输出保存目录
         self.lbl_output_dir = ttk.Label(paths_grid, text="输出保存目录：")
-        self.lbl_output_dir.grid(row=3, column=0, sticky=tk.W, pady=2)
+        self.lbl_output_dir.grid(row=4, column=0, sticky=tk.W, pady=2)
         self.ent_output_dir = ttk.Entry(paths_grid, textvariable=self.output_dir_var)
-        self.ent_output_dir.grid(row=3, column=1, sticky=tk.EW, pady=2, padx=(4, 6))
+        self.ent_output_dir.grid(row=4, column=1, sticky=tk.EW, pady=2, padx=(4, 6))
         out_btns = ttk.Frame(paths_grid)
-        out_btns.grid(row=3, column=2, sticky=tk.W, pady=2)
+        out_btns.grid(row=4, column=2, sticky=tk.W, pady=2)
         ttk.Button(
             out_btns,
             text="浏览...",
@@ -532,8 +560,25 @@ class BookUpdateTabPanel:
         opt_row3.pack(fill=tk.X, pady=(2, 0))
         ttk.Checkbutton(
             opt_row3,
-            text="冲突句启用 AI 语义辅助融合（使用系统设置中的 API 密钥池，仍列入人工复核表）",
+            text="启用 AI 智能识别截取边界、句中连词与改主语（并发调用密钥池内全部 API Key，不限个数，强烈推荐开启）",
             variable=self.enable_ai_conflict_var,
+            command=self._save_app_settings,
+        ).pack(side=tk.LEFT, padx=(0, 8))
+        open_api_dlg = getattr(self.app, "_open_api_pool_dialog", None)
+        if callable(open_api_dlg):
+            ttk.Button(
+                opt_row3,
+                text="配置 API 密钥池...",
+                style="Compact.TButton",
+                command=open_api_dlg,
+            ).pack(side=tk.LEFT)
+
+        opt_row4 = ttk.Frame(opt_frame)
+        opt_row4.pack(fill=tk.X, pady=(2, 0))
+        ttk.Checkbutton(
+            opt_row4,
+            text="疑难/改主语冲突段直接在《更新后单语稿》插入 Word 原生批注（保留安全文本并方便在 Word 中逐个点击定位）",
+            variable=self.insert_comments_var,
             command=self._save_app_settings,
         ).pack(side=tk.LEFT)
 
@@ -624,6 +669,8 @@ class BookUpdateTabPanel:
             (self.ent_corpus_dir, self._on_drop_corpus_dir),
             (self.lbl_baseline_file, self._on_drop_baseline_file),
             (self.ent_baseline_file, self._on_drop_baseline_file),
+            (self.lbl_template_file, self._on_drop_template_file),
+            (self.ent_template_file, self._on_drop_template_file),
             (self.lbl_output_dir, self._on_drop_output_dir),
             (self.ent_output_dir, self._on_drop_output_dir),
         ]
@@ -682,6 +729,7 @@ class BookUpdateTabPanel:
         book_files = [str(x).strip() for x in (detected.get("book_files") or []) if str(x).strip()]
         corpus_dir = str(detected.get("corpus_dir") or "").strip()
         baseline_file = str(detected.get("baseline_file") or "").strip()
+        template_file = str(detected.get("template_file") or "").strip()
         lang_hint = str(detected.get("lang_hint") or "").strip()
 
         if book_dir and Path(book_dir).is_dir():
@@ -711,6 +759,13 @@ class BookUpdateTabPanel:
             applied_parts.append(f"检查底表={bfp.name}")
             if ref_parent is None:
                 ref_parent = bfp.parent
+
+        if template_file and Path(template_file).is_file():
+            tfp = Path(template_file).resolve()
+            self.template_file_var.set(str(tfp))
+            applied_parts.append(f"中英模板={tfp.name}")
+            if ref_parent is None:
+                ref_parent = tfp.parent
 
         if lang_hint:
             self._apply_lang_hint(lang_hint)
@@ -806,9 +861,20 @@ class BookUpdateTabPanel:
         if not paths:
             return
         self._consume_autoclear()
+        _ensure_book_updater_loaded()
         for p in paths:
             rp = p.resolve()
             if rp.is_file() and rp.suffix.lower() in (".csv", ".xlsx"):
+                if callable(is_bilingual_template_table):
+                    try:
+                        if is_bilingual_template_table(rp):
+                            self.template_file_var.set(str(rp))
+                            self._auto_default_output_dir(rp.parent)
+                            self._refresh_summary_now()
+                            self._append_log(f"📥 检测到中英摘编模板，已自动填入【中英摘编模板】：{rp.name}")
+                            return
+                    except Exception:
+                        pass
                 self.baseline_file_var.set(str(rp))
                 self._apply_lang_hint(rp.stem)
                 self._auto_default_output_dir(rp.parent)
@@ -817,6 +883,20 @@ class BookUpdateTabPanel:
                 self._append_log(f"📥 已填入【段落检查底表】：{rp.name}")
                 return
         messagebox.showwarning("提示", "请拖入 .csv 或 .xlsx 格式的《神话段落检查底表》。")
+
+    def _on_drop_template_file(self, paths: Sequence[Path]) -> None:
+        if not paths:
+            return
+        self._consume_autoclear()
+        for p in paths:
+            rp = p.resolve()
+            if rp.is_file() and rp.suffix.lower() in (".xlsx", ".csv"):
+                self.template_file_var.set(str(rp))
+                self._auto_default_output_dir(rp.parent)
+                self._refresh_summary_now()
+                self._append_log(f"📥 已填入【中英摘编模板】：{rp.name}")
+                return
+        messagebox.showwarning("提示", "请拖入 .xlsx 或 .csv 格式的中英摘编模板（如《五大项英文模板+批注改点.xlsx》）。")
 
     def _on_drop_output_dir(self, paths: Sequence[Path]) -> None:
         if not paths:
@@ -890,12 +970,42 @@ class BookUpdateTabPanel:
         if f:
             self._consume_autoclear()
             fp = Path(f).resolve()
+            _ensure_book_updater_loaded()
+            if callable(is_bilingual_template_table):
+                try:
+                    if is_bilingual_template_table(fp):
+                        self.template_file_var.set(str(fp))
+                        self._auto_default_output_dir(fp.parent)
+                        self._refresh_summary_now()
+                        self._append_log(f"📊 检测到中英摘编模板，已自动载入至【中英摘编模板】：{fp.name}")
+                        return
+                except Exception:
+                    pass
             self.baseline_file_var.set(str(fp))
             self._apply_lang_hint(fp.stem)
             self._auto_default_output_dir(fp.parent)
             self._refresh_baseline_groups_now()
             self._refresh_summary_now()
             self._append_log(f"📊 已载入【段落检查底表】：{fp.name}")
+
+    def _browse_template_file(self) -> None:
+        f = filedialog.askopenfilename(
+            title="选择中英摘编模板（如《五大项英文模板+批注改点.xlsx》）",
+            filetypes=[("Excel / CSV 表格", "*.xlsx *.csv"), ("Excel 表格", "*.xlsx"), ("CSV 表格", "*.csv")],
+        )
+        if f:
+            self._consume_autoclear()
+            fp = Path(f).resolve()
+            self.template_file_var.set(str(fp))
+            self._auto_default_output_dir(fp.parent)
+            self._refresh_summary_now()
+            self._append_log(f"📐 已载入【中英摘编模板】：{fp.name}")
+
+    def _clear_template_file(self) -> None:
+        self._consume_autoclear()
+        self.template_file_var.set("")
+        self._refresh_summary_now()
+        self._append_log("ℹ️ 已清空中英摘编模板。")
 
     def _clear_baseline_file(self) -> None:
         self._consume_autoclear()
@@ -1071,8 +1181,9 @@ class BookUpdateTabPanel:
         _, docx_files, book_src = self._parse_book_inputs_and_files(self.book_input_var.get())
         corpus_raw = self.corpus_dir_var.get().strip()
         base_raw = self.baseline_file_var.get().strip()
+        tpl_raw = self.template_file_var.get().strip()
 
-        if not docx_files and not corpus_raw and not base_raw:
+        if not docx_files and not corpus_raw and not base_raw and not tpl_raw:
             self.summary_var.set(
                 "当前尚未选入单语书与总库  ｜  支持拖入「书籍更新」上级总目录一键自动识别全部路径"
             )
@@ -1114,6 +1225,9 @@ class BookUpdateTabPanel:
         else:
             mode_part = "无底表总库直连检索模式"
 
+        if tpl_raw and Path(tpl_raw).is_file():
+            mode_part += f" + 中英模板定位 ({Path(tpl_raw).name})"
+
         self.summary_var.set(f"{book_part}  ｜  {corpus_part}  ｜  {mode_part}")
 
     # ---------------- Reset, Auto-Clear & Timer ----------------
@@ -1128,6 +1242,7 @@ class BookUpdateTabPanel:
         self.corpus_dir_var.set("")
         self.baseline_file_var.set("")
         self.baseline_group_var.set(AUTO_BASELINE_LABEL)
+        self.template_file_var.set("")
         self.output_dir_var.set("")
         self.lang_var.set(AUTO_COMBO_LABEL)
         self.date_var.set(datetime.now().strftime("%Y%m%d"))
@@ -1215,15 +1330,17 @@ class BookUpdateTabPanel:
         else:
             self._stop_elapsed_timer()
 
-    def _get_ai_pool_and_model(self) -> Tuple[Any, str]:
+    def _get_ai_pool_and_model(self) -> Tuple[Any, str, str]:
         keys_fn = getattr(self.app, "_get_all_keys_list", None)
         rot_fn = getattr(self.app, "_get_rotation_mode_code", None)
         mod_fn = getattr(self.app, "_get_model_id", None)
+        mode_fn = getattr(self.app, "_get_api_mode_code", None)
         keys = list(keys_fn()) if callable(keys_fn) else []
         rot = str(rot_fn()) if callable(rot_fn) else "round_robin"
         model_id = str(mod_fn()) if callable(mod_fn) else "gemini-2.5-flash"
+        api_mode = str(mode_fn()) if callable(mode_fn) else "auto"
         pool = ApiKeyPool(keys, rotation_mode=rot) if keys else None
-        return pool, (model_id or "gemini-2.5-flash")
+        return pool, (model_id or "gemini-2.5-flash"), (api_mode or "auto")
 
     # ---------------- Pipeline Execution ----------------
 
@@ -1237,6 +1354,7 @@ class BookUpdateTabPanel:
         book_inputs, docx_files, _ = self._parse_book_inputs_and_files(self.book_input_var.get())
         corpus_raw = self.corpus_dir_var.get().strip()
         base_raw = self.baseline_file_var.get().strip()
+        tpl_raw = self.template_file_var.get().strip()
         out_raw = self.output_dir_var.get().strip()
 
         if not book_inputs or not docx_files:
@@ -1252,6 +1370,12 @@ class BookUpdateTabPanel:
             messagebox.showwarning(
                 "提示",
                 "所填写的【段落检查底表】文件不存在！请重新选择有效的 .csv / .xlsx 文件，或点击「清空(无底表直连)」。",
+            )
+            return
+        if tpl_raw and not Path(tpl_raw).is_file():
+            messagebox.showwarning(
+                "提示",
+                "所填写的【中英摘编模板】文件不存在！请重新选择有效的 .xlsx / .csv 模板文件，或点击「清空」。",
             )
             return
 
@@ -1274,12 +1398,14 @@ class BookUpdateTabPanel:
                 return
 
         baseline_p: Optional[Path] = Path(base_raw).resolve() if base_raw else None
+        template_p: Optional[Path] = Path(tpl_raw).resolve() if tpl_raw else None
         baseline_label = self._resolve_baseline_group_arg() if baseline_p is not None else "auto"
         date_s = self.date_var.get().strip() or datetime.now().strftime("%Y%m%d")
         export_hl = bool(self.export_highlight_var.get())
         export_snap = bool(self.export_baseline_snap_var.get())
+        insert_comments = bool(self.insert_comments_var.get())
         want_ai = bool(self.enable_ai_conflict_var.get())
-        pool, model_name = self._get_ai_pool_and_model()
+        pool, model_name, api_mode = self._get_ai_pool_and_model()
         use_ai = bool(want_ai and pool is not None)
         lang_code = self._resolve_selected_lang_code()
 
@@ -1292,10 +1418,14 @@ class BookUpdateTabPanel:
             if baseline_p is not None
             else "无底表总库直连检索模式（自动导出最新快照底表）"
         )
+        if template_p is not None:
+            mode_banner += f" + 中英模板定位（{template_p.name}）"
         self._append_log("=" * 70)
         self._append_log(f"🚀 启动【书籍改点更新】 ｜ 单语书 {len(docx_files)} 篇 ｜ {mode_banner}")
-        if want_ai and pool is None:
-            self._append_log("ℹ️ 已勾选冲突句 AI 辅助融合，但当前未配置 API Key，冲突句将自动保留原书安全文本并列入人工复核表。")
+        if use_ai and pool is not None:
+            self._append_log(f"🤖 AI 智能边界与改主语裁决已开启：共接入 {len(pool)} 个 API Key（模型：{model_name}）")
+        elif want_ai and pool is None:
+            self._append_log("ℹ️ 已勾选 AI 智能识别，但当前未配置 API Key，疑难改主语段将保留原书安全文本并插入 Word 批注供人工复核。")
 
         def _worker() -> None:
             t0 = time.perf_counter()
@@ -1307,12 +1437,15 @@ class BookUpdateTabPanel:
                     output_dir=out_p,
                     baseline_table_path=baseline_p,
                     baseline_group_label=baseline_label,
+                    template_xlsx_path=template_p,
                     date_suffix=date_s,
                     export_highlight_copy=export_hl,
                     export_baseline_snapshot=export_snap,
+                    insert_word_comments=insert_comments,
                     enable_ai_conflict_assist=use_ai,
                     api_key_pool=pool if use_ai else None,
                     model_name=model_name,
+                    api_mode=api_mode,
                     lang=lang_code,
                     log_fn=self._append_log,
                     progress_fn=self._set_progress,
@@ -1341,6 +1474,7 @@ class BookUpdateTabPanel:
         upd_sents = int(res.get("updated_sentences_count") or 0)
         preserved_edits = int(res.get("preserved_book_edits_count") or 0)
         manual_rev = int(res.get("manual_review_count") or 0)
+        injected_cmts = int(res.get("injected_comments_count") or 0)
         sc_passed = bool(res.get("self_check_passed", True))
         out_dir_str = str(res.get("output_dir") or self._last_out_dir)
 
@@ -1375,6 +1509,7 @@ class BookUpdateTabPanel:
             files_lines.append(f"• 最新底表快照：{Path(snap_xlsx).name}")
         files_block = "\n".join(files_lines) if files_lines else f"• 输出目录：{out_dir_str}"
 
+        cmt_note = f"（已直接在《更新后单语稿》插入 Word 批注 {injected_cmts} 处）" if injected_cmts else ""
         popup_msg = (
             f"运行模式：{mode_disp}\n"
             f"处理分册：{book_cnt} 册  ｜  扫描神话引文片段：{total_scanned} 处\n"
@@ -1383,7 +1518,7 @@ class BookUpdateTabPanel:
             f"• 总库有改但落在本处截取范围外跳过：{outside_skip} 处（涉及总库改动段 {changed_paras} 段）\n"
             f"• 实际同步更新引文：{upd_quotes} 处（共更新 {upd_sents} 个句子）\n"
             f"• 自动保留本处改主语/删连词大写/页下注：{preserved_edits} 处\n"
-            f"• 列入《需人工复核清单》：{manual_rev} 处\n"
+            f"• 列入《需人工复核清单》：{manual_rev} 处 {cmt_note}\n"
             f"────────────────────────────────────\n"
             f"{sc_text}\n\n"
             f"📂 输出目录：{out_dir_str}\n"

@@ -241,6 +241,7 @@ def _parse_doc_key_info(filepath: Path) -> Dict:
     starts_with_jiu = bool(re.match(r"^(?:旧|old[\s_\-])", stem, re.IGNORECASE))
     clean = _LEADING_OLD_NEW_RE.sub("", stem).strip()
     no_date = _TRAILING_DATE_RE.sub("", clean).strip()
+    doc_heading = no_date or clean or stem
     m = _LEADING_INDEX_RE.match(no_date)
     num_str = m.group(1) or "" if m else ""
     cn_num = m.group(2) or "" if m else ""
@@ -248,7 +249,7 @@ def _parse_doc_key_info(filepath: Path) -> Dict:
 
     cn_map = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
     order_num = int(num_str) if num_str.isdigit() else cn_map.get(cn_num, 9999)
-    sec_lbl = cn_num if cn_num else (str(int(num_str)) if num_str.isdigit() else clean[:12])
+    sec_lbl = cn_num if cn_num else (str(int(num_str)) if num_str.isdigit() else doc_heading[:12])
     norm_core = re.sub(r"[\s_\-\.．、]+", "", (cn_num + rest_title) if rest_title else no_date).lower()
     return {
         "path": filepath.resolve(),
@@ -258,7 +259,8 @@ def _parse_doc_key_info(filepath: Path) -> Dict:
         "num_str": str(int(num_str)) if num_str.isdigit() else "",
         "cn_num": cn_num,
         "section_label": sec_lbl,
-        "doc_title": clean,
+        "doc_title": doc_heading,
+        "doc_heading": doc_heading,
         "norm_core": norm_core,
     }
 
@@ -311,10 +313,12 @@ def pair_typeset_folders(
         if matched_j is not None:
             used_a.add(matched_j)
             ai = a_infos[matched_j]
+            heading_txt = ai["doc_heading"] or bi["doc_heading"]
             pairs.append({
                 "index": len(pairs) + 1,
                 "section_label": ai["section_label"] or bi["section_label"] or str(len(pairs) + 1),
-                "doc_title": ai["doc_title"] or bi["doc_title"],
+                "doc_title": heading_txt,
+                "doc_heading": heading_txt,
                 "before_path": bi["path"],
                 "after_path": ai["path"],
                 "_b_jiu": bi["starts_with_jiu"],
@@ -341,8 +345,17 @@ def pair_typeset_folders(
 
 
 # ---------------------------------------------------------------------------
-# 3. OOXML Style Font-Size Resolution & Unit Extraction
+# 3. OOXML Full Style Resolution (Font, Size, Color, Bold/Italic/Underline) & Unit Extraction
 # ---------------------------------------------------------------------------
+
+# 7-tuple: (font_ea, font_ascii, sz_half_pt, color_hex_or_None, bold, italic, underline)
+RichFmtTuple = Tuple[str, str, str, Optional[str], bool, bool, bool]
+RichSegment = Tuple[str, RichFmtTuple]
+
+A_URI = "http://schemas.openxmlformats.org/drawingml/2006/main"
+A_NS = f"{{{A_URI}}}"
+_HEX6_RE = re.compile(r"^[0-9A-Fa-f]{6}$")
+
 
 def is_wuhao_sz(sz: Optional[str]) -> bool:
     return str(sz or "") in ("20", "21")
@@ -351,30 +364,169 @@ def is_wuhao_sz(sz: Optional[str]) -> bool:
 def has_cjk(text: str) -> bool:
     for ch in text:
         cp = ord(ch)
-        if 0x4E00 <= cp <= 0x9FFF or 0x3400 <= cp <= 0x4DBF:
+        if 0x4E00 <= cp <= 0x9FFF or 0x3400 <= cp <= 0x4DBF or 0x3000 <= cp <= 0x303F or 0xFF00 <= cp <= 0xFFEF:
             return True
     return False
 
 
-def _parse_styles_from_zf(zf: zipfile.ZipFile) -> Tuple[str, bool, Optional[str], Dict[str, Tuple[Optional[str], Optional[bool]]]]:
-    default_sz = "24"
-    default_b = False
+def _parse_theme_from_zf(zf: zipfile.ZipFile) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """Return `(theme_colors, theme_fonts)` parsed from `word/theme/theme1.xml` if present."""
+    theme_colors: Dict[str, str] = {}
+    theme_fonts: Dict[str, str] = {}
+    tname = next((n for n in zf.namelist() if n.startswith("word/theme/") and n.endswith(".xml")), None)
+    if not tname:
+        return theme_colors, theme_fonts
+    try:
+        raw_t = docx_xml_utils.read_docx_member_bounded(zf, tname) if docx_xml_utils else zf.read(tname)
+        troot = docx_xml_utils.parse_safe_openxml_bytes(raw_t) if docx_xml_utils else ET.fromstring(raw_t)
+        clr_scheme = troot.find(f".//{A_NS}clrScheme")
+        if clr_scheme is not None:
+            for ch in clr_scheme:
+                cname = ch.tag.split("}")[-1]
+                srgb = ch.find(f"{A_NS}srgbClr")
+                sys_c = ch.find(f"{A_NS}sysClr")
+                val = None
+                if srgb is not None and srgb.get("val"):
+                    val = srgb.get("val")
+                elif sys_c is not None and sys_c.get("lastClr"):
+                    val = sys_c.get("lastClr")
+                if val and _HEX6_RE.match(val):
+                    up = val.upper()
+                    theme_colors[cname] = up
+                    if cname == "dk1":
+                        theme_colors["text1"] = up
+                    elif cname == "lt1":
+                        theme_colors["background1"] = up
+                    elif cname == "dk2":
+                        theme_colors["text2"] = up
+                    elif cname == "lt2":
+                        theme_colors["background2"] = up
+        fnt_scheme = troot.find(f".//{A_NS}fontScheme")
+        if fnt_scheme is not None:
+            for tag_k, prefix in (("majorFont", "major"), ("minorFont", "minor")):
+                fnode = fnt_scheme.find(f"{A_NS}{tag_k}")
+                if fnode is None:
+                    continue
+                lat = fnode.find(f"{A_NS}latin")
+                if lat is not None and lat.get("typeface"):
+                    theme_fonts[f"{prefix}_ascii"] = lat.get("typeface") or ""
+                ea = fnode.find(f"{A_NS}ea")
+                if ea is not None and ea.get("typeface"):
+                    theme_fonts[f"{prefix}_ea"] = ea.get("typeface") or ""
+                for fsub in fnode.findall(f"{A_NS}font"):
+                    if fsub.get("script") == "Hans" and fsub.get("typeface") and not theme_fonts.get(f"{prefix}_ea"):
+                        theme_fonts[f"{prefix}_ea"] = fsub.get("typeface") or ""
+    except Exception:
+        pass
+    return theme_colors, theme_fonts
+
+
+def _extract_rpr_props(
+    rpr: Optional[ET.Element],
+    theme_colors: Dict[str, str],
+    theme_fonts: Dict[str, str],
+) -> Dict[str, object]:
+    """Extract partial formatting overrides from an `rPr` element."""
+    out: Dict[str, object] = {
+        "font_ea": None,
+        "font_ascii": None,
+        "sz": None,
+        "color": None,
+        "b": None,
+        "i": None,
+        "u": None,
+    }
+    if rpr is None:
+        return out
+
+    rf = rpr.find(f"{W}rFonts")
+    if rf is not None:
+        ea = rf.get(f"{W}eastAsia")
+        if not ea:
+            eat = (rf.get(f"{W}eastAsiaTheme") or "").lower()
+            if "major" in eat:
+                ea = theme_fonts.get("major_ea") or None
+            elif "minor" in eat:
+                ea = theme_fonts.get("minor_ea") or None
+        asc = rf.get(f"{W}ascii") or rf.get(f"{W}hAnsi") or rf.get(f"{W}cs")
+        if not asc:
+            asct = (rf.get(f"{W}asciiTheme") or rf.get(f"{W}hAnsiTheme") or "").lower()
+            if "major" in asct:
+                asc = theme_fonts.get("major_ascii") or None
+            elif "minor" in asct:
+                asc = theme_fonts.get("minor_ascii") or None
+        if ea:
+            out["font_ea"] = ea.strip()
+        if asc:
+            out["font_ascii"] = asc.strip()
+
+    sz_el = rpr.find(f"{W}sz")
+    if sz_el is None:
+        sz_el = rpr.find(f"{W}szCs")
+    if sz_el is not None and sz_el.get(f"{W}val"):
+        out["sz"] = sz_el.get(f"{W}val")
+
+    b_el = rpr.find(f"{W}b")
+    if b_el is not None:
+        out["b"] = (b_el.get(f"{W}val", "1") or "1").lower() not in ("0", "false", "off")
+
+    i_el = rpr.find(f"{W}i")
+    if i_el is not None:
+        out["i"] = (i_el.get(f"{W}val", "1") or "1").lower() not in ("0", "false", "off")
+
+    u_el = rpr.find(f"{W}u")
+    if u_el is not None:
+        uval = (u_el.get(f"{W}val", "single") or "single").lower()
+        out["u"] = uval not in ("none", "0", "false", "off")
+
+    c_el = rpr.find(f"{W}color")
+    if c_el is not None:
+        cval = (c_el.get(f"{W}val") or "").strip()
+        tcol = (c_el.get(f"{W}themeColor") or "").strip()
+        if cval.lower() == "auto":
+            out["color"] = "AUTO"
+        elif _HEX6_RE.match(cval):
+            up = cval.upper()
+            out["color"] = "AUTO" if up == "000000" else up
+        elif tcol and tcol in theme_colors:
+            up = theme_colors[tcol]
+            out["color"] = "AUTO" if up == "000000" else up
+
+    return out
+
+
+def _merge_style_dicts(parent: Dict[str, object], child: Dict[str, object]) -> Dict[str, object]:
+    merged = dict(parent)
+    for k in ("font_ea", "font_ascii", "sz", "color", "b", "i", "u"):
+        if child.get(k) is not None:
+            merged[k] = child[k]
+    return merged
+
+
+def _parse_styles_from_zf(
+    zf: zipfile.ZipFile,
+) -> Tuple[Dict[str, object], Optional[str], Dict[str, Dict[str, object]], Dict[str, str], Dict[str, str]]:
+    theme_colors, theme_fonts = _parse_theme_from_zf(zf)
+    defaults: Dict[str, object] = {
+        "font_ea": theme_fonts.get("minor_ea") or "",
+        "font_ascii": theme_fonts.get("minor_ascii") or "",
+        "sz": "24",
+        "color": "AUTO",
+        "b": False,
+        "i": False,
+        "u": False,
+    }
     default_pstyle = None
-    styles: Dict[str, Dict] = {}
+    raw_styles: Dict[str, Dict[str, object]] = {}
     if "word/styles.xml" not in zf.namelist():
-        return default_sz, default_b, default_pstyle, {}
+        return defaults, default_pstyle, {}, theme_colors, theme_fonts
 
     raw_s = docx_xml_utils.read_docx_member_bounded(zf, "word/styles.xml") if docx_xml_utils else zf.read("word/styles.xml")
     sroot = docx_xml_utils.parse_safe_openxml_bytes(raw_s) if docx_xml_utils else ET.fromstring(raw_s)
 
     dd = sroot.find(f".//{W}docDefaults/{W}rPrDefault/{W}rPr")
     if dd is not None:
-        sz_el = dd.find(f"{W}sz")
-        if sz_el is not None and sz_el.get(f"{W}val"):
-            default_sz = sz_el.get(f"{W}val") or default_sz
-        b_el = dd.find(f"{W}b")
-        if b_el is not None:
-            default_b = (b_el.get(f"{W}val", "1") or "1").lower() not in ("0", "false", "off")
+        defaults = _merge_style_dicts(defaults, _extract_rpr_props(dd, theme_colors, theme_fonts))
 
     for st in sroot.findall(f"{W}style"):
         sid = st.get(f"{W}styleId")
@@ -386,40 +538,94 @@ def _parse_styles_from_zf(zf: zipfile.ZipFile) -> Tuple[str, bool, Optional[str]
             default_pstyle = sid
         based = st.find(f"{W}basedOn")
         bval = based.get(f"{W}val") if based is not None else None
-        rpr = st.find(f"{W}rPr")
-        sz_v = None
-        b_v = None
-        if rpr is not None:
-            sz_el = rpr.find(f"{W}sz")
-            if sz_el is not None and sz_el.get(f"{W}val"):
-                sz_v = sz_el.get(f"{W}val")
-            b_el = rpr.find(f"{W}b")
-            if b_el is not None:
-                b_v = (b_el.get(f"{W}val", "1") or "1").lower() not in ("0", "false", "off")
-        styles[sid] = {"basedOn": bval, "sz": sz_v, "b": b_v}
+        props = _extract_rpr_props(st.find(f"{W}rPr"), theme_colors, theme_fonts)
+        props["basedOn"] = bval
+        raw_styles[sid] = props
 
-    def _resolve(sid: Optional[str], seen: Optional[Set[str]] = None) -> Tuple[Optional[str], Optional[bool]]:
-        if not sid or sid not in styles:
-            return None, None
+    empty_props: Dict[str, object] = {
+        "font_ea": None,
+        "font_ascii": None,
+        "sz": None,
+        "color": None,
+        "b": None,
+        "i": None,
+        "u": None,
+    }
+
+    def _resolve(sid: Optional[str], seen: Optional[Set[str]] = None) -> Dict[str, object]:
+        if not sid or sid not in raw_styles:
+            return dict(empty_props)
         if seen is None:
             seen = set()
         if sid in seen:
-            return None, None
+            return dict(empty_props)
         seen.add(sid)
-        st = styles[sid]
-        p_sz, p_b = _resolve(st["basedOn"], seen)
-        return (st["sz"] if st["sz"] is not None else p_sz), (st["b"] if st["b"] is not None else p_b)
+        st = raw_styles[sid]
+        parent_p = _resolve(st.get("basedOn"), seen)  # type: ignore[arg-type]
+        return _merge_style_dicts(parent_p, st)
 
-    resolved = {sid: _resolve(sid) for sid in styles}
-    return default_sz, default_b, default_pstyle, resolved
+    resolved = {sid: _resolve(sid) for sid in raw_styles}
+    return defaults, default_pstyle, resolved, theme_colors, theme_fonts
+
+
+def _finalize_fmt_tuple(merged: Dict[str, object]) -> RichFmtTuple:
+    f_ea = str(merged.get("font_ea") or "").strip()
+    f_asc = str(merged.get("font_ascii") or "").strip()
+    if not f_ea and f_asc:
+        f_ea = f_asc
+    if not f_asc and f_ea:
+        f_asc = f_ea
+    sz = str(merged.get("sz") or "24").strip()
+    col_raw = merged.get("color")
+    col = None if (not col_raw or col_raw == "AUTO" or str(col_raw).upper() == "000000") else str(col_raw).upper()
+    return (
+        f_ea,
+        f_asc,
+        sz,
+        col,
+        bool(merged.get("b", False)),
+        bool(merged.get("i", False)),
+        bool(merged.get("u", False)),
+    )
+
+
+def slice_unit_rich_runs(
+    unit: Optional[Dict],
+    start: int,
+    end: int,
+) -> List[RichSegment]:
+    """Slice `unit["text"][start:end]` + `unit["fmts"][start:end]` into coalesced `(substring, RichFmtTuple)` runs."""
+    if not unit:
+        return []
+    txt = unit.get("text") or ""
+    s = max(0, min(len(txt), start))
+    e = max(s, min(len(txt), end))
+    if e <= s:
+        return []
+    sub_txt = txt[s:e]
+    fmts: Sequence[RichFmtTuple] = unit.get("fmts") or ()
+    if len(fmts) < e:
+        def_fmt: RichFmtTuple = ("", "", "24", None, False, False, False)
+        return [(sub_txt, def_fmt)]
+    out: List[RichSegment] = []
+    cur_s = s
+    cur_f = fmts[s]
+    for idx in range(s + 1, e):
+        if fmts[idx] != cur_f:
+            out.append((txt[cur_s:idx], cur_f))
+            cur_s = idx
+            cur_f = fmts[idx]
+    out.append((txt[cur_s:e], cur_f))
+    return out
 
 
 def _extract_paragraph_data(
     p_el: ET.Element,
-    def_sz: str,
-    def_b: bool,
+    defaults: Dict[str, object],
     def_pstyle: Optional[str],
-    styles: Dict[str, Tuple[Optional[str], Optional[bool]]],
+    styles: Dict[str, Dict[str, object]],
+    theme_colors: Dict[str, str],
+    theme_fonts: Dict[str, str],
     mode: str = "after",
     collect_rpr: bool = False,
 ) -> Dict:
@@ -429,33 +635,25 @@ def _extract_paragraph_data(
         ps_el = ppr.find(f"{W}pStyle")
         if ps_el is not None and ps_el.get(f"{W}val"):
             pstyle = ps_el.get(f"{W}val")
-    p_sz, p_b = styles.get(pstyle or "", (None, None))
-    base_sz = p_sz if p_sz is not None else def_sz
-    base_b = p_b if p_b is not None else def_b
+    base_props = _merge_style_dicts(defaults, styles.get(pstyle or "", {}))
 
     chars: List[str] = []
     szs: List[str] = []
     bolds: List[bool] = []
     rprs: List[Optional[ET.Element]] = []
+    fmts: List[RichFmtTuple] = []
 
     def _visit_run(r_el: ET.Element, in_del: bool = False) -> None:
         rpr = r_el.find(f"{W}rPr")
-        r_sz = base_sz
-        r_b = base_b
+        run_props = dict(base_props)
         if rpr is not None:
             rs_el = rpr.find(f"{W}rStyle")
             if rs_el is not None and rs_el.get(f"{W}val"):
-                rs_sz, rs_b = styles.get(rs_el.get(f"{W}val") or "", (None, None))
-                if rs_sz is not None:
-                    r_sz = rs_sz
-                if rs_b is not None:
-                    r_b = rs_b
-            sz_el = rpr.find(f"{W}sz")
-            if sz_el is not None and sz_el.get(f"{W}val"):
-                r_sz = sz_el.get(f"{W}val") or r_sz
-            b_el = rpr.find(f"{W}b")
-            if b_el is not None:
-                r_b = (b_el.get(f"{W}val", "1") or "1").lower() not in ("0", "false", "off")
+                run_props = _merge_style_dicts(run_props, styles.get(rs_el.get(f"{W}val") or "", {}))
+            run_props = _merge_style_dicts(run_props, _extract_rpr_props(rpr, theme_colors, theme_fonts))
+        fmt_tup = _finalize_fmt_tuple(run_props)
+        r_sz = fmt_tup[2]
+        r_b = fmt_tup[4]
         rpr_copy = copy.deepcopy(rpr) if (collect_rpr and rpr is not None) else None
         for ch_el in r_el:
             ctag = ch_el.tag.split("}")[-1]
@@ -466,6 +664,7 @@ def _extract_paragraph_data(
                     bolds.append(r_b)
                     if collect_rpr:
                         rprs.append(rpr_copy)
+                        fmts.append(fmt_tup)
             elif ctag == "delText" and in_del:
                 for ch in (ch_el.text or ""):
                     chars.append(ch)
@@ -473,18 +672,21 @@ def _extract_paragraph_data(
                     bolds.append(r_b)
                     if collect_rpr:
                         rprs.append(rpr_copy)
+                        fmts.append(fmt_tup)
             elif ctag == "tab":
                 chars.append("\t")
                 szs.append(r_sz)
                 bolds.append(r_b)
                 if collect_rpr:
                     rprs.append(rpr_copy)
+                    fmts.append(fmt_tup)
             elif ctag in ("br", "cr"):
                 chars.append("\n")
                 szs.append(r_sz)
                 bolds.append(r_b)
                 if collect_rpr:
                     rprs.append(rpr_copy)
+                    fmts.append(fmt_tup)
 
     def _walk(node: ET.Element, in_del: bool = False) -> None:
         for child in node:
@@ -506,6 +708,7 @@ def _extract_paragraph_data(
         "szs": szs,
         "bolds": bolds,
         "rprs": rprs,
+        "fmts": fmts,
     }
 
 
@@ -517,12 +720,12 @@ def extract_doc_units(
 ) -> List[Dict]:
     """
     Extract ordered paragraph units from `word/document.xml` (including table cells) and `word/footnotes.xml`,
-    annotating each unit with per-character `szs`, `section_category` (9 categories), `is_section_heading`, and `is_footnote`.
+    annotating each unit with per-character `szs`, `fmts`, `section_category` (9 categories), `is_section_heading`, and `is_footnote`.
     """
     with zipfile.ZipFile(docx_path, "r") as zf:
         if docx_xml_utils:
             docx_xml_utils._validate_docx_zip(zf)
-        def_sz, def_b, def_pstyle, styles = _parse_styles_from_zf(zf)
+        defaults, def_pstyle, styles, theme_colors, theme_fonts = _parse_styles_from_zf(zf)
         raw_doc = docx_xml_utils.read_docx_member_bounded(zf, "word/document.xml") if docx_xml_utils else zf.read("word/document.xml")
         doc_root = docx_xml_utils.parse_safe_openxml_bytes(raw_doc) if docx_xml_utils else ET.fromstring(raw_doc)
 
@@ -532,7 +735,9 @@ def extract_doc_units(
 
         def _append_body_p(p_el: ET.Element, loc_kind: str, loc_idx: int) -> None:
             nonlocal active_section
-            pdata = _extract_paragraph_data(p_el, def_sz, def_b, def_pstyle, styles, mode=mode, collect_rpr=collect_rpr)
+            pdata = _extract_paragraph_data(
+                p_el, defaults, def_pstyle, styles, theme_colors, theme_fonts, mode=mode, collect_rpr=collect_rpr
+            )
             txt = pdata["text"]
             stripped = txt.strip()
             non_ws_szs = {pdata["szs"][i] for i, ch in enumerate(txt) if not ch.isspace()}
@@ -572,6 +777,7 @@ def extract_doc_units(
                 "szs": pdata["szs"],
                 "bolds": pdata["bolds"],
                 "rprs": pdata["rprs"],
+                "fmts": pdata["fmts"],
                 "section_category": sec_hdr_cat if is_sec_hdr else active_section,
                 "is_section_heading": is_sec_hdr,
                 "is_footnote": is_fn_line,
@@ -598,7 +804,9 @@ def extract_doc_units(
                 if fn_type in ("separator", "continuationseparator"):
                     continue
                 for p_fn in fn_el.findall(f".//{W}p"):
-                    pdata = _extract_paragraph_data(p_fn, def_sz, def_b, def_pstyle, styles, mode=mode, collect_rpr=collect_rpr)
+                    pdata = _extract_paragraph_data(
+                        p_fn, defaults, def_pstyle, styles, theme_colors, theme_fonts, mode=mode, collect_rpr=collect_rpr
+                    )
                     units.append({
                         "part": "word/footnotes.xml",
                         "loc_kind": "footnote_p",
@@ -607,6 +815,7 @@ def extract_doc_units(
                         "szs": pdata["szs"],
                         "bolds": pdata["bolds"],
                         "rprs": pdata["rprs"],
+                        "fmts": pdata["fmts"],
                         "section_category": None,
                         "is_section_heading": False,
                         "is_footnote": True,
@@ -631,10 +840,12 @@ def classify_unknown_headings_with_ai(
     for p in docx_paths[:2]:
         try:
             with zipfile.ZipFile(p, "r") as zf:
-                def_sz, def_b, def_pstyle, styles = _parse_styles_from_zf(zf)
+                defaults, def_pstyle, styles, theme_colors, theme_fonts = _parse_styles_from_zf(zf)
                 doc_root = ET.fromstring(zf.read("word/document.xml"))
                 for p_el in doc_root.findall(f".//{W}body/{W}p"):
-                    pd = _extract_paragraph_data(p_el, def_sz, def_b, def_pstyle, styles, mode="after", collect_rpr=False)
+                    pd = _extract_paragraph_data(
+                        p_el, defaults, def_pstyle, styles, theme_colors, theme_fonts, mode="after", collect_rpr=False
+                    )
                     st = pd["text"].strip()
                     if not st or len(st) > 85 or _NUMBERED_SUBTOPIC_RE.match(st):
                         continue
@@ -1255,6 +1466,21 @@ def _expand_item_one_step(item: Dict, allow_cross_font: bool = False) -> bool:
     return False
 
 
+def _refresh_item_rich_runs(item: Dict) -> None:
+    bu = item.get("_b_unit")
+    au = item.get("_a_unit")
+    op_k = item.get("op_kind", "replace")
+    if op_k == "delete" and bu is not None:
+        item["before_runs"] = slice_unit_rich_runs(bu, 0, len(bu["text"]))
+        item["after_runs"] = []
+    elif op_k == "insert" and au is not None:
+        item["before_runs"] = []
+        item["after_runs"] = slice_unit_rich_runs(au, 0, len(au["text"]))
+    else:
+        item["before_runs"] = slice_unit_rich_runs(bu, item["bs"], item["be"]) if bu is not None else []
+        item["after_runs"] = slice_unit_rich_runs(au, item["as"], item["ae"]) if au is not None else []
+
+
 def disambiguate_extracted_items(
     all_items: List[Dict],
     docs_b_units: Sequence[Sequence[Dict]],
@@ -1262,7 +1488,7 @@ def disambiguate_extracted_items(
 ) -> None:
     """
     Expand context within the same paragraph (preserving uniform font size) whenever an item's `before`
-    string would collide with an unchanged occurrence (or a differently-edited occurrence in Scheme 2).
+    string would collide with an unchanged occurrence (or a differently-edited occurrence) WITHIN THE SAME DOCUMENT.
     """
     for _round in range(6):
         any_expanded = False
@@ -1276,12 +1502,11 @@ def disambiguate_extracted_items(
 
             if scheme == "scheme1" and not it["is_wuhao_only"]:
                 # In Scheme 1 sequential per-doc mode: check if `nb` occurs unchanged BEFORE `(u_i, it['bs'])`
-                # inside the SAME document after prior items in `d_i`!
+                # inside the SAME document `d_i`!
                 collision = False
                 for prev_u in range(0, u_i):
                     prev_txt = docs_b_units[d_i][prev_u]["text"]
                     if nb in prev_txt:
-                        # Check if covered by an earlier item in same doc
                         cov = any(
                             x["doc_idx"] == d_i and x["b_unit_idx"] == prev_u and nb in x["before"]
                             for x in all_items
@@ -1301,16 +1526,16 @@ def disambiguate_extracted_items(
                 if collision and (_expand_item_one_step(it, allow_cross_font=False) or _expand_item_one_step(it, allow_cross_font=True)):
                     any_expanded = True
             else:
-                # Global replace semantics (Scheme 2 OR Scheme 1 merged wuhao):
-                # Count total occurrences of `nb` across ALL `改前` docs vs occurrences inside compatible extracted items
-                total_occ = sum(u["text"].count(nb) for doc_u in docs_b_units for u in doc_u)
+                # Per-document replace-all semantics (Scheme 2 OR Scheme 1 merged wuhao within document `d_i`):
+                doc_items = [x for x in all_items if x["doc_idx"] == d_i]
+                total_occ = sum(u["text"].count(nb) for u in docs_b_units[d_i])
                 covered_occ = sum(
                     x["before"].count(nb)
-                    for x in all_items
+                    for x in doc_items
                     if (x["before"] == nb and x["after"] == na) or (nb in x["before"] and x["before"] != nb)
                 )
                 diff_after_conflict = any(
-                    x["before"] == nb and x["after"] != na for x in all_items
+                    x["before"] == nb and x["after"] != na for x in doc_items
                 )
                 if (total_occ > covered_occ or diff_after_conflict) and (
                     _expand_item_one_step(it, allow_cross_font=False) or _expand_item_one_step(it, allow_cross_font=True)
@@ -1349,36 +1574,58 @@ def disambiguate_extracted_items(
                 merged_p.append(cur)
         rebuilt.extend(merged_p)
 
+    for it in rebuilt:
+        _refresh_item_rich_runs(it)
     all_items[:] = rebuilt
 
 
 # ---------------------------------------------------------------------------
-# 6. Scheme 1 & Scheme 2 Table Construction + Closed-Loop Self-Check (`自检`)
+# 6. Per-Document Scheme 1 & Scheme 2 Table Construction + Closed-Loop Self-Check (`自检`)
 # ---------------------------------------------------------------------------
+
+def _doc_heading_for_pair(pair: Dict, d_idx: int) -> str:
+    return str(pair.get("doc_heading") or pair.get("doc_title") or pair.get("section_label") or f"第{d_idx + 1}篇").strip()
+
 
 def build_scheme1_rows(
     all_items: Sequence[Dict],
     doc_pairs: Sequence[Dict],
 ) -> List[Dict]:
     """
-    Scheme 1 (`方案一`):
-      - Sequential from Doc 1 to Doc N (`一`, `二`, ... section headers);
-      - Non-wuhao rows listed in exact appearance order;
-      - `五号字体` (`is_wuhao_only`) rows merged with `五号字体` (1x) or `五号字体，替换X处` (>1x).
+    Scheme 1 (`方案一` — 按文档分组，跨文档绝不合并):
+      - Emits a section header row per paired document (`doc_heading`, or `{doc_heading}（无改点）`);
+      - Non-wuhao rows listed in exact appearance order within each document (Col A left blank);
+      - `五号字体` (`is_wuhao_only`) rows merged ONLY within the same document!
     """
-    wuhao_counts: Dict[Tuple[str, str, str], int] = {}
-    for it in all_items:
-        if it["is_wuhao_only"]:
-            k = (it["before"], it["after"], it["base_remark"])
-            wuhao_counts[k] = wuhao_counts.get(k, 0) + 1
-
-    seen_wuhao: Set[Tuple[str, str, str]] = set()
     rows_out: List[Dict] = []
 
     for d_idx, pair in enumerate(doc_pairs):
+        hdr_title = _doc_heading_for_pair(pair, d_idx)
         d_items = [it for it in all_items if it["doc_idx"] == d_idx]
         if not d_items:
+            rows_out.append({
+                "row_type": "section_header",
+                "section": f"{hdr_title}（无改点）",
+                "has_changes": False,
+                "doc_idx": d_idx,
+                "before": "",
+                "after": "",
+                "remark": "",
+                "count": 0,
+                "is_wuhao_only": False,
+                "op_kind": "header",
+                "before_runs": [],
+                "after_runs": [],
+            })
             continue
+
+        wuhao_counts: Dict[Tuple[str, str, str], int] = {}
+        for it in d_items:
+            if it["is_wuhao_only"]:
+                k = (it["before"], it["after"], it["base_remark"])
+                wuhao_counts[k] = wuhao_counts.get(k, 0) + 1
+
+        seen_wuhao: Set[Tuple[str, str, str]] = set()
         sec_rows: List[Dict] = []
         for it in d_items:
             if it["is_wuhao_only"]:
@@ -1389,7 +1636,7 @@ def build_scheme1_rows(
                 cnt = wuhao_counts[k]
                 sec_rows.append({
                     "row_type": "item",
-                    "section": pair["section_label"],
+                    "section": "",
                     "doc_idx": d_idx,
                     "before": it["before"],
                     "after": it["after"],
@@ -1397,11 +1644,13 @@ def build_scheme1_rows(
                     "count": cnt,
                     "is_wuhao_only": True,
                     "op_kind": it["op_kind"],
+                    "before_runs": list(it.get("before_runs") or []),
+                    "after_runs": list(it.get("after_runs") or []),
                 })
             else:
                 sec_rows.append({
                     "row_type": "item",
-                    "section": pair["section_label"],
+                    "section": "",
                     "doc_idx": d_idx,
                     "before": it["before"],
                     "after": it["after"],
@@ -1409,11 +1658,15 @@ def build_scheme1_rows(
                     "count": 1,
                     "is_wuhao_only": False,
                     "op_kind": it["op_kind"],
+                    "before_runs": list(it.get("before_runs") or []),
+                    "after_runs": list(it.get("after_runs") or []),
                 })
+
         if sec_rows:
             rows_out.append({
                 "row_type": "section_header",
-                "section": pair["section_label"],
+                "section": hdr_title,
+                "has_changes": True,
                 "doc_idx": d_idx,
                 "before": "",
                 "after": "",
@@ -1421,26 +1674,38 @@ def build_scheme1_rows(
                 "count": 0,
                 "is_wuhao_only": False,
                 "op_kind": "header",
+                "before_runs": [],
+                "after_runs": [],
             })
             rows_out.extend(sec_rows)
+        else:
+            rows_out.append({
+                "row_type": "section_header",
+                "section": f"{hdr_title}（无改点）",
+                "has_changes": False,
+                "doc_idx": d_idx,
+                "before": "",
+                "after": "",
+                "remark": "",
+                "count": 0,
+                "is_wuhao_only": False,
+                "op_kind": "header",
+                "before_runs": [],
+                "after_runs": [],
+            })
 
     return rows_out
 
 
-def build_scheme2_rows(
-    all_items: Sequence[Dict],
-    docs_b_units: Sequence[Sequence[Dict]],
+def _build_scheme2_rows_for_single_doc(
+    d_idx: int,
+    d_items: Sequence[Dict],
+    doc_b_units: Sequence[Dict],
 ) -> List[Dict]:
-    """
-    Scheme 2 (`方案二`):
-      - Merge all identical `(before, after, base_remark)` items across all docs;
-      - Overlapping rows ordered longer-first (`-len(before)`) + topologically safe;
-      - Simulated sequentially on a copy of `docs_b_units` to compute exact effective replacement counts
-        and prune 0-count subsumed rows!
-    """
+    """Merge identical items WITHIN `d_idx` only, order overlapping longer-first, and simulate on `doc_b_units`."""
     uniq_groups: List[Dict] = []
     seen_map: Dict[Tuple[str, str], int] = {}
-    for it in all_items:
+    for it in d_items:
         if it["op_kind"] == "insert":
             uniq_groups.append({
                 "before": it["before"],
@@ -1448,9 +1713,11 @@ def build_scheme2_rows(
                 "base_remark": it["base_remark"],
                 "is_wuhao_only": it["is_wuhao_only"],
                 "op_kind": "insert",
-                "doc_idx": it["doc_idx"],
+                "doc_idx": d_idx,
                 "a_unit_idx": it.get("a_unit_idx"),
                 "first_idx": len(uniq_groups),
+                "before_runs": list(it.get("before_runs") or []),
+                "after_runs": list(it.get("after_runs") or []),
             })
             continue
         key = (it["before"], it["after"])
@@ -1463,6 +1730,8 @@ def build_scheme2_rows(
                 "is_wuhao_only": it["is_wuhao_only"],
                 "op_kind": it["op_kind"],
                 "first_idx": len(uniq_groups),
+                "before_runs": list(it.get("before_runs") or []),
+                "after_runs": list(it.get("after_runs") or []),
             })
         else:
             existing = uniq_groups[seen_map[key]]
@@ -1542,18 +1811,15 @@ def build_scheme2_rows(
         for u in comp_out:
             ordered_candidates.append(uniq_groups[u])
 
-    # Simulate top-to-bottom replacement on `docs_b_units` to compute exact effective replacement counts
-    sim_docs = [[u["text"] for u in doc_u] for doc_u in docs_b_units]
-    final_rows: List[Dict] = []
-    seq_no = 0
+    sim_paras = [u["text"] for u in doc_b_units]
+    sec_rows: List[Dict] = []
 
     for cand in ordered_candidates:
         if cand["op_kind"] == "insert":
-            seq_no += 1
-            final_rows.append({
+            sec_rows.append({
                 "row_type": "item",
-                "section": str(seq_no),
-                "doc_idx": cand.get("doc_idx", 0),
+                "section": "",
+                "doc_idx": d_idx,
                 "before": "",
                 "after": cand["after"],
                 "remark": cand["base_remark"] or "新增段落",
@@ -1561,6 +1827,8 @@ def build_scheme2_rows(
                 "is_wuhao_only": cand["is_wuhao_only"],
                 "op_kind": "insert",
                 "a_unit_idx": cand.get("a_unit_idx"),
+                "before_runs": list(cand.get("before_runs") or []),
+                "after_runs": list(cand.get("after_runs") or []),
             })
             continue
 
@@ -1569,34 +1837,106 @@ def build_scheme2_rows(
         if not nb:
             continue
         eff_cnt = 0
-        for d_i in range(len(sim_docs)):
-            for p_i in range(len(sim_docs[d_i])):
-                if cand["op_kind"] == "delete":
-                    if sim_docs[d_i][p_i] == nb:
-                        sim_docs[d_i][p_i] = "__DELETED_PARA__"
-                        eff_cnt += 1
-                else:
-                    occ = sim_docs[d_i][p_i].count(nb)
-                    if occ > 0:
-                        sim_docs[d_i][p_i] = sim_docs[d_i][p_i].replace(nb, na)
-                        eff_cnt += occ
+        for p_i in range(len(sim_paras)):
+            if cand["op_kind"] == "delete":
+                if sim_paras[p_i] == nb:
+                    sim_paras[p_i] = "__DELETED_PARA__"
+                    eff_cnt += 1
+            else:
+                occ = sim_paras[p_i].count(nb)
+                if occ > 0:
+                    sim_paras[p_i] = sim_paras[p_i].replace(nb, na)
+                    eff_cnt += occ
 
         if eff_cnt == 0:
             continue
-        seq_no += 1
-        final_rows.append({
+        sec_rows.append({
             "row_type": "item",
-            "section": str(seq_no),
-            "doc_idx": -1,
+            "section": "",
+            "doc_idx": d_idx,
             "before": nb,
             "after": na,
             "remark": format_remark_with_count(cand["base_remark"], eff_cnt),
             "count": eff_cnt,
             "is_wuhao_only": cand["is_wuhao_only"],
             "op_kind": cand["op_kind"],
+            "before_runs": list(cand.get("before_runs") or []),
+            "after_runs": list(cand.get("after_runs") or []),
         })
 
-    return final_rows
+    return sec_rows
+
+
+def build_scheme2_rows(
+    all_items: Sequence[Dict],
+    docs_b_units: Sequence[Sequence[Dict]],
+    doc_pairs: Optional[Sequence[Dict]] = None,
+) -> List[Dict]:
+    """
+    Scheme 2 (`方案二` — 按文档分组，同一文档内重复改点全部合并，跨文档绝不合并):
+      - Emits a section header row per paired document (`doc_heading`, or `{doc_heading}（无改点）`);
+      - Merges all identical `(before, after)` items ONLY within the same document;
+      - Overlapping rows inside the same document ordered longer-first (`-len(before)`) + topologically safe;
+      - Simulated sequentially per document to compute exact effective replacement counts (`替换X处`).
+    """
+    rows_out: List[Dict] = []
+    num_docs = len(doc_pairs) if doc_pairs is not None else len(docs_b_units)
+
+    for d_idx in range(num_docs):
+        pair = doc_pairs[d_idx] if (doc_pairs is not None and d_idx < len(doc_pairs)) else {"doc_heading": f"第{d_idx + 1}篇"}
+        hdr_title = _doc_heading_for_pair(pair, d_idx)
+        d_items = [it for it in all_items if it["doc_idx"] == d_idx]
+        if not d_items:
+            rows_out.append({
+                "row_type": "section_header",
+                "section": f"{hdr_title}（无改点）",
+                "has_changes": False,
+                "doc_idx": d_idx,
+                "before": "",
+                "after": "",
+                "remark": "",
+                "count": 0,
+                "is_wuhao_only": False,
+                "op_kind": "header",
+                "before_runs": [],
+                "after_runs": [],
+            })
+            continue
+
+        sec_rows = _build_scheme2_rows_for_single_doc(d_idx, d_items, docs_b_units[d_idx])
+        if sec_rows:
+            rows_out.append({
+                "row_type": "section_header",
+                "section": hdr_title,
+                "has_changes": True,
+                "doc_idx": d_idx,
+                "before": "",
+                "after": "",
+                "remark": "",
+                "count": 0,
+                "is_wuhao_only": False,
+                "op_kind": "header",
+                "before_runs": [],
+                "after_runs": [],
+            })
+            rows_out.extend(sec_rows)
+        else:
+            rows_out.append({
+                "row_type": "section_header",
+                "section": f"{hdr_title}（无改点）",
+                "has_changes": False,
+                "doc_idx": d_idx,
+                "before": "",
+                "after": "",
+                "remark": "",
+                "count": 0,
+                "is_wuhao_only": False,
+                "op_kind": "header",
+                "before_runs": [],
+                "after_runs": [],
+            })
+
+    return rows_out
 
 
 def verify_registration_by_replacement(
@@ -1607,43 +1947,41 @@ def verify_registration_by_replacement(
     scheme: str,
 ) -> Tuple[bool, List[Dict]]:
     """
-    Closed-loop Self-Check (`自检`):
-      Applies ONLY `table_rows` (using their exact order and `count` values) onto a fresh copy of `改前`
-      and verifies 100% paragraph-by-paragraph equality with `改后`!
+    Closed-loop Self-Check (`自检` — strictly per document):
+      Applies each document's registered rows onto a fresh copy of that document's `改前`
+      and verifies 100% paragraph-by-paragraph equality with that document's `改后`!
     """
     sim = [[u["text"] for u in doc_u] for doc_u in docs_b_units]
-    count_mismatch = False
+    doc_count_mismatch = [False] * len(doc_pairs)
 
     if scheme == "scheme1":
         cursors = {d_i: [0, 0] for d_i in range(len(doc_pairs))}  # [p_idx, char_offset]
         for row in table_rows:
             if row["row_type"] != "item":
                 continue
+            d_i = int(row.get("doc_idx") or 0)
             op_k = row.get("op_kind", "replace")
             nb = row["before"]
             na = row["after"]
             cnt = int(row.get("count") or 1)
 
             if op_k == "insert":
-                d_i = row["doc_idx"]
                 sim[d_i].insert(cursors[d_i][0], na)
                 cursors[d_i] = [cursors[d_i][0] + 1, 0]
                 continue
 
             if row.get("is_wuhao_only"):
-                # Merged 五号字体 row: replace `cnt` occurrences across all docs in order
+                # Merged 五号字体 row within document `d_i` ONLY
                 rem = cnt
-                for d_i in range(len(sim)):
-                    for p_i in range(len(sim[d_i])):
-                        while rem > 0 and nb in sim[d_i][p_i]:
-                            pos = sim[d_i][p_i].find(nb)
-                            sim[d_i][p_i] = sim[d_i][p_i][:pos] + na + sim[d_i][p_i][pos + len(nb) :]
-                            rem -= 1
+                for p_i in range(len(sim[d_i])):
+                    while rem > 0 and nb in sim[d_i][p_i]:
+                        pos = sim[d_i][p_i].find(nb)
+                        sim[d_i][p_i] = sim[d_i][p_i][:pos] + na + sim[d_i][p_i][pos + len(nb) :]
+                        rem -= 1
                 if rem != 0:
-                    count_mismatch = True
+                    doc_count_mismatch[d_i] = True
                 continue
 
-            d_i = row["doc_idx"]
             cur_p, cur_off = cursors[d_i]
             found = False
             for p_i in range(cur_p, len(sim[d_i])):
@@ -1662,47 +2000,48 @@ def verify_registration_by_replacement(
                     found = True
                     break
             if not found:
-                count_mismatch = True
+                doc_count_mismatch[d_i] = True
     else:
         for row in table_rows:
             if row["row_type"] != "item":
                 continue
+            d_i = int(row.get("doc_idx") or 0)
             op_k = row.get("op_kind", "replace")
             nb = row["before"]
             na = row["after"]
             exp_cnt = int(row.get("count") or 1)
             if op_k == "insert":
-                d_i = int(row.get("doc_idx") or 0)
                 a_u = row.get("a_unit_idx")
                 ins_at = min(len(sim[d_i]), int(a_u)) if a_u is not None else len(sim[d_i])
                 sim[d_i].insert(ins_at, na)
                 continue
             actual_cnt = 0
-            for d_i in range(len(sim)):
-                for p_i in range(len(sim[d_i])):
-                    if op_k == "delete":
-                        if sim[d_i][p_i] == nb and actual_cnt < exp_cnt:
-                            sim[d_i][p_i] = "__DELETED_PARA__"
-                            actual_cnt += 1
-                    else:
-                        while actual_cnt < exp_cnt and nb in sim[d_i][p_i]:
-                            pos = sim[d_i][p_i].find(nb)
-                            sim[d_i][p_i] = sim[d_i][p_i][:pos] + na + sim[d_i][p_i][pos + len(nb) :]
-                            actual_cnt += 1
+            for p_i in range(len(sim[d_i])):
+                if op_k == "delete":
+                    if sim[d_i][p_i] == nb and actual_cnt < exp_cnt:
+                        sim[d_i][p_i] = "__DELETED_PARA__"
+                        actual_cnt += 1
+                else:
+                    while actual_cnt < exp_cnt and nb in sim[d_i][p_i]:
+                        pos = sim[d_i][p_i].find(nb)
+                        sim[d_i][p_i] = sim[d_i][p_i][:pos] + na + sim[d_i][p_i][pos + len(nb) :]
+                        actual_cnt += 1
             if actual_cnt != exp_cnt:
-                count_mismatch = True
+                doc_count_mismatch[d_i] = True
 
     details: List[Dict] = []
-    all_passed = not count_mismatch
+    all_passed = True
     for d_i, pair in enumerate(doc_pairs):
         sim_clean = [t for t in sim[d_i] if t != "__DELETED_PARA__"]
         target_clean = [u["text"] for u in docs_a_units[d_i]]
-        if sim_clean == target_clean:
+        if sim_clean == target_clean and not doc_count_mismatch[d_i]:
             diff_cnt = 0
-            passed = not count_mismatch
+            passed = True
         else:
             sm = difflib.SequenceMatcher(None, sim_clean, target_clean, autojunk=False)
             diff_cnt = sum(max(i2 - i1, j2 - j1) for tag, i1, i2, j1, j2 in sm.get_opcodes() if tag != "equal")
+            if diff_cnt == 0 and doc_count_mismatch[d_i]:
+                diff_cnt = 1
             passed = False
             all_passed = False
         details.append({
@@ -1935,7 +2274,7 @@ def render_typeset_comparison_docx(
 
 
 # ---------------------------------------------------------------------------
-# 8. Pure-Stdlib OOXML `.xlsx` Registration Workbook Writer
+# 8. Rich-Text OOXML `.xlsx` & `.docx` Registration Table Writers
 # ---------------------------------------------------------------------------
 
 def _xml_escape_cell(text: str) -> str:
@@ -1958,15 +2297,99 @@ def _col_letter(col_idx_1based: int) -> str:
     return res
 
 
+def _half_pt_to_pt_str(sz_half_pt: str) -> str:
+    try:
+        hp = int(str(sz_half_pt or "24").strip())
+        if hp <= 4:
+            hp = 24
+    except ValueError:
+        hp = 24
+    return str(hp // 2) if hp % 2 == 0 else f"{hp / 2:.1f}"
+
+
+def _split_cjk_ascii_subruns(seg_text: str, fmt: RichFmtTuple) -> List[Tuple[str, str]]:
+    """Return `(sub_text, chosen_font_name)` pairs so CJK uses `font_ea` and Latin uses `font_ascii` in Excel."""
+    f_ea, f_asc = fmt[0], fmt[1]
+    if not seg_text:
+        return []
+    if f_ea and f_asc and f_ea != f_asc:
+        def _is_neutral(ch: str) -> bool:
+            return ch.isspace() or ch in "—–―·・…“”‘’\"'()（）[]【】《》〈〉:：;；,，.。!！?？-—"
+
+        first_cjk = has_cjk(seg_text)
+        for ch0 in seg_text:
+            if not _is_neutral(ch0):
+                first_cjk = has_cjk(ch0)
+                break
+        out: List[Tuple[str, str]] = []
+        cur_s = 0
+        cur_cjk = first_cjk
+        for idx in range(1, len(seg_text)):
+            ch = seg_text[idx]
+            c_cjk = cur_cjk if _is_neutral(ch) else has_cjk(ch)
+            if c_cjk != cur_cjk:
+                out.append((seg_text[cur_s:idx], f_ea if cur_cjk else f_asc))
+                cur_s = idx
+                cur_cjk = c_cjk
+        out.append((seg_text[cur_s:], f_ea if cur_cjk else f_asc))
+        return out
+    chosen = f_ea or f_asc or ("宋体" if has_cjk(seg_text) else "Arial")
+    return [(seg_text, chosen)]
+
+
+def _build_xlsx_cell_xml(
+    c_ref: str,
+    st_id: int,
+    plain_val: str,
+    rich_runs: Optional[Sequence[RichSegment]] = None,
+) -> str:
+    if not rich_runs or not plain_val:
+        esc = _xml_escape_cell(str(plain_val or ""))
+        return f'<c r="{c_ref}" s="{st_id}" t="inlineStr"><is><t xml:space="preserve">{esc}</t></is></c>'
+
+    parts = [f'<c r="{c_ref}" s="{st_id}" t="inlineStr"><is>']
+    emitted = 0
+    for seg_txt, fmt in rich_runs:
+        if not seg_txt:
+            continue
+        _, _, sz_hp, col_hex, is_b, is_i, is_u = fmt
+        pt_s = _half_pt_to_pt_str(sz_hp)
+        rgb_argb = f"FF{col_hex}" if (col_hex and _HEX6_RE.match(col_hex)) else "FF000000"
+        for sub_txt, f_name in _split_cjk_ascii_subruns(seg_txt, fmt):
+            if not sub_txt:
+                continue
+            emitted += 1
+            f_esc = _xml_escape_cell(f_name or "Arial")
+            t_esc = _xml_escape_cell(sub_txt)
+            # Strict ECMA-376 §18.4.7 CT_RPrElt child order: rFont -> b -> i -> color -> sz -> u
+            rpr_bits = [f'<rFont val="{f_esc}"/>']
+            if is_b:
+                rpr_bits.append("<b/>")
+            if is_i:
+                rpr_bits.append("<i/>")
+            rpr_bits.append(f'<color rgb="{rgb_argb}"/>')
+            rpr_bits.append(f'<sz val="{pt_s}"/>')
+            if is_u:
+                rpr_bits.append("<u/>")
+            parts.append(f"<r><rPr>{''.join(rpr_bits)}</rPr><t xml:space=\"preserve\">{t_esc}</t></r>")
+
+    if emitted == 0:
+        esc = _xml_escape_cell(str(plain_val or ""))
+        return f'<c r="{c_ref}" s="{st_id}" t="inlineStr"><is><t xml:space="preserve">{esc}</t></is></c>'
+
+    parts.append("</is></c>")
+    return "".join(parts)
+
+
 def _build_worksheet_xml(
-    rows_data: Sequence[Tuple[Sequence[str], int]],
+    rows_data: Sequence[Tuple[Sequence[str], int, Optional[Dict[int, Sequence[RichSegment]]]]],
     col_widths: Sequence[float],
     freeze_top_row: bool = True,
 ) -> bytes:
     """
-    `rows_data`: sequence of `(cell_strings, style_id)` where `style_id`:
-      - `1`: header row (bold, dark slate fill `#E2E8F0`, centered/left)
-      - `2`: section divider row (bold, soft blue fill `#DBEAFE`)
+    `rows_data`: sequence of `(cell_strings, style_id, optional_rich_map_by_1based_col)` where `style_id`:
+      - `1`: header row (bold, slate fill `#E2E8F0`, centered/left)
+      - `2`: section divider row (bold, warm cream fill `#FFF2CC`)
       - `0`: normal data row (wrapText=1, top-aligned, thin borders)
     """
     lines = [
@@ -1985,14 +2408,12 @@ def _build_worksheet_xml(
     lines.append("</cols>")
     lines.append("<sheetData>")
 
-    for r_i, (cells, st_id) in enumerate(rows_data, start=1):
+    for r_i, (cells, st_id, rich_map) in enumerate(rows_data, start=1):
         lines.append(f'<row r="{r_i}">')
         for c_i, val in enumerate(cells, start=1):
             c_ref = f"{_col_letter(c_i)}{r_i}"
-            esc = _xml_escape_cell(str(val or ""))
-            lines.append(
-                f'<c r="{c_ref}" s="{st_id}" t="inlineStr"><is><t xml:space="preserve">{esc}</t></is></c>'
-            )
+            r_runs = rich_map.get(c_i) if rich_map else None
+            lines.append(_build_xlsx_cell_xml(c_ref, st_id, str(val or ""), rich_runs=r_runs))
         lines.append("</row>")
 
     lines.append("</sheetData></worksheet>")
@@ -2006,35 +2427,43 @@ def write_typeset_registration_xlsx(
     summary_info: Dict,
 ) -> Path:
     xlsx_path.parent.mkdir(parents=True, exist_ok=True)
-    col_a_hdr = "篇章" if scheme == "scheme1" else "序号"
-    sheet1_rows: List[Tuple[Sequence[str], int]] = [
-        ((col_a_hdr, "改前", "改后", "备注"), 1)
+    sheet1_rows: List[Tuple[Sequence[str], int, Optional[Dict[int, Sequence[RichSegment]]]]] = [
+        (("篇章 / 文档", "改前", "改后", "备注"), 1, None)
     ]
     for r in table_rows:
         if r["row_type"] == "section_header":
-            sheet1_rows.append(((r["section"], "", "", ""), 2))
+            sheet1_rows.append(((r["section"], "", "", ""), 2, None))
         else:
-            sheet1_rows.append(((r["section"], r["before"], r["after"], r["remark"]), 0))
+            rmap: Dict[int, Sequence[RichSegment]] = {}
+            if r.get("before_runs"):
+                rmap[2] = r["before_runs"]
+            if r.get("after_runs"):
+                rmap[3] = r["after_runs"]
+            sheet1_rows.append(((r.get("section", ""), r["before"], r["after"], r["remark"]), 0, rmap or None))
 
-    scheme_name = "方案一（按文档次序登记 + 合并五号字体）" if scheme == "scheme1" else "方案二（全部重复合并 + 字数多的排前面）"
-    sc_status = "✅ 自检通过（按登记表和次数替换改前后，与改后全文 100% 完全一致）" if summary_info["self_check_passed"] else "⚠️ 自检存在差异，请核查明细"
+    scheme_name = (
+        "方案一（按文档分组 · 仅合并同文档内五号字体）"
+        if scheme == "scheme1"
+        else "方案二（按文档分组 · 同文档内重复全部合并且长句排前）"
+    )
+    sc_status = "✅ 自检通过（按各文档登记内容和次数替换改前后，与改后全文 100% 完全一致）" if summary_info["self_check_passed"] else "⚠️ 自检存在差异，请核查明细"
 
-    sheet2_rows: List[Tuple[Sequence[str], int]] = [
-        (("核查项目", "结果 / 说明"), 1),
-        (("登记方案", scheme_name), 0),
-        (("配对文档总数", f"{summary_info['paired_count']} 对"), 0),
-        (("有改点文档数", f"{summary_info['changed_doc_count']} 篇"), 0),
-        (("无改点跳过文档", "、".join(summary_info["unchanged_docs"]) if summary_info["unchanged_docs"] else "无"), 0),
-        (("登记表总条数", f"{summary_info['registered_rows_count']} 条"), 0),
-        (("五号字体合并条数", f"{summary_info['wuhao_rows_count']} 条"), 0),
-        (("闭环替换自检结果", sc_status), 2),
+    sheet2_rows: List[Tuple[Sequence[str], int, Optional[Dict[int, Sequence[RichSegment]]]]] = [
+        (("核查项目", "结果 / 说明"), 1, None),
+        (("登记方案", scheme_name), 0, None),
+        (("配对文档总数", f"{summary_info['paired_count']} 对"), 0, None),
+        (("有改点文档数", f"{summary_info['changed_doc_count']} 篇"), 0, None),
+        (("无改点文档（表内已标无改点）", "、".join(summary_info["unchanged_docs"]) if summary_info["unchanged_docs"] else "无"), 0, None),
+        (("登记表改点总条数", f"{summary_info['registered_rows_count']} 条（跨文档独立不合并）"), 0, None),
+        (("五号字体条数", f"{summary_info['wuhao_rows_count']} 条"), 0, None),
+        (("闭环替换自检结果", sc_status), 2, None),
     ]
     for det in summary_info.get("self_check_details", []):
         st_str = "✅ 100% 完全一致" if det["passed"] else f"❌ 剩余差异段落 {det['diff_count']} 处"
-        sheet2_rows.append(((f"篇章【{det['section']}】 {det['doc_title']}", st_str), 0))
+        sheet2_rows.append(((f"{det['doc_title']}", st_str), 0, None))
 
-    s1_bytes = _build_worksheet_xml(sheet1_rows, col_widths=(10.0, 68.0, 68.0, 24.0), freeze_top_row=True)
-    s2_bytes = _build_worksheet_xml(sheet2_rows, col_widths=(42.0, 66.0), freeze_top_row=True)
+    s1_bytes = _build_worksheet_xml(sheet1_rows, col_widths=(30.0, 66.0, 66.0, 22.0), freeze_top_row=True)
+    s2_bytes = _build_worksheet_xml(sheet2_rows, col_widths=(44.0, 66.0), freeze_top_row=True)
 
     ct_xml = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
@@ -2074,22 +2503,23 @@ def write_typeset_registration_xlsx(
         "</Relationships>"
     ).encode("utf-8")
 
+    # Fill 3 = warm light cream `#FFF2CC` matching typesetting group section header rows
     styles_xml = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
         '<fonts count="2">'
-        '<font><sz val="11"/><name val="Arial"/></font>'
-        '<font><b/><sz val="11"/><name val="Arial"/></font>'
+        '<font><sz val="11"/><name val="微软雅黑"/></font>'
+        '<font><b/><sz val="11"/><name val="微软雅黑"/></font>'
         "</fonts>"
         '<fills count="4">'
         '<fill><patternFill patternType="none"/></fill>'
         '<fill><patternFill patternType="gray125"/></fill>'
         '<fill><patternFill patternType="solid"><fgColor rgb="FFE2E8F0"/><bgColor indexed="64"/></patternFill></fill>'
-        '<fill><patternFill patternType="solid"><fgColor rgb="FFDBEAFE"/><bgColor indexed="64"/></patternFill></fill>'
+        '<fill><patternFill patternType="solid"><fgColor rgb="FFFFF2CC"/><bgColor indexed="64"/></patternFill></fill>'
         "</fills>"
         '<borders count="2">'
         "<border><left/><right/><top/><bottom/><diagonal/></border>"
-        '<border>'
+        "<border>"
         '<left style="thin"><color rgb="FFCBD5E1"/></left>'
         '<right style="thin"><color rgb="FFCBD5E1"/></right>'
         '<top style="thin"><color rgb="FFCBD5E1"/></top>'
@@ -2120,6 +2550,213 @@ def write_typeset_registration_xlsx(
         except PermissionError:
             target_p = xlsx_path.with_name(f"{xlsx_path.stem}_新{attempt if attempt > 1 else ''}{xlsx_path.suffix}")
     raise PermissionError(f"无法写入登记表（可能已在 Excel 中打开）：{xlsx_path}")
+
+
+def _build_word_rpr_xml(fmt: RichFmtTuple) -> str:
+    """Build strict ECMA-376 compliant `<w:rPr>` XML preserving font family, size, color, bold, italic, underline."""
+    f_ea, f_asc, sz_hp, col_hex, is_b, is_i, is_u = fmt
+    ea = _xml_escape_cell(f_ea or f_asc or "宋体")
+    asc = _xml_escape_cell(f_asc or f_ea or "Times New Roman")
+    try:
+        hp = int(str(sz_hp or "24").strip())
+        if hp <= 4:
+            hp = 24
+    except ValueError:
+        hp = 24
+    # Strict ECMA-376 WML `CT_RPr` order: rFonts -> b -> bCs -> i -> iCs -> color -> sz -> szCs -> u
+    bits = [f'<w:rFonts w:ascii="{asc}" w:hAnsi="{asc}" w:eastAsia="{ea}" w:cs="{asc}"/>']
+    if is_b:
+        bits.append("<w:b/><w:bCs/>")
+    if is_i:
+        bits.append("<w:i/><w:iCs/>")
+    if col_hex and _HEX6_RE.match(col_hex):
+        bits.append(f'<w:color w:val="{col_hex.upper()}"/>')
+    else:
+        bits.append('<w:color w:val="000000"/>')
+    bits.append(f'<w:sz w:val="{hp}"/><w:szCs w:val="{hp}"/>')
+    if is_u:
+        bits.append('<w:u w:val="single"/>')
+    return f"<w:rPr>{''.join(bits)}</w:rPr>"
+
+
+def _build_word_runs_for_text(text: str, rpr_xml: str) -> str:
+    if not text:
+        return ""
+    out: List[str] = []
+    for part in re.split(r"([\t\n])", text):
+        if not part:
+            continue
+        if part == "\t":
+            out.append(f"<w:r>{rpr_xml}<w:tab/></w:r>")
+        elif part == "\n":
+            out.append(f"<w:r>{rpr_xml}<w:br/></w:r>")
+        else:
+            esc = _xml_escape_cell(part)
+            sp = ' xml:space="preserve"' if (part.startswith(" ") or part.endswith(" ")) else ""
+            out.append(f"<w:r>{rpr_xml}<w:t{sp}>{esc}</w:t></w:r>")
+    return "".join(out)
+
+
+def _build_word_cell_xml(
+    width_dxa: int,
+    plain_val: str,
+    rich_runs: Optional[Sequence[RichSegment]] = None,
+    fill_hex: Optional[str] = None,
+    bold_plain: bool = False,
+    sz_plain_hp: int = 21,
+) -> str:
+    shd = f'<w:shd w:val="clear" w:color="auto" w:fill="{fill_hex}"/>' if fill_hex else ""
+    tc_pr = f'<w:tcPr><w:tcW w:w="{width_dxa}" w:type="dxa"/>{shd}<w:vAlign w:val="top"/></w:tcPr>'
+    p_pr = '<w:pPr><w:spacing w:before="40" w:after="40" w:line="276" w:lineRule="auto"/></w:pPr>'
+
+    if rich_runs and plain_val:
+        r_chunks = [_build_word_runs_for_text(seg_t, _build_word_rpr_xml(fmt)) for seg_t, fmt in rich_runs if seg_t]
+        body_runs = "".join(r_chunks)
+    elif plain_val:
+        p_fmt: RichFmtTuple = ("微软雅黑", "Arial", str(sz_plain_hp), None, bold_plain, False, False)
+        body_runs = _build_word_runs_for_text(plain_val, _build_word_rpr_xml(p_fmt))
+    else:
+        body_runs = ""
+
+    return f"<w:tc>{tc_pr}<w:p>{p_pr}{body_runs}</w:p></w:tc>"
+
+
+def write_typeset_registration_docx(
+    docx_path: Path,
+    table_rows: Sequence[Dict],
+    scheme: str,
+    summary_info: Dict,
+) -> Path:
+    """
+    Export companion Word `.docx` registration table (A4 Landscape, 4 columns)
+    preserving 100% original font family, font size, color (blue/red/black), and bold/italic/underline!
+    """
+    docx_path.parent.mkdir(parents=True, exist_ok=True)
+    col_ws = (2500, 5400, 5400, 2098)  # Total = 15398 dxa on A4 Landscape (16838 - 2*720 margins)
+    total_w = sum(col_ws)
+
+    tr_list: List[str] = []
+    # Header row
+    hdr_cells = [
+        _build_word_cell_xml(col_ws[0], "篇章 / 文档", fill_hex="E2E8F0", bold_plain=True, sz_plain_hp=22),
+        _build_word_cell_xml(col_ws[1], "改前", fill_hex="E2E8F0", bold_plain=True, sz_plain_hp=22),
+        _build_word_cell_xml(col_ws[2], "改后", fill_hex="E2E8F0", bold_plain=True, sz_plain_hp=22),
+        _build_word_cell_xml(col_ws[3], "备注", fill_hex="E2E8F0", bold_plain=True, sz_plain_hp=22),
+    ]
+    tr_list.append(f"<w:tr><w:trPr><w:tblHeader/><w:cantSplit/></w:trPr>{''.join(hdr_cells)}</w:tr>")
+
+    for r in table_rows:
+        if r["row_type"] == "section_header":
+            sec_cells = [
+                _build_word_cell_xml(col_ws[0], r["section"], fill_hex="FFF2CC", bold_plain=True, sz_plain_hp=22),
+                _build_word_cell_xml(col_ws[1], "", fill_hex="FFF2CC"),
+                _build_word_cell_xml(col_ws[2], "", fill_hex="FFF2CC"),
+                _build_word_cell_xml(col_ws[3], "", fill_hex="FFF2CC"),
+            ]
+            tr_list.append(f"<w:tr><w:trPr><w:cantSplit/></w:trPr>{''.join(sec_cells)}</w:tr>")
+        else:
+            item_cells = [
+                _build_word_cell_xml(col_ws[0], r.get("section", ""), sz_plain_hp=21),
+                _build_word_cell_xml(col_ws[1], r["before"], rich_runs=r.get("before_runs"), sz_plain_hp=24),
+                _build_word_cell_xml(col_ws[2], r["after"], rich_runs=r.get("after_runs"), sz_plain_hp=24),
+                _build_word_cell_xml(col_ws[3], r["remark"], sz_plain_hp=21),
+            ]
+            tr_list.append(f"<w:tr>{''.join(item_cells)}</w:tr>")
+
+    sc_txt = (
+        f"闭环自检通过：共配对 {summary_info['paired_count']} 篇（有改点 {summary_info['changed_doc_count']} 篇），"
+        f"登记 {summary_info['registered_rows_count']} 条改点，按文档替换改前后与改后全文 100% 完全一致。"
+        if summary_info["self_check_passed"]
+        else "闭环自检提醒：存在细微差异，请核查 Excel 汇总页明细。"
+    )
+    foot_fmt: RichFmtTuple = ("微软雅黑", "Arial", "20", "334155", False, False, False)
+    foot_p = f'<w:p><w:pPr><w:spacing w:before="120" w:after="60"/></w:pPr>{_build_word_runs_for_text(sc_txt, _build_word_rpr_xml(foot_fmt))}</w:p>'
+
+    grid_cols = "".join(f'<w:gridCol w:w="{w}"/>' for w in col_ws)
+    tbl_xml = (
+        "<w:tbl>"
+        "<w:tblPr>"
+        f'<w:tblW w:w="{total_w}" w:type="dxa"/>'
+        '<w:tblBorders>'
+        '<w:top w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>'
+        '<w:left w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>'
+        '<w:bottom w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>'
+        '<w:right w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>'
+        '<w:insideH w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>'
+        '<w:insideV w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>'
+        "</w:tblBorders>"
+        '<w:tblCellMar>'
+        '<w:top w:w="60" w:type="dxa"/><w:left w:w="100" w:type="dxa"/>'
+        '<w:bottom w:w="60" w:type="dxa"/><w:right w:w="100" w:type="dxa"/>'
+        "</w:tblCellMar>"
+        "</w:tblPr>"
+        f"<w:tblGrid>{grid_cols}</w:tblGrid>"
+        f"{''.join(tr_list)}"
+        "</w:tbl>"
+    )
+
+    doc_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        "<w:body>"
+        f"{tbl_xml}"
+        f"{foot_p}"
+        '<w:sectPr>'
+        '<w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/>'
+        '<w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720" w:header="360" w:footer="360" w:gutter="0"/>'
+        "</w:sectPr>"
+        "</w:body></w:document>"
+    ).encode("utf-8")
+
+    styles_doc = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        '<w:docDefaults><w:rPrDefault><w:rPr>'
+        '<w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="宋体" w:cs="Times New Roman"/>'
+        '<w:sz w:val="24"/><w:szCs w:val="24"/>'
+        "</w:rPr></w:rPrDefault></w:docDefaults>"
+        '<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>'
+        "</w:styles>"
+    ).encode("utf-8")
+
+    ct_doc = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+        '<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>'
+        "</Types>"
+    ).encode("utf-8")
+
+    root_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
+        "</Relationships>"
+    ).encode("utf-8")
+
+    doc_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+        "</Relationships>"
+    ).encode("utf-8")
+
+    target_p = docx_path
+    for attempt in range(1, 20):
+        try:
+            with zipfile.ZipFile(target_p, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("[Content_Types].xml", ct_doc)
+                zf.writestr("_rels/.rels", root_rels)
+                zf.writestr("word/document.xml", doc_xml)
+                zf.writestr("word/_rels/document.xml.rels", doc_rels)
+                zf.writestr("word/styles.xml", styles_doc)
+            return target_p
+        except PermissionError:
+            target_p = docx_path.with_name(f"{docx_path.stem}_新{attempt if attempt > 1 else ''}{docx_path.suffix}")
+    raise PermissionError(f"无法写入 Word 版登记表（可能已在 Word 中打开）：{docx_path}")
 
 
 # ---------------------------------------------------------------------------
@@ -2200,7 +2837,7 @@ def run_typeset_registration_pipeline(
     for d_idx, pair in enumerate(doc_pairs):
         pct = 10.0 + (d_idx / max(1, total_docs)) * 45.0
         _prog(pct, f"[{d_idx + 1}/{total_docs}] 正在对比提取改点：{pair['doc_title']}...")
-        _log(f"\n📄 [{d_idx + 1}/{total_docs}] 对比篇章【{pair['section_label']}】：{pair['before_path'].name}  ->  {pair['after_path'].name}")
+        _log(f"\n📄 [{d_idx + 1}/{total_docs}] 对比文档【{pair['doc_title']}】：{pair['before_path'].name}  ->  {pair['after_path'].name}")
 
         b_units = extract_doc_units(pair["before_path"], mode="before", collect_rpr=True, ai_heading_map=ai_hmap)
         a_units = extract_doc_units(pair["after_path"], mode="after", collect_rpr=True, ai_heading_map=ai_hmap)
@@ -2225,7 +2862,7 @@ def run_typeset_registration_pipeline(
                     continue
                 del_set.add(bi)
                 fset = {"wuhao" if is_wuhao_sz(s) else "normal" for k, s in enumerate(b_units[bi]["szs"]) if not b_units[bi]["text"][k].isspace()}
-                base_rem, is_wh = resolve_item_base_remark(fset, b_units[bi], None, op_kind="delete")
+                base_rem, _ = resolve_item_base_remark(fset, b_units[bi], None, op_kind="delete")
                 all_items.append({
                     "doc_idx": d_idx,
                     "b_unit_idx": bi,
@@ -2242,6 +2879,8 @@ def run_typeset_registration_pipeline(
                     "op_kind": "delete",
                     "_p_units": None,
                     "_grp": None,
+                    "_b_unit": b_units[bi],
+                    "_a_unit": None,
                     "_full_b": b_units[bi]["text"],
                     "_full_a": "",
                 })
@@ -2269,6 +2908,8 @@ def run_typeset_registration_pipeline(
                     "op_kind": "insert",
                     "_p_units": None,
                     "_grp": None,
+                    "_b_unit": None,
+                    "_a_unit": a_units[aj],
                     "_full_b": "",
                     "_full_a": a_units[aj]["text"],
                 })
@@ -2316,23 +2957,23 @@ def run_typeset_registration_pipeline(
 
         if doc_item_cnt == 0:
             unchanged_docs.append(pair["doc_title"])
-            _log(f"  ℹ️ 本篇无改点，自动跳过：{pair['doc_title']}")
+            _log(f"  ℹ️ 本篇无改点（登记表将保留标题行并标「无改点」）：{pair['doc_title']}")
         else:
             changed_doc_count += 1
             _log(f"  ✅ 提取改点片段：{doc_item_cnt} 处")
 
-    _prog(62.0, "正在校验上下文唯一性并构建登记表...")
+    _prog(62.0, "正在校验单文档上下文唯一性并构建分项富文本登记表...")
     disambiguate_extracted_items(all_items, docs_b_units, scheme=scheme_norm)
 
     if scheme_norm == "scheme1":
         table_rows = build_scheme1_rows(all_items, doc_pairs)
     else:
-        table_rows = build_scheme2_rows(all_items, docs_b_units)
+        table_rows = build_scheme2_rows(all_items, docs_b_units, doc_pairs=doc_pairs)
 
     reg_item_rows = [r for r in table_rows if r["row_type"] == "item"]
     wuhao_rows_cnt = sum(1 for r in reg_item_rows if r.get("is_wuhao_only"))
 
-    _prog(72.0, "正在执行闭环替换自检（验证按表替换改前是否 100% 还原改后）...")
+    _prog(72.0, "正在执行分文档闭环替换自检（验证按表替换各篇改前是否 100% 还原改后）...")
     sc_passed, sc_details = verify_registration_by_replacement(
         table_rows=table_rows,
         docs_b_units=docs_b_units,
@@ -2341,7 +2982,7 @@ def run_typeset_registration_pipeline(
         scheme=scheme_norm,
     )
     if sc_passed:
-        _log(f"\n🔍 闭环自检通过：将登记表共 {len(reg_item_rows)} 条改点按顺序与次数替换至【改前】后，与【改后】全套 {total_docs} 篇文档 100% 完全一致！")
+        _log(f"\n🔍 闭环自检通过：按各文档独立替换共 {len(reg_item_rows)} 条改点至【改前】后，与【改后】全套 {total_docs} 篇文档 100% 完全一致！")
     else:
         _log("\n⚠️ 闭环自检提醒：部分段落替换后仍存在细微差异，请查看汇总表自检明细。")
 
@@ -2378,7 +3019,7 @@ def run_typeset_registration_pipeline(
         comparison_files.append(str(saved_comp))
         _log(f"  🟨 已生成黄底对比稿：{saved_comp.name}")
 
-    _prog(94.0, "正在导出排版组改点登记表 (.xlsx)...")
+    _prog(92.0, "正在导出富文本改点登记表 (.xlsx + 备用 .docx)...")
     summary_info = {
         "paired_count": total_docs,
         "changed_doc_count": changed_doc_count,
@@ -2388,21 +3029,28 @@ def run_typeset_registration_pipeline(
         "self_check_passed": sc_passed,
         "self_check_details": sc_details,
     }
-    xlsx_name = f"排版组登记改点_{scheme_tag}_{eff_date}.xlsx"
-    xlsx_out = out_d / xlsx_name
+    base_tbl_stem = f"排版组登记改点_{scheme_tag}_{eff_date}"
     saved_xlsx = write_typeset_registration_xlsx(
-        xlsx_path=xlsx_out,
+        xlsx_path=out_d / f"{base_tbl_stem}.xlsx",
         table_rows=table_rows,
         scheme=scheme_norm,
         summary_info=summary_info,
     )
-    _log(f"📊 已导出改点登记表：{saved_xlsx.name}（共登记 {len(reg_item_rows)} 条，耗时 {time.perf_counter() - t0:.2f}s）")
+    saved_docx_tbl = write_typeset_registration_docx(
+        docx_path=out_d / f"{base_tbl_stem}.docx",
+        table_rows=table_rows,
+        scheme=scheme_norm,
+        summary_info=summary_info,
+    )
+    _log(f"📊 已导出富文本登记表 (.xlsx)：{saved_xlsx.name}（保留原稿字体/字号/颜色/加粗）")
+    _log(f"📄 已导出备用 Word 版登记表 (.docx)：{saved_docx_tbl.name}（共登记 {len(reg_item_rows)} 条，耗时 {time.perf_counter() - t0:.2f}s）")
 
-    saved_files = [str(saved_xlsx)] + comparison_files
+    saved_files = [str(saved_xlsx), str(saved_docx_tbl)] + comparison_files
     _prog(100.0, f"登记与自检完成：共 {len(reg_item_rows)} 条改点，闭环自检{' 100% 通过' if sc_passed else '需核查'}！")
     return {
         "saved_files": saved_files,
         "xlsx_path": str(saved_xlsx),
+        "docx_table_path": str(saved_docx_tbl),
         "comparison_files": comparison_files,
         "paired_count": total_docs,
         "changed_doc_count": changed_doc_count,

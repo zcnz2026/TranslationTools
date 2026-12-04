@@ -226,7 +226,7 @@ try:
 except ImportError:
     _updater_mod = None
 
-RAW_APP_VERSION = "2.0.4"
+RAW_APP_VERSION = "2.0.5"
 APP_VERSION = f"v{RAW_APP_VERSION}"
 check_for_updates = getattr(_updater_mod, "check_for_updates", None)
 download_and_apply_update = getattr(_updater_mod, "download_and_apply_update", None)
@@ -5380,7 +5380,7 @@ class ScatteredRevisionApp:
         # 2. Scheme & Date Options Frame
         opt_frame = ttk.LabelFrame(
             upper,
-            text=" 2. 登记方案与输出设置（五号字体归类 · 有摘自智能拆分 · 九类栏目备注 · 黄底对比稿 · 100% 闭环替换自检） ",
+            text=" 2. 登记方案与输出设置（按文档独立分项 · 保留原稿字体/字号/颜色/加粗 · 同步输出 Excel 与 Word 登记表 + 黄底对比稿） ",
             padding=8,
         )
         opt_frame.pack(side=tk.TOP, fill=tk.X, pady=(0, 6))
@@ -5395,7 +5395,7 @@ class ScatteredRevisionApp:
         ttk.Label(sch_row1, text="登记方案：", font=(UI_FONT_FAMILY, _ui_pt(9), "bold")).pack(side=tk.LEFT)
         ttk.Radiobutton(
             sch_row1,
-            text="方案一：按文档次序登记（仅合并五号字体）+ 输出黄底对比稿",
+            text="方案一：按文档分项顺序登记（仅合并同一文档内五号字体，跨文档不合并）+ 输出黄底对比稿",
             value="scheme1",
             variable=self.ts_scheme_var,
         ).pack(side=tk.LEFT, padx=(4, 8))
@@ -5405,7 +5405,7 @@ class ScatteredRevisionApp:
         ttk.Label(sch_row2, text="　　　　　").pack(side=tk.LEFT)
         ttk.Radiobutton(
             sch_row2,
-            text="方案二：重复改点全部合并（字数多的排前面）+ 输出黄底对比稿",
+            text="方案二：按文档分项登记，同一文档内重复改点全部合并（长句排前面，跨文档不合并）+ 输出黄底对比稿",
             value="scheme2",
             variable=self.ts_scheme_var,
         ).pack(side=tk.LEFT, padx=(4, 8))
@@ -9382,9 +9382,9 @@ class ScatteredRevisionApp:
             out_dir = self.ts_output_dir_var.get().strip()
 
         scheme_label = (
-            "方案一：按文档次序登记（仅合并五号字体）"
+            "方案一：按文档分项顺序登记（仅合并同文档内五号字体）"
             if scheme == "scheme1"
-            else "方案二：重复改点全部合并（字数多的排前面）"
+            else "方案二：按文档分项登记，同文档内重复改点全部合并（长句排前）"
         )
         keys = self._get_all_keys_list()
         model = self._get_model_id()
@@ -9419,8 +9419,9 @@ class ScatteredRevisionApp:
                     progress_fn=self._progress,
                 )
                 xlsx_p = str(res.get("xlsx_path") or "")
+                docx_tbl_p = str(res.get("docx_table_path") or "")
                 comp_files = list(res.get("comparison_files") or [])
-                saved = list(res.get("saved_files") or ([xlsx_p] + comp_files if xlsx_p else comp_files))
+                saved = list(res.get("saved_files") or ([p for p in (xlsx_p, docx_tbl_p) if p] + comp_files))
                 paired_cnt = int(res.get("paired_count") or 0)
                 changed_cnt = int(res.get("changed_doc_count") or 0)
                 unchanged_docs = [str(x) for x in (res.get("unchanged_docs") or []) if str(x).strip()]
@@ -9442,7 +9443,7 @@ class ScatteredRevisionApp:
 
                 unch_note = ""
                 if unchanged_docs:
-                    unch_note = f"（无改点自动跳过对比稿 {len(unchanged_docs)} 篇：{', '.join(unchanged_docs)}）"
+                    unch_note = f"（无改点篇目已在登记表标「无改点」：{', '.join(unchanged_docs)}）"
 
                 stage_summary = (
                     f"提取完成！配对 {paired_cnt} 篇、有改点 {changed_cnt} 篇，共登记 {reg_rows} 条（五号字体 {wuhao_rows} 条） ｜ "
@@ -9459,9 +9460,10 @@ class ScatteredRevisionApp:
                 popup_body = (
                     f"登记方案：{scheme_label}\n"
                     f"配对文档：{paired_cnt} 篇  ｜  有改点文档：{changed_cnt} 篇{unch_note}\n"
-                    f"登记总条数：{reg_rows} 条（其中「五号字体」区块：{wuhao_rows} 条）\n"
+                    f"登记总条数：{reg_rows} 条（跨文档不合并；其中五号字体：{wuhao_rows} 条）\n"
                     f"{sc_line}\n\n"
-                    f"📊 生成登记表 (.xlsx)：\n{xlsx_p or '（见输出目录）'}\n\n"
+                    f"📊 富文本登记表 (.xlsx，保留原稿字体/字号/颜色/加粗)：\n{xlsx_p or '（见输出目录）'}\n\n"
+                    f"📄 备用 Word 版登记表 (.docx，保留原稿字体/字号/颜色/加粗)：\n{docx_tbl_p or '（见输出目录）'}\n\n"
                     f"📝 生成黄底对比稿（共 {len(comp_files)} 份）：\n{comp_block}"
                 )
                 self._tab_needs_autoclear.add("typeset")
@@ -9509,8 +9511,8 @@ def _run_frozen_self_test() -> int:
     from ai_client import format_friendly_api_error as _ai_friendly_err
     from ai_client import local_align_col3_spans
 
-    if RAW_APP_VERSION != "2.0.4":
-        raise RuntimeError(f"RAW_APP_VERSION expected '2.0.4', got {RAW_APP_VERSION!r}")
+    if RAW_APP_VERSION != "2.0.5":
+        raise RuntimeError(f"RAW_APP_VERSION expected '2.0.5', got {RAW_APP_VERSION!r}")
 
     is_frozen = bool(getattr(sys, "frozen", False))
     if is_frozen and hasattr(sys, "_MEIPASS"):
@@ -9679,14 +9681,16 @@ def _run_frozen_self_test() -> int:
             raise RuntimeError("pipeline.resolve_sc1_input_docx_list missing in self-test")
 
         upd_ver = str(getattr(_upd_test, "APP_VERSION", "")).lstrip("vV")
-        expected_vers = ("2.0.4",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0", "2.0.1", "2.0.2", "2.0.3", "2.0.4")
+        expected_vers = ("2.0.5",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0", "2.0.1", "2.0.2", "2.0.3", "2.0.4", "2.0.5")
         if upd_ver not in expected_vers:
             raise RuntimeError(f"updater.APP_VERSION mismatch: {getattr(_upd_test, 'APP_VERSION', None)!r}")
         if is_frozen or (base_d / "typeset_registrar.py").is_file():
             import typeset_registrar as _ts_test
 
-            if not callable(getattr(_ts_test, "run_typeset_registration_pipeline", None)):
-                raise RuntimeError("typeset_registrar.run_typeset_registration_pipeline missing in self-test")
+            if not callable(getattr(_ts_test, "run_typeset_registration_pipeline", None)) or not callable(
+                getattr(_ts_test, "write_typeset_registration_docx", None)
+            ):
+                raise RuntimeError("typeset_registrar pipeline or docx writer missing in self-test")
             if _ts_test.classify_section_heading_text("Kapcsolódó énekek") != "相关诗歌":
                 raise RuntimeError("typeset_registrar Hungarian section heading classification self-test failed")
             _, _, _ts_cands = _ts_test.compute_paragraph_units_and_candidates(
