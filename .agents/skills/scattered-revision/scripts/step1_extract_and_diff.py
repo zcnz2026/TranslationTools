@@ -11,6 +11,8 @@ from docx_xml_utils import (
     W,
     accept_all_revisions_in_cell,
     cn_sentence_unit_stats,
+    count_msword_cn_units,
+    count_msword_en_words,
     diff_cn_tokens,
     diff_tokens,
     ensure_three_column_tables_and_landscape,
@@ -428,6 +430,37 @@ def compute_en_overlap_score(inp_en: str, cand_en: str, colored_en_segs: Optiona
     return min(1.0, max(word_containment * 0.75, cw_containment, trigram_score * 0.9, col_bonus * 0.85))
 
 
+def _is_heading_like_cn(inp_cn: str) -> bool:
+    """Return True if `inp_cn` is a short standalone heading / subheading / principle / date line without prose sentence punctuation."""
+    s = (inp_cn or "").strip()
+    if not s:
+        return False
+    if any(ch in s for ch in "。？！!?"):
+        return False
+    return len(normalize_cn(s)) <= 55
+
+
+def _candidate_respects_heading_guard(
+    inp_cn: str,
+    inp_en: str,
+    cand_cn_norm: str,
+    cand_en: str,
+    bilingual_2col: bool = False,
+) -> bool:
+    """Prevent short standalone headings/subheadings (e.g. `放下对道成肉身的观念想象`) from matching long body paragraphs."""
+    if not _is_heading_like_cn(inp_cn):
+        return True
+    inp_norm = normalize_cn(inp_cn)
+    if len(cand_cn_norm) > max(int(len(inp_norm) * 2.2) + 15, 68):
+        return False
+    if not bilingual_2col:
+        inp_words = [m.group(0) for m in _EN_WORD_RE.finditer(inp_en or "") if len(m.group(0)) >= 2]
+        lib_words = [m.group(0) for m in _EN_WORD_RE.finditer(cand_en or "") if len(m.group(0)) >= 2]
+        if inp_words and len(lib_words) > max(int(len(inp_words) * 2.5) + 15, 50):
+            return False
+    return True
+
+
 def check_col2_en_compatibility(
     inp_en: str,
     cand_en: str,
@@ -564,6 +597,14 @@ def _search_stages_2_to_5(
 
     def _en_ok(cand_row: dict, is_exact_cn: bool = False) -> bool:
         nonlocal en_reject_reason
+        if not _candidate_respects_heading_guard(
+            inp_cn=inp_cn,
+            inp_en=inp_en,
+            cand_cn_norm=cand_row.get("cn_norm", ""),
+            cand_en=cand_row.get("en_plain", ""),
+            bilingual_2col=bilingual_2col,
+        ):
+            return False
         ok, rsn = check_col2_en_compatibility(
             inp_en=inp_en,
             cand_en=cand_row.get("en_plain", ""),
@@ -589,13 +630,13 @@ def _search_stages_2_to_5(
             viable_ex = [r for r in exact_hits if _en_sc(r) >= 0.20] or exact_hits
             scored_ex = sorted(
                 viable_ex,
-                key=lambda r: (lib_index.file_priority_key(r["rel_path"]), _en_sc(r)),
+                key=lambda r: (1 if r.get("has_col3", True) else 0, lib_index.file_priority_key(r["rel_path"]), _en_sc(r)),
                 reverse=True,
             )
         else:
             scored_ex = sorted(
                 exact_hits,
-                key=lambda r: (round(_en_sc(r), 2), lib_index.file_priority_key(r["rel_path"])),
+                key=lambda r: (1 if r.get("has_col3", True) else 0, round(_en_sc(r), 2), lib_index.file_priority_key(r["rel_path"])),
                 reverse=True,
             )
         best_r = scored_ex[0]
@@ -621,7 +662,7 @@ def _search_stages_2_to_5(
         esc = _en_sc(r)
         if (bilingual_2col and c_sim >= 0.86) or (c_sim >= 0.74 and esc >= 0.12):
             rank = 0.70 * c_sim + 0.30 * esc
-            cand_key = (round(rank, 3), lib_index.file_priority_key(r["rel_path"]), rank)
+            cand_key = (round(rank, 3), 1 if r.get("has_col3", True) else 0, lib_index.file_priority_key(r["rel_path"]), rank)
             if best_full_key is None or cand_key > best_full_key:
                 best_full_key = cand_key
                 best_full_sim = c_sim
@@ -833,6 +874,25 @@ def search_library_row_5stage(
             bilingual_2col=bilingual_2col,
         )
         if matched_row is not None:
+            # If the title-matched file has this row with empty Col 3 (`has_col3=False`), check ONLY if another file
+            # in the same library already has an EXACT Stage 2A translation (`has_col3=True`); never fall into fuzzy stages!
+            if not matched_row.get("has_col3", True):
+                inp_norm_chk = normalize_cn(inp_cn)
+                other_exact = [
+                    r for r in lib_index.exact_cn_map.get(inp_norm_chk, ())
+                    if r.get("has_col3", True)
+                    and _candidate_respects_heading_guard(inp_cn, inp_en, r.get("cn_norm", ""), r.get("en_plain", ""), bilingual_2col=bilingual_2col)
+                    and check_col2_en_compatibility(inp_en, r.get("en_plain", ""), colored_en_segs, is_exact_cn=True, bilingual_2col=bilingual_2col)[0]
+                ]
+                if other_exact:
+                    other_exact.sort(
+                        key=lambda r: (lib_index.file_priority_key(r["rel_path"]), compute_en_overlap_score(inp_en, r.get("en_plain", ""), colored_en_segs)),
+                        reverse=True,
+                    )
+                    if len(normalize_cn_loose(inp_cn)) >= 6 or bilingual_2col or compute_en_overlap_score(inp_en, other_exact[0].get("en_plain", ""), colored_en_segs) >= 0.20:
+                        if return_reason:
+                            return other_exact[0], 1.0, "full_library:stage2_full_exact", ""
+                        return other_exact[0], 1.0, "full_library:stage2_full_exact"
             if return_reason:
                 return matched_row, conf, f"title_scoped:{stage}", ""
             return matched_row, conf, f"title_scoped:{stage}"
@@ -886,21 +946,30 @@ def _resolve_live_source_row(
 
     if 0 <= expected_row_idx < len(live_trs):
         tcs0 = live_trs[expected_row_idx].findall("w:tc", NS)
-        if len(tcs0) >= min_cols and get_cell_plain_text(tcs0[tgt_idx]).strip():
+        if len(tcs0) >= min_cols:
             live_norm0 = normalize_cn(get_cell_plain_text(tcs0[0]))
             live_en0 = "" if bilingual_2col else get_cell_plain_text(tcs0[1])
-            en_ok0, _ = check_col2_en_compatibility(
-                inp_en=inp_en,
-                cand_en=live_en0,
-                is_exact_cn=(live_norm0 == inp_norm),
-                bilingual_2col=bilingual_2col,
-            )
-            if en_ok0 and live_norm0 and (
-                live_norm0 == inp_norm
-                or (matched_cn_norm and live_norm0 == matched_cn_norm)
-                or best_local_cn_similarity(inp_cn, live_norm0) >= 0.85
-            ):
-                return expected_row_idx, tcs0
+            has_tgt0 = bool(get_cell_plain_text(tcs0[tgt_idx]).strip())
+            if live_norm0 and (bilingual_2col or has_tgt0 or live_en0.strip()):
+                en_ok0, _ = check_col2_en_compatibility(
+                    inp_en=inp_en,
+                    cand_en=live_en0,
+                    is_exact_cn=(live_norm0 == inp_norm),
+                    bilingual_2col=bilingual_2col,
+                )
+                guard_ok0 = _candidate_respects_heading_guard(
+                    inp_cn=inp_cn,
+                    inp_en=inp_en,
+                    cand_cn_norm=live_norm0,
+                    cand_en=live_en0,
+                    bilingual_2col=bilingual_2col,
+                )
+                if en_ok0 and guard_ok0 and (
+                    live_norm0 == inp_norm
+                    or (matched_cn_norm and live_norm0 == matched_cn_norm)
+                    or best_local_cn_similarity(inp_cn, live_norm0) >= 0.85
+                ):
+                    return expected_row_idx, tcs0
 
     # Live fallback search across all rows in src_file
     best_idx = -1
@@ -908,13 +977,18 @@ def _resolve_live_source_row(
     best_rank = 0.0
     for idx, tr in enumerate(live_trs):
         tcs = tr.findall("w:tc", NS)
-        if len(tcs) < min_cols or not get_cell_plain_text(tcs[tgt_idx]).strip():
+        if len(tcs) < min_cols:
             continue
         live_cn = get_cell_plain_text(tcs[0])
         live_norm = normalize_cn(live_cn)
         if not live_norm:
             continue
+        has_tgt = bool(get_cell_plain_text(tcs[tgt_idx]).strip())
         live_en = "" if bilingual_2col else get_cell_plain_text(tcs[1])
+        if not bilingual_2col and not has_tgt and not live_en.strip():
+            continue
+        if not _candidate_respects_heading_guard(inp_cn, inp_en, live_norm, live_en, bilingual_2col=bilingual_2col):
+            continue
         is_ex_cn = bool(live_norm == inp_norm or (matched_cn_norm and live_norm == matched_cn_norm))
         en_ok, _ = check_col2_en_compatibility(
             inp_en=inp_en,
@@ -924,15 +998,15 @@ def _resolve_live_source_row(
         )
         if not en_ok:
             continue
-        if is_ex_cn:
+        if is_ex_cn and has_tgt:
             return idx, tcs
-        csim = best_local_cn_similarity(inp_cn, live_norm)
+        csim = 1.0 if is_ex_cn else best_local_cn_similarity(inp_cn, live_norm)
         if csim < 0.72:
             continue
         esc = 0.5 if bilingual_2col else compute_en_overlap_score(inp_en, live_en)
-        if not bilingual_2col and esc < 0.12:
+        if not bilingual_2col and esc < 0.12 and not is_ex_cn:
             continue
-        rank = 0.72 * csim + 0.28 * esc
+        rank = 0.72 * csim + 0.28 * esc + (0.03 if has_tgt else 0.0)
         if rank > best_rank:
             best_rank = rank
             best_idx = idx
@@ -1025,9 +1099,16 @@ def main():
     tbl_counter = 0
     rows_manifest = []
     skipped_rows = []
+    missing_target_count = 0
     matched_lib_paths: List[Path] = []
     live_src_cache: Dict[Path, List[ET.Element]] = {}
     warned_open_files: Set[Path] = set()
+    min_cols_req = 2 if bilingual_2col else 3
+    tgt_col_idx = 1 if bilingual_2col else 2
+
+    def _strip_chapter_num_prefix(s: str) -> str:
+        s0 = re.sub(r"^\s*\d+(?:-\d+)*(?:[\s_]+\d{2,4})?[\s_\u3000]*", "", (s or "").strip())
+        return normalize_cn(s0) or normalize_cn(s)
 
     for body_idx, ch in enumerate(body):
         local = ch.tag.split("}")[-1]
@@ -1036,9 +1117,11 @@ def main():
             if txt:
                 cur_title = txt
         elif local == "tbl":
+            # Pass 1: Collect non-blank rows & run 5-stage search + live source verification
+            tbl_row_records = []
             for r_idx, tr in enumerate(ch.findall("w:tr", NS)):
                 tcs = tr.findall("w:tc", NS)
-                if len(tcs) < (2 if bilingual_2col else 3):
+                if len(tcs) < min_cols_req:
                     continue
                 inp_cn = get_cell_plain_text(tcs[0])
                 if bilingual_2col:
@@ -1064,84 +1147,178 @@ def main():
                     return_reason=True,
                 )
 
-                if matched_row is None:
-                    cn_prev = normalize_cn(inp_cn)[:80]
-                    title_disp = cur_title if cur_title else "<无标题>"
-                    eff_reason = reject_reason or "三语总库未找到对应段落"
-                    print(
-                        f"⚠️ {eff_reason}，已剔除并记录报告 [表格 {tbl_counter + 1} 第 {r_idx + 1} 行 | 标题: {title_disp}]: {cn_prev}"
-                    )
-                    skipped_rows.append({
-                        "source_doc_name": source_doc_name,
-                        "body_idx": body_idx,
-                        "table_idx": tbl_counter,
-                        "tbl_idx": tbl_counter,
-                        "row_idx": r_idx,
-                        "article_title": cur_title,
-                        "reason": eff_reason,
-                        "cn_text": inp_cn.strip(),
-                        "en_text": inp_en.strip(),
-                        "cn_preview": cn_prev,
-                    })
-                    continue
+                src_file: Optional[Path] = None
+                s_row_idx: int = -1
+                live_tcs: Optional[List[ET.Element]] = None
 
-                src_file = lib_index.resolve_file_path(matched_row["rel_path"])
-                if not src_file.exists():
-                    cn_prev = normalize_cn(inp_cn)[:80]
-                    print(f"⚠️ 总库文件已被移除，已剔除该行 [{src_file.name}]: {cn_prev}")
-                    skipped_rows.append({
-                        "source_doc_name": source_doc_name,
-                        "body_idx": body_idx,
-                        "table_idx": tbl_counter,
-                        "tbl_idx": tbl_counter,
-                        "row_idx": r_idx,
-                        "article_title": cur_title,
-                        "reason": f"总库文件不存在（{src_file.name}）",
-                        "cn_text": inp_cn.strip(),
-                        "en_text": inp_en.strip(),
-                        "cn_preview": cn_prev,
-                    })
-                    continue
-
-                if src_file not in warned_open_files:
-                    warned_open_files.add(src_file)
-                    if _has_word_lock_file(src_file):
-                        print(
-                            f"⚠️ 检测到总库文件《{src_file.name}》正在 Word 中打开，若刚作修改请确认已在 Word 中按 Ctrl+S 保存！"
+                if matched_row is not None:
+                    cand_src = lib_index.resolve_file_path(matched_row["rel_path"])
+                    if cand_src.exists():
+                        if cand_src not in warned_open_files:
+                            warned_open_files.add(cand_src)
+                            if _has_word_lock_file(cand_src):
+                                print(
+                                    f"⚠️ 检测到总库文件《{cand_src.name}》正在 Word 中打开，若刚作修改请确认已在 Word 中按 Ctrl+S 保存！"
+                                )
+                        if cand_src not in live_src_cache:
+                            s_root_live, _, _ = load_docx_xml(cand_src)
+                            live_src_cache[cand_src] = s_root_live.findall(".//w:tbl/w:tr", NS)
+                        s_row_idx, live_tcs = _resolve_live_source_row(
+                            live_trs=live_src_cache[cand_src],
+                            expected_row_idx=int(matched_row["row_idx"]),
+                            inp_cn=inp_cn,
+                            inp_en=inp_en,
+                            matched_cn_norm=matched_row.get("cn_norm", ""),
+                            bilingual_2col=bilingual_2col,
                         )
+                        if live_tcs is not None:
+                            src_file = cand_src
 
-                # CRITICAL: Always load src_file LIVE from disk (never use cached matched_row['en_plain']!)
-                if src_file not in live_src_cache:
-                    s_root_live, _, _ = load_docx_xml(src_file)
-                    live_src_cache[src_file] = s_root_live.findall(".//w:tbl/w:tr", NS)
+                tbl_row_records.append({
+                    "r_idx": r_idx,
+                    "tcs": tcs,
+                    "inp_cn": inp_cn,
+                    "inp_en": inp_en,
+                    "inp_fills": inp_fills,
+                    "src_file": src_file,
+                    "s_row_idx": s_row_idx,
+                    "live_tcs": live_tcs,
+                    "match_conf": match_conf,
+                    "match_stage": match_stage,
+                    "reject_reason": reject_reason,
+                })
 
-                s_row_idx, live_tcs = _resolve_live_source_row(
-                    live_trs=live_src_cache[src_file],
-                    expected_row_idx=int(matched_row["row_idx"]),
-                    inp_cn=inp_cn,
-                    inp_en=inp_en,
-                    matched_cn_norm=matched_row.get("cn_norm", ""),
-                    bilingual_2col=bilingual_2col,
-                )
-                if live_tcs is None:
-                    cn_prev = normalize_cn(inp_cn)[:80]
-                    print(f"⚠️ 总库文件《{src_file.name}》实时校验未找到匹配中英段落，已剔除该行: {cn_prev}")
-                    skipped_rows.append({
-                        "source_doc_name": source_doc_name,
-                        "body_idx": body_idx,
-                        "table_idx": tbl_counter,
+            # Pass 1.5A: Recover Row 0 / Row 1 chapter title from dominant `src_file` if short title (e.g. '后记') missed 5-stage
+            dominant_src = next((rec["src_file"] for rec in tbl_row_records if rec["src_file"] is not None), None)
+            if dominant_src is None and cur_title:
+                t_rels_fb = match_title_to_index_rels(cur_title, lib_index)
+                if t_rels_fb:
+                    cand_dom = lib_index.resolve_file_path(t_rels_fb[0])
+                    if cand_dom.exists():
+                        if cand_dom not in live_src_cache:
+                            s_r_dom, _, _ = load_docx_xml(cand_dom)
+                            live_src_cache[cand_dom] = s_r_dom.findall(".//w:tbl/w:tr", NS)
+                        dominant_src = cand_dom
+
+            if dominant_src is not None and dominant_src in live_src_cache:
+                dom_trs = live_src_cache[dominant_src]
+                for rec in tbl_row_records:
+                    if rec["live_tcs"] is None and rec["r_idx"] in (0, 1) and rec["r_idx"] < len(dom_trs):
+                        raw_c0 = rec["inp_cn"].strip()
+                        if len(raw_c0) <= 60 and "。" not in raw_c0:
+                            s_tcs_r0 = dom_trs[rec["r_idx"]].findall("w:tc", NS)
+                            if len(s_tcs_r0) >= min_cols_req:
+                                ic_core = _strip_chapter_num_prefix(raw_c0)
+                                sc_core = _strip_chapter_num_prefix(get_cell_plain_text(s_tcs_r0[0]))
+                                same_app = (rec["r_idx"] == 0 and ic_core.startswith("附篇") and sc_core.startswith("附篇"))
+                                if ic_core and sc_core and (ic_core == sc_core or ic_core in sc_core or sc_core in ic_core or same_app):
+                                    rec["src_file"] = dominant_src
+                                    rec["s_row_idx"] = rec["r_idx"]
+                                    rec["live_tcs"] = s_tcs_r0
+                                    rec["match_conf"] = 1.0
+                                    rec["match_stage"] = "chapter_title_row0"
+
+            # Pass 1.5B: Anti-stealing guard — prevent newly added short rows from stealing a library row
+            # that another row in the same table already matched as a full paragraph (`stage2_full_exact` / `stage2_full_fuzzy`)!
+            claimed_full_src_rows: Set[Tuple[Path, int]] = set()
+            for rec in tbl_row_records:
+                if rec["live_tcs"] is not None and rec["src_file"] is not None:
+                    st_lbl = rec["match_stage"] or ""
+                    if "stage2_full_exact" in st_lbl or "stage2_full_fuzzy" in st_lbl or st_lbl == "chapter_title_row0":
+                        claimed_full_src_rows.add((rec["src_file"], rec["s_row_idx"]))
+
+            for rec in tbl_row_records:
+                if rec["live_tcs"] is not None and rec["src_file"] is not None:
+                    st_lbl = rec["match_stage"] or ""
+                    is_full_m = ("stage2_full_exact" in st_lbl or "stage2_full_fuzzy" in st_lbl or st_lbl == "chapter_title_row0")
+                    if not is_full_m and (rec["src_file"], rec["s_row_idx"]) in claimed_full_src_rows:
+                        inp_len = len(normalize_cn(rec["inp_cn"]))
+                        src_len = len(normalize_cn(get_cell_plain_text(rec["live_tcs"][0])))
+                        if _is_heading_like_cn(rec["inp_cn"]) or inp_len < int(src_len * 0.55):
+                            rec["src_file"] = None
+                            rec["s_row_idx"] = -1
+                            rec["live_tcs"] = None
+                            rec["match_conf"] = 0.0
+                            rec["match_stage"] = ""
+
+            # Pass 2: Build diff regions (or full-cell cyan RV when target language is missing / row is newly added)
+            for rec in tbl_row_records:
+                r_idx = rec["r_idx"]
+                tcs = rec["tcs"]
+                inp_cn = rec["inp_cn"]
+                inp_en = rec["inp_en"]
+                inp_fills = rec["inp_fills"]
+                src_file = rec["src_file"]
+                s_row_idx = rec["s_row_idx"]
+                live_tcs = rec["live_tcs"]
+                match_conf = rec["match_conf"]
+                match_stage = rec["match_stage"]
+
+                if src_file is not None and src_file not in matched_lib_paths:
+                    matched_lib_paths.append(src_file)
+
+                has_live_target = (live_tcs is not None) and bool(get_cell_plain_text(live_tcs[tgt_col_idx]).strip())
+
+                if not has_live_target:
+                    # Either row exists in trilingual file with empty Col 3, OR row is absent from trilingual file:
+                    # Retain Col 1 & Col 2, mark entire Col 2 cyan (`RV`) and count into RV words, leave Col 3 empty!
+                    missing_target_count += 1
+                    tc_diff_inp = tcs[0] if bilingual_2col else tcs[1]
+                    inp_diff_exact, inp_diff_styles = extract_cell_char_inline_styles(tc_diff_inp)
+                    ops_mt = [("eq", inp_diff_exact)]
+                    op_styles_mt = extract_ops_inline_styles(
+                        ops_mt, inp_diff_exact, inp_diff_styles, inp_diff_exact, inp_diff_styles
+                    )
+                    w_cnt = (
+                        count_msword_cn_units(inp_diff_exact)
+                        if bilingual_2col
+                        else count_msword_en_words(inp_diff_exact)
+                    )
+                    s_entry_mt = {
+                        "sent_id": f"T{tbl_counter}_R{r_idx}_G0_S0",
+                        "suggested_action": "cyan",
+                        "force_rv_missing_target": True,
+                        "has_edit": False,
+                        "is_cn": bool(bilingual_2col),
+                        "change_ratio": 1.0,
+                        "edit_hunks": 1,
+                        "del_words": 0,
+                        "ins_words": w_cnt,
+                        "eq_words": 0,
+                        "new_words": w_cnt,
+                        "new_text": inp_diff_exact,
+                        "diff_preview": f"[缺外文待补翻] {inp_diff_exact.strip()[:80]}",
+                        "ops": ops_mt,
+                    }
+                    if any(op_styles_mt):
+                        s_entry_mt["op_styles"] = op_styles_mt
+
+                    miss_kind = "三语稿缺第3列目标语言" if live_tcs is not None else "三语稿无此行（新增待翻）"
+                    cn_prev = normalize_cn(inp_cn)[:60]
+                    print(
+                        f"ℹ️ [{miss_kind}] 表格 {tbl_counter + 1} 第 {r_idx + 1} 行已保留中英并整格标青计入 RV（{w_cnt} 词）: {cn_prev}"
+                    )
+                    rows_manifest.append({
                         "tbl_idx": tbl_counter,
+                        "body_idx": body_idx,
                         "row_idx": r_idx,
                         "article_title": cur_title,
-                        "reason": "总库第 2 列英文未找到匹配内容",
-                        "cn_text": inp_cn.strip(),
-                        "en_text": inp_en.strip(),
-                        "cn_preview": cn_prev,
+                        "source_file": str(src_file) if (live_tcs is not None and src_file is not None) else "",
+                        "source_row_idx": s_row_idx if live_tcs is not None else -1,
+                        "match_confidence": match_conf if live_tcs is not None else 0.0,
+                        "match_stage": f"{match_stage}:empty_col3" if live_tcs is not None else "missing_in_library",
+                        "missing_target": True,
+                        "col3_preview": "",
+                        "regions": [
+                            {
+                                "region_idx": 0,
+                                "is_quoted": True,
+                                "fill_hex": None,
+                                "sentences": [s_entry_mt],
+                            }
+                        ],
                     })
                     continue
-
-                if src_file not in matched_lib_paths:
-                    matched_lib_paths.append(src_file)
 
                 if bilingual_2col:
                     inp_cn_exact, inp_cn_styles = extract_cell_char_inline_styles(tcs[0])
@@ -1276,6 +1453,7 @@ def main():
                     "source_row_idx": s_row_idx,
                     "match_confidence": match_conf,
                     "match_stage": match_stage,
+                    "missing_target": False,
                     "col3_preview": col3_preview,
                     "regions": region_entries,
                 })
@@ -1294,6 +1472,7 @@ def main():
         "force_full_diff": bool(args.force_full_diff),
         "expanded_2col_tables": exp_cnt,
         "merged_duplicate_rows": merged_cnt,
+        "missing_target_count": missing_target_count,
         "rows": rows_manifest,
         "skipped_rows": skipped_rows,
     }
@@ -1308,7 +1487,18 @@ def main():
             if not reg["is_quoted"]:
                 continue
             for s in reg["sentences"]:
-                if s["has_edit"]:
+                if s.get("force_rv_missing_target"):
+                    summary_items.append({
+                        "sent_id": s["sent_id"],
+                        "article": rm["article_title"],
+                        "row_idx": rm["row_idx"],
+                        "has_edit": False,
+                        "force_rv_missing_target": True,
+                        "suggested": "cyan",
+                        "new_words": s["new_words"],
+                        "text_preview": s["new_text"][:80],
+                    })
+                elif s["has_edit"]:
                     summary_items.append({
                         "sent_id": s["sent_id"],
                         "article": rm["article_title"],
@@ -1339,8 +1529,8 @@ def main():
 
     print(f"Manifest written to: {manifest_path}")
     print(
-        f"Review items ({len(summary_items)} sentences across {len(rows_manifest)} matched rows, "
-        f"{len(skipped_rows)} skipped rows) written to: {summary_path}"
+        f"Review items ({len(summary_items)} sentences across {len(rows_manifest)} matched/retained rows, "
+        f"{missing_target_count} missing-target RV rows, {len(skipped_rows)} skipped rows) written to: {summary_path}"
     )
     print(f"Detected language code: {lang_code}")
 

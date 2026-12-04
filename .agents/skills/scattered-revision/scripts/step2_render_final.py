@@ -151,8 +151,8 @@ def accept_rv_revisions_in_col2(tc2: ET.Element, target_rv_color: str = "cyan"):
 def row_has_col2_changes(tr: ET.Element, active_hl_vals: set = None) -> bool:
     """
     Return True if table row `tr` is non-skipped and has substantive track changes (`<w:ins>`/`<w:del>`,
-    excluding standalone pure `(s)`/`(pl)` tags) or active UP/RV highlights in the diff column
-    (`tcs[0]` for 2-column Korean tables, `tcs[1]` for 3-column tables).
+    excluding standalone pure `(s)`/`(pl)` tags), active UP/RV highlights in the diff column,
+    OR non-empty source text with missing target-language translation in the target column.
     """
     if is_skipped_row(tr):
         return False
@@ -160,12 +160,15 @@ def row_has_col2_changes(tr: ET.Element, active_hl_vals: set = None) -> bool:
     if len(tcs) < 2:
         return False
     tc_diff = tcs[0] if len(tcs) == 2 else tcs[1]
+    tc_tgt = tcs[1] if len(tcs) == 2 else tcs[2]
     if cell_has_substantive_revisions(tc_diff):
         return True
     if active_hl_vals:
         for hl in tc_diff.findall(".//w:rPr/w:highlight", NS):
             if hl.attrib.get(f"{W}val") in active_hl_vals:
                 return True
+    if get_cell_plain_text(tc_diff).strip() and not get_cell_plain_text(tc_tgt).strip():
+        return True
     return False
 
 
@@ -717,6 +720,24 @@ def main():
     unmatched = []
     matched_count = 0
     if use_hl:
+        # Also underline Col 1 Chinese (`u:single`) on 3-col missing-target RV rows (where Col 3 is empty so no Step 2 align task was needed)
+        if highlight_col1:
+            rv_hl_set = {col2_rv} | RV_HIGHLIGHT_VALS
+            for tbl_mt in body.findall("w:tbl", NS):
+                for tr_mt in tbl_mt.findall("w:tr", NS):
+                    if is_skipped_row(tr_mt):
+                        continue
+                    tcs_mt = tr_mt.findall("w:tc", NS)
+                    if len(tcs_mt) >= 3 and not get_cell_plain_text(tcs_mt[2]).strip():
+                        has_rv_hl = any(
+                            hl.attrib.get(f"{W}val") in rv_hl_set
+                            for hl in tcs_mt[1].findall(".//w:rPr/w:highlight", NS)
+                        )
+                        if has_rv_hl:
+                            c1_txt_mt = get_cell_plain_text(tcs_mt[0])
+                            if c1_txt_mt.strip():
+                                apply_highlights_to_col3_cell(tcs_mt[0], _full_nonws_char_spans(c1_txt_mt, "u:single"))
+
         for rt in tasks_data.get("row_tasks", []):
             tbl_el = body[rt["body_idx"]]
             tr = tbl_el.findall("w:tr", NS)[rt["row_idx"]]

@@ -1384,14 +1384,16 @@ def _repair_skipped_title_rows_in_manifest(
 
 
 def _manifest_has_any_en_edits(manifest: dict, review_items: list) -> bool:
-    if any(x.get("has_edit") for x in (review_items or [])):
+    if any(x.get("has_edit") or x.get("force_rv_missing_target") for x in (review_items or [])):
         return True
     for rm in manifest.get("rows") or []:
+        if rm.get("missing_target"):
+            return True
         for reg in rm.get("regions") or []:
             if not reg.get("is_quoted"):
                 continue
             for sent in reg.get("sentences") or []:
-                if sent.get("has_edit"):
+                if sent.get("has_edit") or sent.get("force_rv_missing_target"):
                     return True
                 for k_op, t_op in sent.get("ops") or []:
                     if (
@@ -1407,13 +1409,20 @@ def _docx_has_any_col2_revisions(docx_path: Path) -> bool:
     if not docx_path.is_file():
         return False
     root, _, _ = docx_xml_utils.load_docx_xml(docx_path)
+    active_hls = {"yellow", "cyan", "blue", "darkCyan"}
     for tr in root.findall(".//w:tbl/w:tr", NS):
         if step2_render_final.is_skipped_row(tr):
             continue
         tcs = tr.findall("w:tc", NS)
         if len(tcs) >= 2:
             tc_diff = tcs[0] if len(tcs) == 2 else tcs[1]
+            tc_tgt = tcs[1] if len(tcs) == 2 else tcs[2]
             if docx_xml_utils.cell_has_substantive_revisions(tc_diff):
+                return True
+            for hl in tc_diff.findall(".//w:rPr/w:highlight", NS):
+                if hl.attrib.get(f"{W}val") in active_hls:
+                    return True
+            if docx_xml_utils.get_cell_plain_text(tc_diff).strip() and not docx_xml_utils.get_cell_plain_text(tc_tgt).strip():
                 return True
     return False
 
@@ -1425,12 +1434,15 @@ def _row_has_up_or_rv_changes(tr: ET.Element, up_color: str, rv_color: str) -> b
     if len(tcs) < 2:
         return False
     tc_diff = tcs[0] if len(tcs) == 2 else tcs[1]
+    tc_tgt = tcs[1] if len(tcs) == 2 else tcs[2]
     if docx_xml_utils.cell_has_substantive_revisions(tc_diff):
         return True
     active_hls = {up_color, rv_color, "cyan", "blue", "darkCyan"}
     for hl in tc_diff.findall(".//w:rPr/w:highlight", NS):
         if hl.attrib.get(f"{W}val") in active_hls:
             return True
+    if docx_xml_utils.get_cell_plain_text(tc_diff).strip() and not docx_xml_utils.get_cell_plain_text(tc_tgt).strip():
+        return True
     return False
 
 
@@ -1918,6 +1930,10 @@ def run_full_article_pipeline(
                 manifest = json.load(f)
             with open(review_items_path, "r", encoding="utf-8") as f:
                 review_items = json.load(f)
+
+            mt_cnt = int(manifest.get("missing_target_count") or 0)
+            if mt_cnt > 0 and log_fn:
+                log_fn(f"  ℹ️ 《{cn_disp}》检出 {mt_cnt} 行三语稿缺目标语言（或属新增行），已保留中英并整格标青计入 RV 字数供译者翻译")
 
             art_skipped = manifest.get("skipped_rows") or []
             for sk in art_skipped:

@@ -203,14 +203,20 @@ def export_raw_trilingual_docx(
 
     update_top_highlight_instruction_lines(raw_root, has_up=False, has_rv=False)
 
+    raw_new_only_coords = []
     for rm in manifest.get("rows", []):
+        src_f_str = (rm.get("source_file") or "").strip()
+        s_r_idx = int(rm.get("source_row_idx", -1))
+        if not src_f_str or s_r_idx < 0:
+            raw_new_only_coords.append((int(rm["body_idx"]), int(rm["row_idx"])))
+            continue
         body_el = raw_body[rm["body_idx"]]
         tr = body_el.findall("w:tr", NS)[rm["row_idx"]]
         r_tcs = tr.findall("w:tc", NS)
         if len(r_tcs) < min_cols:
             continue
 
-        src_file = Path(rm["source_file"])
+        src_file = Path(src_f_str)
         if src_file not in src_cache:
             s_root, _, _ = load_docx_xml(src_file)
             s_cmap = load_docx_comments_map(src_file)
@@ -253,8 +259,12 @@ def export_raw_trilingual_docx(
                 ensure_cjk_songti=False,
             )
 
-    raw_matched_coords = {(int(rm["body_idx"]), int(rm["row_idx"])) for rm in manifest.get("rows", [])}
-    raw_skip_coords = [(int(sr["body_idx"]), int(sr["row_idx"])) for sr in manifest.get("skipped_rows", [])]
+    raw_matched_coords = {
+        (int(rm["body_idx"]), int(rm["row_idx"]))
+        for rm in manifest.get("rows", [])
+        if (rm.get("source_file") or "").strip() and int(rm.get("source_row_idx", -1)) >= 0
+    }
+    raw_skip_coords = [(int(sr["body_idx"]), int(sr["row_idx"])) for sr in manifest.get("skipped_rows", [])] + raw_new_only_coords
     if raw_skip_coords:
         remove_rows_and_prune_empty_tables(
             raw_body,
@@ -413,40 +423,62 @@ def main():
         tc_diff = tcs[0] if bilingual_2col else tcs[1]
         tc_target = tcs[1] if bilingual_2col else tcs[2]
 
-        src_file = Path(rm["source_file"])
-        if src_file not in src_cache:
-            s_root, _, _ = load_docx_xml(src_file)
-            s_cmap = load_docx_comments_map(src_file)
-            s_styles = load_docx_styles_xml(src_file)
-            src_cache[src_file] = (s_root.findall(".//w:tbl/w:tr", NS), s_cmap, s_styles)
-        s_trs, s_cmap, s_styles = src_cache[src_file]
-        s_tr = s_trs[rm["source_row_idx"]]
-        s_tcs = s_tr.findall("w:tc", NS)
-        s_tc_target = s_tcs[1] if bilingual_2col else s_tcs[2]
+        src_f_str = (rm.get("source_file") or "").strip()
+        s_r_idx = int(rm.get("source_row_idx", -1))
+        is_missing_tgt = bool(rm.get("missing_target")) or not src_f_str or s_r_idx < 0
 
-        # 1. Populate target Foreign column (Col 2 Korean in 2-col mode; Col 3 Foreign in 3-col mode)
-        col3_paras = clean_col3_paragraphs(
-            src_tc3=s_tc_target,
-            target_tc3=tc_target,
-            target_tc2=tc_diff,
-            src_comments_map=s_cmap,
-            target_comments_root=working_comments_root,
-            id_allocator=id_allocator,
-            src_styles_root=s_styles,
-        )
-        tc3_Pr = tc_target.find("w:tcPr", NS)
-        for ch in list(tc_target):
-            if ch is not tc3_Pr:
-                tc_target.remove(ch)
-        for cp in col3_paras:
-            tc_target.append(cp)
+        s_tcs = None
+        if src_f_str and s_r_idx >= 0:
+            src_file = Path(src_f_str)
+            if src_file.is_file():
+                if src_file not in src_cache:
+                    s_root, _, _ = load_docx_xml(src_file)
+                    s_cmap = load_docx_comments_map(src_file)
+                    s_styles = load_docx_styles_xml(src_file)
+                    src_cache[src_file] = (s_root.findall(".//w:tbl/w:tr", NS), s_cmap, s_styles)
+                s_trs, s_cmap, s_styles = src_cache[src_file]
+                if s_r_idx < len(s_trs):
+                    s_tcs = s_trs[s_r_idx].findall("w:tc", NS)
+
+        # 1. Populate target Foreign column (empty clean cell when missing target language; otherwise cloned from library)
+        if is_missing_tgt or s_tcs is None:
+            tpl_pPr_mt = get_cell_template_ppr(tc_target, fallback_tc=tc_diff)
+            tc3_Pr = tc_target.find("w:tcPr", NS)
+            for ch in list(tc_target):
+                if ch is not tc3_Pr:
+                    tc_target.remove(ch)
+            empty_p = ET.Element(f"{W}p")
+            if tpl_pPr_mt is not None:
+                empty_p.append(copy.deepcopy(tpl_pPr_mt))
+            tc_target.append(empty_p)
+        else:
+            s_tc_target = s_tcs[1] if bilingual_2col else s_tcs[2]
+            col3_paras = clean_col3_paragraphs(
+                src_tc3=s_tc_target,
+                target_tc3=tc_target,
+                target_tc2=tc_diff,
+                src_comments_map=s_cmap,
+                target_comments_root=working_comments_root,
+                id_allocator=id_allocator,
+                src_styles_root=s_styles,
+            )
+            tc3_Pr = tc_target.find("w:tcPr", NS)
+            for ch in list(tc_target):
+                if ch is not tc3_Pr:
+                    tc_target.remove(ch)
+            for cp in col3_paras:
+                tc_target.append(cp)
 
         # 2. Extract any input diff-cell comments BEFORE clearing tc_diff so they can be re-anchored onto rebuilt tc_diff!
         tc2_comment_anchors = extract_cell_comment_anchors(tc_diff, working_comments_root)
 
         # 3. Rebuild diff cell (Col 1 Chinese in 2-col mode; Col 2 English in 3-col mode)
         if bilingual_2col:
-            base_rPr = get_clean_col2_base_rpr(tc_diff, fallback_tc=s_tcs[0], styles_root=inp_styles)
+            base_rPr = get_clean_col2_base_rpr(
+                tc_diff,
+                fallback_tc=(s_tcs[0] if s_tcs else None),
+                styles_root=inp_styles,
+            )
             rf_el = base_rPr.find("w:rFonts", NS)
             if rf_el is None:
                 rf_el = ET.Element(f"{W}rFonts", {f"{W}ascii": "Georgia", f"{W}eastAsia": "宋体", f"{W}hAnsi": "Georgia"})
@@ -457,7 +489,7 @@ def main():
         else:
             base_rPr = get_clean_col2_base_rpr(
                 tc_diff,
-                fallback_tc=s_tcs[1] if len(s_tcs) >= 2 else None,
+                fallback_tc=(s_tcs[1] if (s_tcs and len(s_tcs) >= 2) else None),
                 styles_root=inp_styles,
             )
             rf_el = base_rPr.find("w:rFonts", NS)
@@ -477,6 +509,9 @@ def main():
                 sents = reg["sentences"]
                 actions = []
                 for s in sents:
+                    if s.get("force_rv_missing_target"):
+                        actions.append("cyan")
+                        continue
                     act = decisions.get(s["sent_id"], s["suggested_action"])
                     if s.get("has_edit"):
                         s_ratio = float(s.get("change_ratio", 0.0))

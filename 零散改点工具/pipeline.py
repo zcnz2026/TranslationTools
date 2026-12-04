@@ -678,14 +678,20 @@ def _build_raw_trilingual_docx_from_manifest(
     body = root.find("w:body", NS)
 
     src_cache: Dict[Path, tuple] = {}
+    new_only_coords: List[Tuple[int, int]] = []
     for rm in manifest.get("rows", []):
+        src_f_str = (rm.get("source_file") or "").strip()
+        s_r_idx = int(rm.get("source_row_idx", -1))
+        if not src_f_str or s_r_idx < 0:
+            new_only_coords.append((int(rm["body_idx"]), int(rm["row_idx"])))
+            continue
         body_el = body[rm["body_idx"]]
         tr = body_el.findall("w:tr", NS)[rm["row_idx"]]
         tcs = tr.findall("w:tc", NS)
         if len(tcs) < min_cols:
             continue
 
-        src_file = Path(rm["source_file"])
+        src_file = Path(src_f_str)
         if src_file not in src_cache:
             s_root, _, _ = docx_xml_utils.load_docx_xml(src_file)
             s_cmap = docx_xml_utils.load_docx_comments_map(src_file)
@@ -732,8 +738,12 @@ def _build_raw_trilingual_docx_from_manifest(
                 preserve_shading_and_highlights=True,
             )
 
-    matched_coords = {(int(rm["body_idx"]), int(rm["row_idx"])) for rm in manifest.get("rows", [])}
-    skip_coords = [(int(sr["body_idx"]), int(sr["row_idx"])) for sr in manifest.get("skipped_rows", [])]
+    matched_coords = {
+        (int(rm["body_idx"]), int(rm["row_idx"]))
+        for rm in manifest.get("rows", [])
+        if (rm.get("source_file") or "").strip() and int(rm.get("source_row_idx", -1)) >= 0
+    }
+    skip_coords = [(int(sr["body_idx"]), int(sr["row_idx"])) for sr in manifest.get("skipped_rows", [])] + new_only_coords
     if skip_coords:
         docx_xml_utils.remove_rows_and_prune_empty_tables(
             body,
@@ -850,6 +860,10 @@ def run_step1_pipeline(
         manifest = json.load(f)
     with open(review_items_path, "r", encoding="utf-8") as f:
         review_items = json.load(f)
+
+    mt_cnt = int(manifest.get("missing_target_count") or 0)
+    if mt_cnt > 0 and log_fn:
+        log_fn(f"ℹ️ 共检出 {mt_cnt} 行三语稿缺目标语言（或属新增行），已保留中英并整格标青计入 RV 字数供译者补翻")
 
     skipped_rows = manifest.get("skipped_rows") or []
     for sk in skipped_rows:

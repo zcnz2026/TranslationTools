@@ -20,7 +20,7 @@ from docx_xml_utils import (
     load_config,
 )
 
-INDEX_SCHEMA_VERSION = 4
+INDEX_SCHEMA_VERSION = 5
 _FILES_KEY_MARKER = ',"files":{'
 
 _FINAL_OUTPUT_NAME_RE = re.compile(
@@ -249,13 +249,14 @@ def _parse_single_library_docx(task: tuple) -> tuple:
             continue
         col_count = 3 if len(tcs) >= 3 else 2
         col3_txt = _cell_plain_text_fast(tcs[2] if col_count == 3 else tcs[1])
-        if not col3_txt.strip():
-            continue
+        has_col3 = bool(col3_txt.strip())
         cn_raw = _cell_plain_text_fast(tcs[0])
         cn_norm = normalize_cn(cn_raw)
         if not cn_norm:
             continue
         en_raw = _cell_plain_text_fast(tcs[1]) if col_count == 3 else ""
+        if col_count == 3 and not has_col3 and not en_raw.strip():
+            continue
         sents = split_cn_sentences(cn_raw)
         open_sents = sents[:3] if sents else [cn_norm[:80]]
         close_sents = sents[-3:] if sents else [cn_norm[-80:]]
@@ -277,8 +278,8 @@ def _parse_single_library_docx(task: tuple) -> tuple:
             "closing_sentences": close_sents,
             "anchors": anchors,
             "en_plain": en_raw,
-            "col3_preview": col3_txt[:120],
-            "has_col3": True,
+            "col3_preview": col3_txt[:120] if has_col3 else "",
+            "has_col3": has_col3,
         })
 
     return rel_posix, {
