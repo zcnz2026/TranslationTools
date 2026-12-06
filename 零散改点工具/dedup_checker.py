@@ -1053,10 +1053,7 @@ def _write_dedup_report_docx(
         },
     )
 
-    doc_xml = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n'
-        + ET.tostring(doc_root, encoding="unicode")
-    ).encode("utf-8")
+    doc_xml = docx_xml_utils.serialize_document_xml_with_standard_ns(doc_root)
 
     styles_xml = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n'

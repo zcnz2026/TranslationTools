@@ -798,11 +798,19 @@ def surgical_update_paragraph_text(
             continue
 
     pPr = p.find("w:pPr", NS)
+    preserved_note_runs = [
+        copy.deepcopy(r_n)
+        for r_n in p.findall("w:r", NS)
+        if (r_n.find("w:footnoteReference", NS) is not None or r_n.find("w:endnoteReference", NS) is not None)
+        and not r_n.findall("w:t", NS)
+    ]
     for ch in list(p):
         if ch is not pPr:
             p.remove(ch)
     for r_el in _build_runs_from_char_styles(out_chars, fallback_rPr=default_rPr):
         p.append(r_el)
+    for r_n in preserved_note_runs:
+        p.append(r_n)
     return True
 
 
@@ -2537,6 +2545,7 @@ def _write_simple_report_docx(
     body = ET.SubElement(doc, f"{W}body")
 
     def _add_p(text: str, bold: bool = False, sz: str = "22", color: str = ""):
+        clean_t = docx_xml_utils.strip_illegal_xml_chars(str(text or ""))
         p = ET.SubElement(body, f"{W}p")
         r = ET.SubElement(p, f"{W}r")
         rPr = ET.SubElement(r, f"{W}rPr")
@@ -2548,8 +2557,8 @@ def _write_simple_report_docx(
         ET.SubElement(rPr, f"{W}sz", {f"{W}val": sz})
         ET.SubElement(rPr, f"{W}szCs", {f"{W}val": sz})
         t = ET.SubElement(r, f"{W}t")
-        t.text = text
-        if _needs_xml_space_preserve(text):
+        t.text = clean_t
+        if _needs_xml_space_preserve(clean_t):
             t.set(XML_SPACE, "preserve")
 
     def _add_table(
@@ -2588,7 +2597,7 @@ def _write_simple_report_docx(
                 ET.SubElement(tcPr, f"{W}tcW", {f"{W}w": str(w_cur), f"{W}type": "dxa"})
                 if is_hdr:
                     ET.SubElement(tcPr, f"{W}shd", {f"{W}val": "clear", f"{W}color": "auto", f"{W}fill": "D9E2F3"})
-                lines_cell = str(v or "").splitlines() or [""]
+                lines_cell = docx_xml_utils.strip_illegal_xml_chars(str(v or "")).splitlines() or [""]
                 for ln_txt in lines_cell:
                     p = ET.SubElement(tc, f"{W}p")
                     r = ET.SubElement(p, f"{W}r")
@@ -2702,6 +2711,17 @@ def _merge_revision_docs(
 
     base_body.insert(0, _make_banner_p(first_title))
 
+    def _strip_cross_doc_part_refs(subtree: ET.Element) -> None:
+        """Remove part-dependent refs (footnotes, endnotes, drawings, inline sectPr) when merging secondary chapters into `first_p`."""
+        drop_locs = {"footnoteReference", "endnoteReference", "drawing", "pict", "object"}
+        for par in list(subtree.iter()):
+            for sub_c in list(par):
+                sloc = sub_c.tag.split("}")[-1]
+                if sloc in drop_locs:
+                    par.remove(sub_c)
+                elif sloc == "sectPr" and par.tag.split("}")[-1] == "pPr":
+                    par.remove(sub_c)
+
     for title, doc_p in rev_doc_paths[1:]:
         sub_root, _, _ = docx_xml_utils.load_docx_xml(doc_p)
         sub_body = sub_root.find("w:body", NS)
@@ -2714,7 +2734,9 @@ def _merge_revision_docs(
         base_body.append(_make_banner_p(title))
         for ch in list(sub_body):
             if ch.tag.split("}")[-1] != "sectPr":
-                base_body.append(copy.deepcopy(ch))
+                ch_copy = copy.deepcopy(ch)
+                _strip_cross_doc_part_refs(ch_copy)
+                base_body.append(ch_copy)
 
     # Strip library comment anchors on the combined preview copy & renumber all revision w:id uniquely
     for tc in base_body.findall(".//w:tc", NS):

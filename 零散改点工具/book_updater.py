@@ -3400,11 +3400,31 @@ def _inject_word_comments_into_docx(
             cp = ET.SubElement(c_el, f"{W}p")
             cr_run = ET.SubElement(cp, f"{W}r")
             ct_el = ET.SubElement(cr_run, f"{W}t")
-            ct_el.text = ln
+            ct_el.text = (
+                docx_xml_utils.strip_illegal_xml_chars(ln)
+                if docx_xml_utils is not None and hasattr(docx_xml_utils, "strip_illegal_xml_chars")
+                else ln
+            )
 
     ET.register_namespace("w", W_URI)
     ET.register_namespace("r", R_URI)
-    out_members["word/comments.xml"] = ET.tostring(comments_root, encoding="utf-8", xml_declaration=True)
+    if docx_xml_utils is not None and "word/comments.xml" in members:
+        out_members["word/comments.xml"] = docx_xml_utils._serialize_xml_preserving_root_ns(
+            comments_root, members["word/comments.xml"]
+        )
+    elif docx_xml_utils is not None and hasattr(docx_xml_utils, "_serialize_comments_xml"):
+        out_members["word/comments.xml"] = docx_xml_utils._serialize_comments_xml(comments_root)
+    else:
+        out_members["word/comments.xml"] = ET.tostring(comments_root, encoding="utf-8", xml_declaration=True)
+
+    # Strip out-of-sync extended comment parts if present so Word never reports mismatched comment IDs
+    for ext_cpart in list(out_members.keys()):
+        low_cp = ext_cpart.lower()
+        if any(
+            low_cp.endswith(sfx)
+            for sfx in ("commentsextended.xml", "commentsids.xml", "commentsextensible.xml", "comments.xml.rels", "commentsextended.xml.rels")
+        ):
+            out_members.pop(ext_cpart, None)
 
     # Ensure `word/_rels/document.xml.rels` links `comments.xml`
     rels_name = "word/_rels/document.xml.rels"
@@ -3414,6 +3434,12 @@ def _inject_word_comments_into_docx(
         rels_root = _parse_xml_bytes_safe(out_members[rels_name])
     else:
         rels_root = ET.Element(f"{{{rels_ns}}}Relationships")
+    for rel in list(rels_root):
+        t_low = str(rel.get("Target") or "").lower()
+        rt_low = str(rel.get("Type") or "").lower()
+        if any(k in t_low or rt_low.endswith(k) for k in ("commentsextended", "commentsids", "commentsextensible")):
+            rels_root.remove(rel)
+            out_members[rels_name] = ET.tostring(rels_root, encoding="utf-8", xml_declaration=True)
     has_c_rel = any(
         (rel.get("Type") == comments_rel_type or str(rel.get("Target", "")).endswith("comments.xml"))
         for rel in rels_root
@@ -3436,12 +3462,21 @@ def _inject_word_comments_into_docx(
     comments_ct = "application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml"
     if ct_name in out_members:
         ct_root = _parse_xml_bytes_safe(out_members[ct_name])
+        ct_modified = False
+        for ov in list(ct_root):
+            pn_low = str(ov.get("PartName") or "").lower()
+            if any(pn_low.endswith(sfx) for sfx in ("commentsextended.xml", "commentsids.xml", "commentsextensible.xml")):
+                ct_root.remove(ov)
+                ct_modified = True
         has_ct = any(str(ov.get("PartName") or "").lower() == "/word/comments.xml" for ov in ct_root)
         if not has_ct:
             ET.register_namespace("", ct_ns)
             ov_el = ET.SubElement(ct_root, f"{{{ct_ns}}}Override")
             ov_el.set("PartName", "/word/comments.xml")
             ov_el.set("ContentType", comments_ct)
+            ct_modified = True
+        if ct_modified:
+            ET.register_namespace("", ct_ns)
             out_members[ct_name] = ET.tostring(ct_root, encoding="utf-8", xml_declaration=True)
 
     return out_members
@@ -3573,9 +3608,20 @@ def _surgically_replace_paragraph_runs(
             p_el.append(bm)
 
 
-def _serialize_doc_xml(doc_root: ET.Element) -> bytes:
+def _serialize_doc_xml(doc_root: ET.Element, members: Optional[Dict[str, bytes]] = None) -> bytes:
     if docx_xml_utils is not None and hasattr(docx_xml_utils, "serialize_document_xml_with_standard_ns"):
-        return docx_xml_utils.serialize_document_xml_with_standard_ns(doc_root)
+        src_ns_pairs = ()
+        if members and "word/document.xml" in members:
+            _, src_ns_pairs = docx_xml_utils.register_xml_namespaces(members["word/document.xml"])
+            valid_hl = None
+            if "word/_rels/document.xml.rels" in members:
+                valid_hl = docx_xml_utils._extract_valid_hyperlink_rids_from_rels_bytes(
+                    members["word/_rels/document.xml.rels"]
+                )
+            docx_xml_utils._enforce_canonical_ooxml_structure(
+                doc_root, valid_hyperlink_rids=valid_hl, is_comments_part=False
+            )
+        return docx_xml_utils.serialize_document_xml_with_standard_ns(doc_root, extra_ns_pairs=src_ns_pairs)
     ET.register_namespace("w", W_URI)
     ET.register_namespace("r", R_URI)
     return ET.tostring(doc_root, encoding="utf-8", xml_declaration=True)
@@ -4810,7 +4856,7 @@ def run_book_update_pipeline(
                             hl_comments.append((hl_p_list[qp.para_idx], pl.manual_review_item))
                             break
             hl_members = _inject_word_comments_into_docx(members, hl_root, hl_comments) if hl_comments else members
-            _write_docx_members(highlight_books_dir / bf.name, hl_members, _serialize_doc_xml(hl_root))
+            _write_docx_members(highlight_books_dir / bf.name, hl_members, _serialize_doc_xml(hl_root, hl_members))
 
         # Mutate `doc_root` for clean `更新后单语稿/`
         clean_comments: List[Tuple[ET.Element, Dict[str, Any]]] = []
@@ -4829,7 +4875,7 @@ def run_book_update_pipeline(
                         break
         total_comments_injected += len(clean_comments)
         clean_members = _inject_word_comments_into_docx(members, doc_root, clean_comments) if clean_comments else members
-        _write_docx_members(updated_books_dir / bf.name, clean_members, _serialize_doc_xml(doc_root))
+        _write_docx_members(updated_books_dir / bf.name, clean_members, _serialize_doc_xml(doc_root, clean_members))
 
     comment_note = f"（已为 {total_comments_injected} 处需人工核对段落插入 Word 批注）" if total_comments_injected else ""
     _log(f"📄 已导出纯净版《更新后单语稿》：{len(book_files)} 册 -> {updated_books_dir.name}/ {comment_note}")

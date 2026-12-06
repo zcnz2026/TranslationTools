@@ -802,7 +802,8 @@ def _upsert_ppr_child(ppr: ET.Element, local_name: str) -> ET.Element:
 
 def sanitize_fellowship_ooxml(root: ET.Element, valid_rel_ids: Optional[Set[str]] = None) -> None:
     """Guarantee 100% valid Word OOXML: clean bookmarks, broken rels, w14/w15/w16 attrs, mc:Ignorable, and CT_PPr/CT_RPr order."""
-    # 1. Strip Word 2010/2012/2016 extension attributes (w14:paraId, w14:textId, w16cid:*, etc.)
+    # 1. Strip Word 2010..2024 extension metadata attributes ONLY on standard `W` elements
+    #    (preserving `w14:val` etc. on `<w14:ligatures>` and other extension elements!)
     ext_ns_prefixes = (
         "{http://schemas.microsoft.com/office/word/2010/",
         "{http://schemas.microsoft.com/office/word/2012/",
@@ -811,12 +812,29 @@ def sanitize_fellowship_ooxml(root: ET.Element, valid_rel_ids: Optional[Set[str]
         "{http://schemas.microsoft.com/office/word/2018/",
         "{http://schemas.microsoft.com/office/word/2020/",
         "{http://schemas.microsoft.com/office/word/2023/",
+        "{http://schemas.microsoft.com/office/word/2024/",
         "{http://schemas.microsoft.com/office/drawing/2010/",
     )
     for el in root.iter():
+        if el.text:
+            el.text = docx_xml_utils.strip_illegal_xml_chars(el.text)
+        if el.tail:
+            el.tail = docx_xml_utils.strip_illegal_xml_chars(el.tail)
+        el_is_w = el.tag.startswith(W)
         for attr_k in list(el.attrib.keys()):
-            if attr_k.startswith(ext_ns_prefixes):
+            if el_is_w and attr_k.startswith(ext_ns_prefixes):
                 el.attrib.pop(attr_k, None)
+            else:
+                el.attrib[attr_k] = docx_xml_utils.strip_illegal_xml_chars(el.attrib[attr_k])
+    for parent in list(root.iter()):
+        for ch in list(parent):
+            if (
+                ch.tag.startswith(ext_ns_prefixes)
+                and _local_tag(ch) in docx_xml_utils._DAMAGED_EMPTY_WORD_EXT_TAGS
+                and len(ch) == 0
+                and len(ch.attrib) == 0
+            ):
+                parent.remove(ch)
 
     # 2. Unwrap <w:hyperlink> whose r:id is missing in target document.xml.rels
     if valid_rel_ids is not None:
@@ -921,7 +939,7 @@ def disable_track_revisions_in_settings_xml(settings_bytes: bytes) -> bytes:
                     removed = True
                     break
         if removed:
-            return ET.tostring(s_root, encoding="utf-8", xml_declaration=True)
+            return docx_xml_utils._serialize_xml_preserving_root_ns(s_root, settings_bytes)
         return settings_bytes
     except Exception:
         return settings_bytes

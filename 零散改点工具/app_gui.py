@@ -226,7 +226,7 @@ try:
 except ImportError:
     _updater_mod = None
 
-RAW_APP_VERSION = "2.0.6"
+RAW_APP_VERSION = "2.0.7"
 APP_VERSION = f"v{RAW_APP_VERSION}"
 check_for_updates = getattr(_updater_mod, "check_for_updates", None)
 download_and_apply_update = getattr(_updater_mod, "download_and_apply_update", None)
@@ -2340,6 +2340,8 @@ class ScatteredRevisionApp:
         self.fa_lang_var = tk.StringVar(value=AUTO_COMBO_LABEL)
         self.fa_date_var = tk.StringVar(value=datetime.now().strftime("%Y%m%d"))
         self.fa_balance_cols_var = tk.BooleanVar(value=True)
+        self.fa_keep_all_paras_var = tk.BooleanVar(value=True)
+        self.fa_keep_changed_only_var = tk.BooleanVar(value=False)
         self.fa_split_up_rv_var = tk.BooleanVar(value=False)
         self.fa_hl_base_var = tk.StringVar(value="mark_colors")
         self.fa_col1_underline_var = tk.BooleanVar(value=True)
@@ -2714,6 +2716,12 @@ class ScatteredRevisionApp:
 
                 self.fa_use_titles_var.set(bool(cfg.get("fa_use_titles", True)))
                 self.fa_balance_cols_var.set(bool(cfg.get("fa_balance_cols", True)))
+                fa_keep_all = bool(cfg.get("fa_keep_all_paras", True))
+                fa_keep_chg = bool(cfg.get("fa_keep_changed_only", False))
+                if not fa_keep_all and not fa_keep_chg:
+                    fa_keep_all = True
+                self.fa_keep_all_paras_var.set(fa_keep_all)
+                self.fa_keep_changed_only_var.set(fa_keep_chg)
                 self.fa_split_up_rv_var.set(bool(cfg.get("fa_split_up_rv", False)))
                 self.fa_hl_base_var.set("mark_colors")
                 self.fa_col1_underline_var.set(True)
@@ -2819,6 +2827,8 @@ class ScatteredRevisionApp:
             "rc_dual_outputs": self.rc_dual_outputs_var.get(),
             "fa_use_titles": self.fa_use_titles_var.get(),
             "fa_balance_cols": self.fa_balance_cols_var.get(),
+            "fa_keep_all_paras": self.fa_keep_all_paras_var.get(),
+            "fa_keep_changed_only": self.fa_keep_changed_only_var.get(),
             "fa_split_up_rv": self.fa_split_up_rv_var.get(),
             "fa_enable_ai": self.fa_enable_ai_var.get(),
             "dd_export_deduped": self.dd_export_deduped_var.get(),
@@ -4135,15 +4145,34 @@ class ScatteredRevisionApp:
             command=self._save_settings,
         ).pack(side=tk.LEFT, padx=(0, 12))
 
-        ttk.Checkbutton(
-            opt_row1,
+        opt_row_out = ttk.Frame(cfg_frame)
+        opt_row_out.grid(row=5, column=0, columnspan=4, sticky=tk.EW, pady=(2, 1))
+        ttk.Label(opt_row_out, text="输出段落：", font=(UI_FONT_FAMILY, _ui_pt(9), "bold")).pack(side=tk.LEFT)
+        self.chk_fa_keep_all = ttk.Checkbutton(
+            opt_row_out,
+            text="保留所有的段落（完整留底版）",
+            variable=self.fa_keep_all_paras_var,
+            command=self._on_fa_out_paras_toggled,
+        )
+        self.chk_fa_keep_all.pack(side=tk.LEFT, padx=(4, 14))
+        self.chk_fa_keep_changed = ttk.Checkbutton(
+            opt_row_out,
+            text="只保留有改点的段落（给译者版）",
+            variable=self.fa_keep_changed_only_var,
+            command=self._on_fa_out_paras_toggled,
+        )
+        self.chk_fa_keep_changed.pack(side=tk.LEFT, padx=(0, 14))
+        self.chk_fa_split_up_rv = ttk.Checkbutton(
+            opt_row_out,
             text="分开输出改点(UP)与重译(RV)文档",
             variable=self.fa_split_up_rv_var,
             command=self._save_settings,
-        ).pack(side=tk.LEFT)
+        )
+        self.chk_fa_split_up_rv.pack(side=tk.LEFT)
+        self._sync_fa_split_chk_state()
 
         opt_row2 = ttk.Frame(cfg_frame)
-        opt_row2.grid(row=5, column=0, columnspan=4, sticky=tk.EW, pady=(1, 0))
+        opt_row2.grid(row=6, column=0, columnspan=4, sticky=tk.EW, pady=(1, 0))
         ttk.Label(opt_row2, text="标色选项：").pack(side=tk.LEFT)
         ttk.Radiobutton(
             opt_row2,
@@ -4168,7 +4197,7 @@ class ScatteredRevisionApp:
         ).pack(side=tk.LEFT, padx=(0, 12))
 
         opt_row3 = ttk.Frame(cfg_frame)
-        opt_row3.grid(row=6, column=0, columnspan=4, sticky=tk.EW, pady=(2, 0))
+        opt_row3.grid(row=7, column=0, columnspan=4, sticky=tk.EW, pady=(2, 0))
         ttk.Checkbutton(
             opt_row3,
             text="使用 AI 辅助分级与精准对齐（无 Key 自动本地标色）",
@@ -6350,8 +6379,22 @@ class ScatteredRevisionApp:
 
         self._save_settings()
 
+    def _sync_fa_split_chk_state(self):
+        chk = getattr(self, "chk_fa_split_up_rv", None)
+        if chk is not None:
+            chk.configure(state=(tk.NORMAL if self.fa_keep_changed_only_var.get() else tk.DISABLED))
+
+    def _on_fa_out_paras_toggled(self):
+        self._sync_fa_split_chk_state()
+        self._save_settings()
+
     def _on_run_full_article(self):
         self._save_settings()
+        keep_all_paras = bool(self.fa_keep_all_paras_var.get())
+        keep_changed_only = bool(self.fa_keep_changed_only_var.get())
+        if not keep_all_paras and not keep_changed_only:
+            messagebox.showwarning("提示", "请至少勾选一项「输出段落」选项：\n• 保留所有的段落（完整留底版）\n• 只保留有改点的段落（给译者版）")
+            return
         use_titles = bool(self.fa_use_titles_var.get())
         titles = self._fa_get_titles_list() if use_titles else []
         if use_titles and not titles:
@@ -6418,9 +6461,14 @@ class ScatteredRevisionApp:
             mode_desc = f"{hl_label} | 本地位置估算模式（免 API Key | 黄标连片 ≤{yellow_gap_words}词）"
         if exclude_blue:
             mode_desc += " | 排除英文蓝字算词"
+        out_scope_desc = (
+            "保留所有段落 + 只保留改点段落"
+            if (keep_all_paras and keep_changed_only)
+            else ("保留所有的段落" if keep_all_paras else "只保留有改点的段落")
+        )
         src_desc = f"按标题提取 {len(titles)} 篇" if use_titles else "现成双文件夹直连对比"
         self._log(
-            f"⚡ 启动【全篇改点整理】 | {src_desc} | {mode_desc} | 语种：{lang_code}",
+            f"⚡ 启动【全篇改点整理】 | {src_desc} | 输出：{out_scope_desc} | {mode_desc} | 语种：{lang_code}",
             target_tab="fa",
         )
         if highlight_colors and want_ai and not keys:
@@ -6502,6 +6550,8 @@ class ScatteredRevisionApp:
                     yellow_gap_words=yellow_gap_words,
                     split_up_rv=split_up_rv,
                     exclude_blue_font=exclude_blue,
+                    export_full_paragraphs=keep_all_paras,
+                    export_changed_only=keep_changed_only,
                     log_fn=lambda m: self._log(m, target_tab="fa"),
                     progress_fn=self._progress,
                 )
@@ -9511,8 +9561,8 @@ def _run_frozen_self_test() -> int:
     from ai_client import format_friendly_api_error as _ai_friendly_err
     from ai_client import local_align_col3_spans
 
-    if RAW_APP_VERSION != "2.0.6":
-        raise RuntimeError(f"RAW_APP_VERSION expected '2.0.6', got {RAW_APP_VERSION!r}")
+    if RAW_APP_VERSION != "2.0.7":
+        raise RuntimeError(f"RAW_APP_VERSION expected '2.0.7', got {RAW_APP_VERSION!r}")
 
     is_frozen = bool(getattr(sys, "frozen", False))
     if is_frozen and hasattr(sys, "_MEIPASS"):
@@ -9681,7 +9731,7 @@ def _run_frozen_self_test() -> int:
             raise RuntimeError("pipeline.resolve_sc1_input_docx_list missing in self-test")
 
         upd_ver = str(getattr(_upd_test, "APP_VERSION", "")).lstrip("vV")
-        expected_vers = ("2.0.6",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0", "2.0.1", "2.0.2", "2.0.3", "2.0.4", "2.0.5", "2.0.6")
+        expected_vers = ("2.0.7",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0", "2.0.1", "2.0.2", "2.0.3", "2.0.4", "2.0.5", "2.0.6", "2.0.7")
         if upd_ver not in expected_vers:
             raise RuntimeError(f"updater.APP_VERSION mismatch: {getattr(_upd_test, 'APP_VERSION', None)!r}")
         if is_frozen or (base_d / "typeset_registrar.py").is_file():
@@ -9713,6 +9763,20 @@ def _run_frozen_self_test() -> int:
         _doc_ns_bytes = docx_xml_utils.serialize_document_xml_with_standard_ns(_test_doc)
         if b'xmlns:r=' not in _doc_ns_bytes or b'standalone="yes"' not in _doc_ns_bytes:
             raise RuntimeError("docx_xml_utils.serialize_document_xml_with_standard_ns self-test failed")
+        # Regression check: preserve required attributes on Word extension elements (e.g. w14:ligatures/@w14:val)
+        # while stripping w14:paraId on w:p and healing damaged empty <w14:ligatures/>
+        _w14_uri = "http://schemas.microsoft.com/office/word/2010/wordml"
+        _reg_doc = ET.fromstring(
+            f'<w:document xmlns:w="{docx_xml_utils.W_URI}" xmlns:w14="{_w14_uri}">'
+            f'<w:body><w:p w14:paraId="1234ABCD">'
+            f'<w:r><w:rPr><w14:ligatures w14:val="none"/><w:b/></w:rPr><w:t>ok</w:t></w:r>'
+            f'<w:r><w:rPr><w14:ligatures/></w:rPr><w:t>heal</w:t></w:r>'
+            f'</w:p></w:body></w:document>'
+        )
+        docx_xml_utils.sanitize_document_ooxml(_reg_doc, None, declared_ns_prefixes={"w", "w14"})
+        _reg_bytes = docx_xml_utils.serialize_document_xml_with_standard_ns(_reg_doc)
+        if b'paraId=' in _reg_bytes or b'w14:val="none"' not in _reg_bytes or b'ligatures/>' in _reg_bytes or b'ligatures />' in _reg_bytes:
+            raise RuntimeError(f"docx_xml_utils w14:ligatures OOXML regression self-test failed: {_reg_bytes!r}")
         import sermon_checker as _sm_test
         if (
             not callable(getattr(_sm_test, "run_sermon_god_words_pipeline", None))

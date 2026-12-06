@@ -1690,12 +1690,7 @@ def _write_unchanged_articles_report_docx(
         },
     )
 
-    with docx_xml_utils._ET_NS_LOCK:
-        ET.register_namespace("w", W_URI)
-        ET.register_namespace("r", R_URI)
-        doc_xml_str = ET.tostring(doc_root, encoding="unicode")
-
-    doc_xml = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n' + doc_xml_str).encode("utf-8")
+    doc_xml = docx_xml_utils.serialize_document_xml_with_standard_ns(doc_root)
     styles_xml = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n'
         f'<w:styles xmlns:w="{W_URI}">'
@@ -1764,6 +1759,8 @@ def run_full_article_pipeline(
     cn_en_master_dir: Union[str, Path] = "",
     split_up_rv: bool = False,
     exclude_blue_font: bool = False,
+    export_full_paragraphs: bool = True,
+    export_changed_only: bool = True,
 ) -> dict:
     """
     Process full articles independently (`输出结果一篇一篇独立导出`) with v1.8 upgrades:
@@ -1833,13 +1830,21 @@ def run_full_article_pipeline(
     supports_excl_blue = _script_supports_cli_flag(step2_render_final, "--exclude-blue-font")
     step2_native_v17 = supports_no_bal and callable(getattr(docx_xml_utils, "format_up_rv_count_tag", None))
 
+    if not export_full_paragraphs and not export_changed_only:
+        raise ValueError("请至少勾选一项输出选项：「保留所有的段落」或「只保留有改点的段落」。")
+
     total_arts = len(articles_list)
     use_subfolders = True
     trans_out_dir = out_d / "给译者版"
     full_out_dir = out_d / "完整留底版"
     master_pkg_dir = out_d / "中英最新底稿包"
     foreign_raw_pkg_dir = out_d / "外文三语原稿包"
-    for sub_d in (trans_out_dir, full_out_dir, master_pkg_dir, foreign_raw_pkg_dir):
+    active_sub_dirs = [master_pkg_dir, foreign_raw_pkg_dir]
+    if export_full_paragraphs:
+        active_sub_dirs.append(full_out_dir)
+    if export_changed_only:
+        active_sub_dirs.append(trans_out_dir)
+    for sub_d in active_sub_dirs:
         sub_d.mkdir(parents=True, exist_ok=True)
 
     saved_files: List[str] = []
@@ -2117,74 +2122,48 @@ def run_full_article_pipeline(
                 if art_nb_warnings:
                     all_neighbor_warnings.extend(art_nb_warnings)
 
-            # 4A. Deliverable 1: 整篇完整留底版 `{LANG}_{DOC_LABEL}_{COUNT_TAG}_{DATE}.docx` (inside `完整留底版/`)
-            full_label = doc_label
-            argv_full = [
-                "step2_render_final.py",
-                "--tasks", str(tasks_path),
-                "--alignments", str(alignments_path),
-                "--outdir", str(full_out_dir),
-                "--lang", det_lang,
-                "--doc-name", full_label,
-                "--date", final_date,
-            ]
-            if not balance_columns and supports_no_bal:
-                argv_full.append("--no-balance-columns")
-            if not highlight_colors and supports_no_hl2:
-                argv_full.append("--no-highlight-colors")
-            elif highlight_colors and not highlight_col1 and supports_no_col1:
-                argv_full.append("--no-col1-highlights")
-            if exclude_blue_font and supports_excl_blue:
-                argv_full.append("--exclude-blue-font")
-            out_full_txt = _run_module_main(step2_render_final.main, argv_full, log_fn=log_fn)
-            m_full = re.search(r"Final Document Saved:\s*(.+)", out_full_txt)
-            if not m_full:
-                raise RuntimeError(f"未能成功写出《{cn_disp}》整篇完整版文档。")
+            full_final_path: Optional[Path] = None
+            full_up = 0
+            full_rv = 0
+            trans_path: Optional[Path] = None
+            trans_up = 0
+            trans_rv = 0
+            kept_chg_rows = 0
+            dedup_removed = 0
+            dedup_rep = ""
+            split_trans_paths: List[Path] = []
 
-            raw_full_path = Path(m_full.group(1).strip())
-            full_final_path, full_up, full_rv = _postprocess_rendered_docx(
-                saved_path=raw_full_path,
-                lang_code=det_lang,
-                target_label=full_label,
-                date_yyyymmdd=final_date,
-                balance_columns=bool(balance_columns),
-                step2_native_v17=step2_native_v17,
-                highlight_colors=bool(highlight_colors),
-                step2_supports_no_hl=supports_no_hl2,
-                exclude_blue_font=bool(exclude_blue_font),
-            )
-            saved_files.append(str(full_final_path))
-
-            # 4B. Deliverable 2: 仅改点给译者版 `{LANG}_{DOC_LABEL}_{COUNT_TAG}_{DATE}.docx`
-            if supports_keep_row0:
-                argv_trans = [
+            # 4A. Deliverable 1: 保留所有的段落（整篇完整留底版，写入 `完整留底版/`）
+            if export_full_paragraphs or (export_changed_only and not supports_keep_row0):
+                full_target_dir = full_out_dir if export_full_paragraphs else tmp_root
+                full_label = doc_label
+                argv_full = [
                     "step2_render_final.py",
                     "--tasks", str(tasks_path),
                     "--alignments", str(alignments_path),
-                    "--outdir", str(trans_out_dir),
+                    "--outdir", str(full_target_dir),
                     "--lang", det_lang,
-                    "--doc-name", doc_label,
+                    "--doc-name", full_label,
                     "--date", final_date,
-                    "--remove-unchanged-tables",
-                    "--keep-first-title-row",
                 ]
                 if not balance_columns and supports_no_bal:
-                    argv_trans.append("--no-balance-columns")
+                    argv_full.append("--no-balance-columns")
                 if not highlight_colors and supports_no_hl2:
-                    argv_trans.append("--no-highlight-colors")
+                    argv_full.append("--no-highlight-colors")
                 elif highlight_colors and not highlight_col1 and supports_no_col1:
-                    argv_trans.append("--no-col1-highlights")
+                    argv_full.append("--no-col1-highlights")
                 if exclude_blue_font and supports_excl_blue:
-                    argv_trans.append("--exclude-blue-font")
-                out_trans_txt = _run_module_main(step2_render_final.main, argv_trans, log_fn=log_fn)
-                m_trans = re.search(r"Final Document Saved:\s*(.+)", out_trans_txt)
-                if not m_trans:
-                    raise RuntimeError(f"未能成功写出《{cn_disp}》给译者版文档。")
-                raw_trans_path = Path(m_trans.group(1).strip())
-                trans_path, trans_up, trans_rv = _postprocess_rendered_docx(
-                    saved_path=raw_trans_path,
+                    argv_full.append("--exclude-blue-font")
+                out_full_txt = _run_module_main(step2_render_final.main, argv_full, log_fn=log_fn)
+                m_full = re.search(r"Final Document Saved:\s*(.+)", out_full_txt)
+                if not m_full:
+                    raise RuntimeError(f"未能成功写出《{cn_disp}》整篇完整版文档。")
+
+                raw_full_path = Path(m_full.group(1).strip())
+                full_final_path, full_up, full_rv = _postprocess_rendered_docx(
+                    saved_path=raw_full_path,
                     lang_code=det_lang,
-                    target_label=doc_label,
+                    target_label=full_label,
                     date_yyyymmdd=final_date,
                     balance_columns=bool(balance_columns),
                     step2_native_v17=step2_native_v17,
@@ -2192,154 +2171,207 @@ def run_full_article_pipeline(
                     step2_supports_no_hl=supports_no_hl2,
                     exclude_blue_font=bool(exclude_blue_font),
                 )
-                chk_root, _, _ = docx_xml_utils.load_docx_xml(trans_path)
-                kept_chg_rows = _count_changed_body_rows_in_root(chk_root, col2_up, col2_rv)
-            else:
-                trans_root, _, trans_ns = docx_xml_utils.load_docx_xml(full_final_path)
-                trans_cmts = docx_xml_utils.load_docx_comments_xml(full_final_path)
-                trans_styles = docx_xml_utils.load_docx_styles_xml(full_final_path)
-                kept_chg_rows = _filter_full_article_to_translator_version(trans_root, col2_up, col2_rv)
-                if balance_columns:
-                    balance_trilingual_table_widths(trans_root)
+                if export_full_paragraphs:
+                    saved_files.append(str(full_final_path))
+                    if not export_changed_only:
+                        chk_full_root, _, _ = docx_xml_utils.load_docx_xml(full_final_path)
+                        kept_chg_rows = _count_changed_body_rows_in_root(chk_full_root, col2_up, col2_rv)
 
-                if not highlight_colors:
-                    _strip_all_highlights_in_root(trans_root)
-                    trans_up, trans_rv = 0, 0
-                else:
-                    trans_up, trans_rv, _ = count_docx_col2_up_rv(
-                        trans_root,
-                        styles_root=trans_styles,
+            # 4B. Deliverable 2: 只保留有改点的段落（给译者版，写入 `给译者版/`）
+            if export_changed_only:
+                if supports_keep_row0:
+                    argv_trans = [
+                        "step2_render_final.py",
+                        "--tasks", str(tasks_path),
+                        "--alignments", str(alignments_path),
+                        "--outdir", str(trans_out_dir),
+                        "--lang", det_lang,
+                        "--doc-name", doc_label,
+                        "--date", final_date,
+                        "--remove-unchanged-tables",
+                        "--keep-first-title-row",
+                    ]
+                    if not balance_columns and supports_no_bal:
+                        argv_trans.append("--no-balance-columns")
+                    if not highlight_colors and supports_no_hl2:
+                        argv_trans.append("--no-highlight-colors")
+                    elif highlight_colors and not highlight_col1 and supports_no_col1:
+                        argv_trans.append("--no-col1-highlights")
+                    if exclude_blue_font and supports_excl_blue:
+                        argv_trans.append("--exclude-blue-font")
+                    out_trans_txt = _run_module_main(step2_render_final.main, argv_trans, log_fn=log_fn)
+                    m_trans = re.search(r"Final Document Saved:\s*(.+)", out_trans_txt)
+                    if not m_trans:
+                        raise RuntimeError(f"未能成功写出《{cn_disp}》给译者版文档。")
+                    raw_trans_path = Path(m_trans.group(1).strip())
+                    trans_path, trans_up, trans_rv = _postprocess_rendered_docx(
+                        saved_path=raw_trans_path,
+                        lang_code=det_lang,
+                        target_label=doc_label,
+                        date_yyyymmdd=final_date,
+                        balance_columns=bool(balance_columns),
+                        step2_native_v17=step2_native_v17,
+                        highlight_colors=bool(highlight_colors),
+                        step2_supports_no_hl=supports_no_hl2,
                         exclude_blue_font=bool(exclude_blue_font),
-                        up_color=col2_up,
-                        rv_color=col2_rv,
                     )
-                    if exclude_blue_font:
-                        raw_tu, raw_tr, _ = count_docx_col2_up_rv(
+                    chk_root, _, _ = docx_xml_utils.load_docx_xml(trans_path)
+                    kept_chg_rows = _count_changed_body_rows_in_root(chk_root, col2_up, col2_rv)
+                else:
+                    assert full_final_path is not None
+                    trans_root, _, trans_ns = docx_xml_utils.load_docx_xml(full_final_path)
+                    trans_cmts = docx_xml_utils.load_docx_comments_xml(full_final_path)
+                    trans_styles = docx_xml_utils.load_docx_styles_xml(full_final_path)
+                    kept_chg_rows = _filter_full_article_to_translator_version(trans_root, col2_up, col2_rv)
+                    if balance_columns:
+                        balance_trilingual_table_widths(trans_root)
+
+                    if not highlight_colors:
+                        _strip_all_highlights_in_root(trans_root)
+                        trans_up, trans_rv = 0, 0
+                    else:
+                        trans_up, trans_rv, _ = count_docx_col2_up_rv(
                             trans_root,
                             styles_root=trans_styles,
-                            exclude_blue_font=False,
+                            exclude_blue_font=bool(exclude_blue_font),
                             up_color=col2_up,
                             rv_color=col2_rv,
                         )
-                        update_top_highlight_instruction_lines(
-                            trans_root, has_up=(raw_tu > 0), has_rv=(raw_tr > 0)
-                        )
-                    else:
-                        update_top_highlight_instruction_lines(
-                            trans_root, has_up=(trans_up > 0), has_rv=(trans_rv > 0)
-                        )
+                        if exclude_blue_font:
+                            raw_tu, raw_tr, _ = count_docx_col2_up_rv(
+                                trans_root,
+                                styles_root=trans_styles,
+                                exclude_blue_font=False,
+                                up_color=col2_up,
+                                rv_color=col2_rv,
+                            )
+                            update_top_highlight_instruction_lines(
+                                trans_root, has_up=(raw_tu > 0), has_rv=(raw_tr > 0)
+                            )
+                        else:
+                            update_top_highlight_instruction_lines(
+                                trans_root, has_up=(trans_up > 0), has_rv=(trans_rv > 0)
+                            )
 
-                trans_name = format_counted_docx_name(
-                    lang_code=det_lang,
-                    orig_name=doc_label,
-                    up_words=trans_up,
-                    rv_words=trans_rv,
-                    date_yyyymmdd=final_date,
-                )
-                trans_path = docx_xml_utils.safe_join_output_file(trans_out_dir, trans_name)
-                docx_xml_utils.save_docx_xml(
-                    full_final_path, trans_path, trans_root, trans_ns, comments_root=trans_cmts
-                )
-
-            dedup_removed = 0
-            dedup_rep = ""
-            if clean_dedup_dir:
-                d_res = remove_unmerged_duplicates_from_docx(
-                    docx_path=trans_path,
-                    unmerged_pkg_dir=clean_dedup_dir,
-                    report_dir=out_d,
-                    doc_tag=doc_label,
-                    log_fn=log_fn,
-                    balance_columns=bool(balance_columns),
-                    date_str=final_date,
-                )
-                dedup_removed = int(d_res.get("duplicate_count", 0))
-                dedup_rep = str(d_res.get("report_path") or "")
-                if highlight_colors and exclude_blue_font and trans_path.is_file():
-                    tr_re_root, _, _ = docx_xml_utils.load_docx_xml(trans_path)
-                    tr_re_st = docx_xml_utils.load_docx_styles_xml(trans_path)
-                    trans_up, trans_rv, _ = count_docx_col2_up_rv(
-                        tr_re_root,
-                        styles_root=tr_re_st,
-                        exclude_blue_font=True,
-                        up_color=col2_up,
-                        rv_color=col2_rv,
-                    )
-                else:
-                    trans_up = int(d_res.get("up_words", trans_up)) if highlight_colors else 0
-                    trans_rv = int(d_res.get("rv_words", trans_rv)) if highlight_colors else 0
-                if dedup_rep:
-                    duplicate_reports.append(dedup_rep)
-                if dedup_removed > 0:
-                    recalc_name = format_counted_docx_name(
+                    trans_name = format_counted_docx_name(
                         lang_code=det_lang,
                         orig_name=doc_label,
                         up_words=trans_up,
                         rv_words=trans_rv,
                         date_yyyymmdd=final_date,
                     )
-                    recalc_p = docx_xml_utils.safe_join_output_file(trans_out_dir, recalc_name)
-                    if os.path.normcase(str(recalc_p.resolve())) != os.path.normcase(str(trans_path.resolve())):
-                        if recalc_p.exists():
-                            recalc_p.unlink()
-                        trans_path.rename(recalc_p)
-                        trans_path = recalc_p
-
-            split_trans_paths: List[Path] = []
-            if split_up_rv and highlight_colors and callable(getattr(step2_render_final, "split_translator_docx_into_up_and_rv", None)):
-                try:
-                    split_items = step2_render_final.split_translator_docx_into_up_and_rv(
-                        translator_docx_path=trans_path,
-                        lang_code=det_lang,
-                        doc_label=doc_label,
-                        date_yyyymmdd=final_date,
-                        keep_first_title_row=True,
-                        balance_columns=bool(balance_columns),
-                        exclude_blue_font=bool(exclude_blue_font),
+                    trans_path = docx_xml_utils.safe_join_output_file(trans_out_dir, trans_name)
+                    docx_xml_utils.save_docx_xml(
+                        full_final_path, trans_path, trans_root, trans_ns, comments_root=trans_cmts
                     )
-                except TypeError:
-                    split_items = step2_render_final.split_translator_docx_into_up_and_rv(
-                        translator_docx_path=trans_path,
-                        lang_code=det_lang,
-                        doc_label=doc_label,
-                        date_yyyymmdd=final_date,
-                        keep_first_title_row=True,
-                        balance_columns=bool(balance_columns),
-                    )
-                if split_items:
-                    for sp_it in split_items:
-                        sp_p = Path(sp_it["path"])
-                        split_trans_paths.append(sp_p)
-                        saved_files.append(str(sp_p))
-                    trans_up = sum(int(x["up_words"]) for x in split_items)
-                    trans_rv = sum(int(x["rv_words"]) for x in split_items)
-                    kept_chg_rows = sum(int(x["rows"]) for x in split_items)
 
-            if not split_trans_paths:
-                saved_files.append(str(trans_path))
+                if clean_dedup_dir and trans_path is not None:
+                    d_res = remove_unmerged_duplicates_from_docx(
+                        docx_path=trans_path,
+                        unmerged_pkg_dir=clean_dedup_dir,
+                        report_dir=out_d,
+                        doc_tag=doc_label,
+                        log_fn=log_fn,
+                        balance_columns=bool(balance_columns),
+                        date_str=final_date,
+                    )
+                    dedup_removed = int(d_res.get("duplicate_count", 0))
+                    dedup_rep = str(d_res.get("report_path") or "")
+                    if highlight_colors and exclude_blue_font and trans_path.is_file():
+                        tr_re_root, _, _ = docx_xml_utils.load_docx_xml(trans_path)
+                        tr_re_st = docx_xml_utils.load_docx_styles_xml(trans_path)
+                        trans_up, trans_rv, _ = count_docx_col2_up_rv(
+                            tr_re_root,
+                            styles_root=tr_re_st,
+                            exclude_blue_font=True,
+                            up_color=col2_up,
+                            rv_color=col2_rv,
+                        )
+                    else:
+                        trans_up = int(d_res.get("up_words", trans_up)) if highlight_colors else 0
+                        trans_rv = int(d_res.get("rv_words", trans_rv)) if highlight_colors else 0
+                    if dedup_rep:
+                        duplicate_reports.append(dedup_rep)
+                    if dedup_removed > 0:
+                        recalc_name = format_counted_docx_name(
+                            lang_code=det_lang,
+                            orig_name=doc_label,
+                            up_words=trans_up,
+                            rv_words=trans_rv,
+                            date_yyyymmdd=final_date,
+                        )
+                        recalc_p = docx_xml_utils.safe_join_output_file(trans_out_dir, recalc_name)
+                        if os.path.normcase(str(recalc_p.resolve())) != os.path.normcase(str(trans_path.resolve())):
+                            if recalc_p.exists():
+                                recalc_p.unlink()
+                            trans_path.rename(recalc_p)
+                            trans_path = recalc_p
+
+                if (
+                    split_up_rv
+                    and highlight_colors
+                    and trans_path is not None
+                    and callable(getattr(step2_render_final, "split_translator_docx_into_up_and_rv", None))
+                ):
+                    try:
+                        split_items = step2_render_final.split_translator_docx_into_up_and_rv(
+                            translator_docx_path=trans_path,
+                            lang_code=det_lang,
+                            doc_label=doc_label,
+                            date_yyyymmdd=final_date,
+                            keep_first_title_row=True,
+                            balance_columns=bool(balance_columns),
+                            exclude_blue_font=bool(exclude_blue_font),
+                        )
+                    except TypeError:
+                        split_items = step2_render_final.split_translator_docx_into_up_and_rv(
+                            translator_docx_path=trans_path,
+                            lang_code=det_lang,
+                            doc_label=doc_label,
+                            date_yyyymmdd=final_date,
+                            keep_first_title_row=True,
+                            balance_columns=bool(balance_columns),
+                        )
+                    if split_items:
+                        for sp_it in split_items:
+                            sp_p = Path(sp_it["path"])
+                            split_trans_paths.append(sp_p)
+                            saved_files.append(str(sp_p))
+                        trans_up = sum(int(x["up_words"]) for x in split_items)
+                        trans_rv = sum(int(x["rv_words"]) for x in split_items)
+                        kept_chg_rows = sum(int(x["rows"]) for x in split_items)
+
+                if not split_trans_paths and trans_path is not None:
+                    saved_files.append(str(trans_path))
 
             if log_fn:
                 log_fn(f"  ✅ 《{cn_disp}》导出完成：")
-                if split_trans_paths:
-                    for sp_p in split_trans_paths:
-                        log_fn(f"     - 给译者版（分开输出）：{sp_p.name}")
-                else:
-                    log_fn(f"     - 给译者版：{trans_path.name}（保留改点行 {kept_chg_rows} 段）")
-                log_fn(f"     - 完整留底版：{full_final_path.name}")
+                if export_changed_only and trans_path is not None:
+                    if split_trans_paths:
+                        for sp_p in split_trans_paths:
+                            log_fn(f"     - 只保留有改点段落（给译者版·分开输出）：{sp_p.name}")
+                    else:
+                        log_fn(f"     - 只保留有改点段落（给译者版）：{trans_path.name}（保留改点行 {kept_chg_rows} 段）")
+                if export_full_paragraphs and full_final_path is not None:
+                    log_fn(f"     - 保留所有段落（完整留底版）：{full_final_path.name}")
 
             article_results.append({
                 "cn_title": cn_disp,
                 "en_title": en_title,
                 "lang_code": det_lang,
                 "has_changes": True,
-                "full_path": str(full_final_path),
-                "translator_path": "; ".join(str(x) for x in split_trans_paths) if split_trans_paths else str(trans_path),
+                "full_path": str(full_final_path) if (export_full_paragraphs and full_final_path is not None) else "",
+                "translator_path": (
+                    "; ".join(str(x) for x in split_trans_paths)
+                    if split_trans_paths
+                    else (str(trans_path) if (export_changed_only and trans_path is not None) else "")
+                ),
                 "master_backup_path": str(master_backup_path),
                 "foreign_raw_path": str(foreign_raw_path),
-                "up_words": int(trans_up),
-                "rv_words": int(trans_rv),
-                "full_up_words": int(full_up),
-                "full_rv_words": int(full_rv),
+                "up_words": int(trans_up if export_changed_only else full_up),
+                "rv_words": int(trans_rv if export_changed_only else full_rv),
+                "full_up_words": int(full_up if export_full_paragraphs else trans_up),
+                "full_rv_words": int(full_rv if export_full_paragraphs else trans_rv),
                 "changed_rows": kept_chg_rows,
                 "skipped_count": len(art_skipped),
                 "dedup_removed_count": dedup_removed,

@@ -548,8 +548,28 @@ def _clean_comment_subtree_children(parent_in: ET.Element) -> list:
     return result
 
 
+_ILLEGAL_XML10_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+
+
+def strip_illegal_xml_chars(s: str) -> str:
+    """Remove characters forbidden by XML 1.0 §2.2 so Word/Excel never report unreadable content."""
+    if not s:
+        return s
+    return _ILLEGAL_XML10_CHARS_RE.sub("", s)
+
+
 def _strip_unsafe_attrs_recursive(elem: ET.Element) -> None:
-    """Keep only W_URI (excluding rsid/paraId/textId) and XML_URI attributes across elem subtree."""
+    """Keep only W_URI (excluding rsid/paraId/textId) and XML_URI elements & attributes across elem subtree."""
+    if elem is None:
+        return
+    for parent in list(elem.iter()):
+        if parent.text:
+            parent.text = strip_illegal_xml_chars(parent.text)
+        if parent.tail:
+            parent.tail = strip_illegal_xml_chars(parent.tail)
+        for ch in list(parent):
+            if _ns_uri(ch.tag) not in (W_URI, XML_URI, ""):
+                parent.remove(ch)
     for node in elem.iter():
         for attr_k in list(node.attrib.keys()):
             ans = _ns_uri(attr_k)
@@ -558,6 +578,8 @@ def _strip_unsafe_attrs_recursive(elem: ET.Element) -> None:
                 del node.attrib[attr_k]
             elif ans not in (W_URI, XML_URI, ""):
                 del node.attrib[attr_k]
+            else:
+                node.attrib[attr_k] = strip_illegal_xml_chars(node.attrib[attr_k])
 
 
 def sanitize_comment_element(comment_el: ET.Element, new_id: int) -> ET.Element:
@@ -1578,10 +1600,22 @@ def _extract_valid_hyperlink_rids_from_rels_bytes(rels_bytes: bytes) -> set:
     return valid
 
 
+_DAMAGED_EMPTY_WORD_EXT_TAGS = frozenset({
+    "ligatures", "numForm", "numSpacing", "stylisticSet", "appearance",
+    "color", "textFill", "textOutline", "props3d", "scene3d", "shadow", "reflection", "glow",
+})
+_PR_CHANGE_LOCAL_TAGS = frozenset({
+    "rPrChange", "pPrChange", "tcPrChange", "trPrChange", "tblPrChange", "sectPrChange",
+})
+
+
 def _enforce_canonical_ooxml_structure(tree: ET.Element, valid_hyperlink_rids: set = None, is_comments_part: bool = False):
     """
     Eliminate structural causes of Word's 'unreadable content' dialog on `tree`:
-      - Strip Word 2010..2024 extension attributes (`w14:paraId`, `w15:*`, `w16cid:*`, etc.);
+      - Strip illegal XML 1.0 control characters;
+      - Strip Word 2010..2024 extension metadata attributes (`w14:paraId`, `w15:*`, `w16cid:*`, etc.)
+        ONLY on standard `W_URI` elements (preserving required `w14:val` etc. on `<w14:ligatures>` and other extension elements!);
+      - Heal any already-damaged attribute-less `<w14:ligatures/>` etc. elements;
       - Drop `<w:proofErr>`, `<w:permStart>`, `<w:permEnd>` and unwrap `<w:smartTag>` / `<w:customXml>`;
       - Unwrap `<w:hyperlink>` elements whose `r:id` is missing/invalid (hoisting inner runs intact);
       - Sort & deduplicate `<w:rPr>`, `<w:pPr>`, `<w:tcPr>`, `<w:trPr>`, `<w:tblPr>`, `<w:sectPr>` strictly by ECMA-376 rank;
@@ -1592,9 +1626,16 @@ def _enforce_canonical_ooxml_structure(tree: ET.Element, valid_hyperlink_rids: s
         return
 
     for el in tree.iter():
+        if el.text:
+            el.text = strip_illegal_xml_chars(el.text)
+        if el.tail:
+            el.tail = strip_illegal_xml_chars(el.tail)
+        el_is_w = _ns_uri(el.tag) == W_URI
         for ak in list(el.attrib.keys()):
-            if ak.startswith(_WORD_EXT_NS_PREFIXES):
+            if el_is_w and ak.startswith(_WORD_EXT_NS_PREFIXES):
                 del el.attrib[ak]
+            else:
+                el.attrib[ak] = strip_illegal_xml_chars(el.attrib[ak])
 
     if is_comments_part:
         tree.attrib.pop(_MC_IGNORABLE_ATTR, None)
@@ -1612,19 +1653,33 @@ def _enforce_canonical_ooxml_structure(tree: ET.Element, valid_hyperlink_rids: s
         for parent in list(tree.iter()):
             children = list(parent)
             for idx, child in enumerate(children):
+                c_ns = _ns_uri(child.tag)
                 loc = _local_name(child.tag)
-                if loc in drop_tags:
+                if is_comments_part and c_ns not in (W_URI, XML_URI, ""):
                     parent.remove(child)
                     changed = True
                     break
-                if loc in unwrap_tags:
+                if (
+                    child.tag.startswith(_WORD_EXT_NS_PREFIXES)
+                    and loc in _DAMAGED_EMPTY_WORD_EXT_TAGS
+                    and len(child) == 0
+                    and len(child.attrib) == 0
+                ):
+                    parent.remove(child)
+                    changed = True
+                    break
+                if c_ns == W_URI and loc in drop_tags:
+                    parent.remove(child)
+                    changed = True
+                    break
+                if c_ns == W_URI and loc in unwrap_tags:
                     hoist = list(child)
                     parent.remove(child)
                     for off, sub in enumerate(hoist):
                         parent.insert(idx + off, sub)
                     changed = True
                     break
-                if loc == "hyperlink":
+                if c_ns == W_URI and loc == "hyperlink":
                     rid = child.attrib.get(r_id_attr, "").strip()
                     anc = child.attrib.get(w_anchor_attr, "").strip()
                     bad_hl = False
@@ -1649,26 +1704,36 @@ def _enforce_canonical_ooxml_structure(tree: ET.Element, valid_hyperlink_rids: s
 
     # Sort property containers & enforce block/container ordering
     for el in list(tree.iter()):
+        if _ns_uri(el.tag) != W_URI:
+            continue
         loc = _local_name(el.tag)
         if loc in _PROP_CONTAINER_RANKS:
             rank_map, dedup_singletons = _PROP_CONTAINER_RANKS[loc]
             ch_list = list(el)
             if len(ch_list) > 1:
                 if dedup_singletons:
-                    seen_locals = set()
+                    seen_tags = set()
                     deduped_rev = []
                     for ch in reversed(ch_list):
                         cloc = _local_name(ch.tag)
-                        if cloc in rank_map:
-                            if cloc in seen_locals:
+                        if _ns_uri(ch.tag) == W_URI and cloc in rank_map:
+                            if ch.tag in seen_tags:
                                 continue
-                            seen_locals.add(cloc)
+                            seen_tags.add(ch.tag)
                         deduped_rev.append(ch)
                     ch_list = list(reversed(deduped_rev))
-                ordered = sorted(
-                    enumerate(ch_list),
-                    key=lambda pair: (rank_map.get(_local_name(pair[1].tag), 900), pair[0]),
-                )
+
+                def _prop_rank_key(pair):
+                    idx_p, node_p = pair
+                    n_loc = _local_name(node_p.tag)
+                    if _ns_uri(node_p.tag) == W_URI:
+                        if n_loc in _PR_CHANGE_LOCAL_TAGS:
+                            return (950, idx_p)
+                        return (rank_map.get(n_loc, 800), idx_p)
+                    # Keep extension elements (e.g. w14:ligatures) after standard W_URI props and before *PrChange
+                    return (850, idx_p)
+
+                ordered = sorted(enumerate(ch_list), key=_prop_rank_key)
                 new_seq = [c for _, c in ordered]
                 if new_seq != list(el):
                     for old_c in list(el):
@@ -1744,9 +1809,10 @@ def sanitize_document_ooxml(
         par = parent_map.get(el)
         if par is not None and el in list(par):
             par.remove(el)
-            if _local_name(par.tag) == "r" and len(par) == 0:
+            ploc = _local_name(par.tag)
+            if ploc in ("r", "ins", "del", "hyperlink") and len(par) == 0:
                 _remove_elem(par)
-            elif _local_name(par.tag) == "r" and all(_local_name(x.tag) == "rPr" for x in par):
+            elif ploc == "r" and all(_local_name(x.tag) == "rPr" for x in par):
                 _remove_elem(par)
 
     # 2. Validate bookmarkStart / bookmarkEnd pairs across root in document order
@@ -1946,22 +2012,34 @@ FONT_TABLE_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.wordpro
 
 STANDARD_DOC_ROOT_NS_DECLS = (
     ("wpc", "http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas"),
+    ("cx", "http://schemas.microsoft.com/office/drawing/2014/chartex"),
     ("mc", "http://schemas.openxmlformats.org/markup-compatibility/2006"),
+    ("aink", "http://schemas.microsoft.com/office/drawing/2016/ink"),
+    ("am3d", "http://schemas.microsoft.com/office/drawing/2017/model3d"),
     ("o", "urn:schemas-microsoft-com:office:office"),
     ("r", R_URI),
     ("m", "http://schemas.openxmlformats.org/officeDocument/2006/math"),
     ("v", "urn:schemas-microsoft-com:vml"),
     ("wp14", "http://schemas.microsoft.com/office/word/2010/wordprocessingDrawing"),
+    ("wp15", "http://schemas.microsoft.com/office/word/2012/wordprocessingDrawing"),
     ("wp", "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"),
     ("w10", "urn:schemas-microsoft-com:office:word"),
     ("w", W_URI),
     ("w14", "http://schemas.microsoft.com/office/word/2010/wordml"),
     ("w15", "http://schemas.microsoft.com/office/word/2012/wordml"),
+    ("w16cex", "http://schemas.microsoft.com/office/word/2018/wordml/cex"),
+    ("w16cid", "http://schemas.microsoft.com/office/word/2016/wordml/cid"),
+    ("w16", "http://schemas.microsoft.com/office/word/2018/wordml"),
+    ("w16sdtdh", "http://schemas.microsoft.com/office/word/2020/wordml/sdtdatahash"),
+    ("w16sdtfl", "http://schemas.microsoft.com/office/word/2024/wordml/sdtformatlock"),
+    ("w16du", "http://schemas.microsoft.com/office/word/2023/wordml/word16du"),
+    ("w16se", "http://schemas.microsoft.com/office/word/2015/wordml/symex"),
     ("wpg", "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup"),
     ("wpi", "http://schemas.microsoft.com/office/word/2010/wordprocessingInk"),
     ("wne", "http://schemas.microsoft.com/office/word/2006/wordml"),
     ("wps", "http://schemas.microsoft.com/office/word/2010/wordprocessingShape"),
 )
+_CORE_NON_IGNORABLE_PFXS = frozenset({"w", "r", "mc", "xml", "o", "v", "w10", "m", "wp", "wne", "a", "pic"})
 
 
 def synthesize_font_table_xml(doc_root: ET.Element = None) -> bytes:
@@ -2428,16 +2506,39 @@ def serialize_document_xml_with_standard_ns(root: ET.Element, extra_ns_pairs=())
     """Serialize word/document.xml guaranteeing complete Office 2016+ root xmlns declarations and valid mc:Ignorable."""
     merged_ns = []
     seen_pfx = set()
+    uri_to_pfx = {}
     for pfx, uri in list(STANDARD_DOC_ROOT_NS_DECLS) + list(extra_ns_pairs or ()):
         if pfx and pfx != "xml" and pfx not in seen_pfx:
             seen_pfx.add(pfx)
             merged_ns.append((pfx, uri))
+            uri_to_pfx.setdefault(uri, pfx)
 
     mc_ig_key = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Ignorable"
+    used_ext_pfxs = []
+    for el in root.iter():
+        if el.text:
+            el.text = strip_illegal_xml_chars(el.text)
+        if el.tail:
+            el.tail = strip_illegal_xml_chars(el.tail)
+        e_uri = _ns_uri(el.tag)
+        if e_uri and e_uri in uri_to_pfx:
+            ep = uri_to_pfx[e_uri]
+            if ep not in _CORE_NON_IGNORABLE_PFXS and ep not in used_ext_pfxs:
+                used_ext_pfxs.append(ep)
+        for ak in list(el.attrib.keys()):
+            el.attrib[ak] = strip_illegal_xml_chars(el.attrib[ak])
+            if ak == mc_ig_key:
+                continue
+            a_uri = _ns_uri(ak)
+            if a_uri and a_uri in uri_to_pfx:
+                ap = uri_to_pfx[a_uri]
+                if ap not in _CORE_NON_IGNORABLE_PFXS and ap not in used_ext_pfxs:
+                    used_ext_pfxs.append(ap)
+
     cur_ig = [p for p in (root.attrib.get(mc_ig_key) or "").split() if p in seen_pfx]
-    for std_ig in ("w14", "w15", "wp14"):
-        if std_ig in seen_pfx and std_ig not in cur_ig:
-            cur_ig.append(std_ig)
+    for req_ig in ("w14", "w15", "wp14", *used_ext_pfxs):
+        if req_ig in seen_pfx and req_ig not in cur_ig:
+            cur_ig.append(req_ig)
     if cur_ig:
         root.attrib[mc_ig_key] = " ".join(cur_ig)
     else:
@@ -2446,6 +2547,8 @@ def serialize_document_xml_with_standard_ns(root: ET.Element, extra_ns_pairs=())
     with _ET_NS_LOCK:
         for prefix, uri in merged_ns:
             ET.register_namespace(prefix, uri)
+        ET.register_namespace("a", "http://schemas.openxmlformats.org/drawingml/2006/main")
+        ET.register_namespace("pic", "http://schemas.openxmlformats.org/drawingml/2006/picture")
         xml_str = ET.tostring(root, encoding="unicode")
 
     m = re.match(r"<w:document\b[^>]*>", xml_str)
@@ -2461,6 +2564,31 @@ def serialize_document_xml_with_standard_ns(root: ET.Element, extra_ns_pairs=())
             xml_str = patched_open + xml_str[m.end():]
 
     return ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n' + xml_str).encode("utf-8")
+
+
+def _heal_damaged_empty_word_ext_in_xml_bytes(raw_bytes: bytes) -> bytes:
+    """If an XML part contains attribute-less `<w14:ligatures/>` etc. from an earlier damaged save, heal it in place."""
+    if b"ligatures" not in raw_bytes and b"numForm" not in raw_bytes and b"numSpacing" not in raw_bytes and b"appearance" not in raw_bytes:
+        return raw_bytes
+    try:
+        _assert_safe_openxml_bytes(raw_bytes)
+        d_root = ET.fromstring(raw_bytes)
+        repaired = False
+        for parent in list(d_root.iter()):
+            for ch in list(parent):
+                if (
+                    ch.tag.startswith(_WORD_EXT_NS_PREFIXES)
+                    and _local_name(ch.tag) in _DAMAGED_EMPTY_WORD_EXT_TAGS
+                    and len(ch) == 0
+                    and len(ch.attrib) == 0
+                ):
+                    parent.remove(ch)
+                    repaired = True
+        if repaired:
+            return _serialize_xml_preserving_root_ns(d_root, raw_bytes)
+    except Exception:
+        pass
+    return raw_bytes
 
 
 def slim_docx_file(
@@ -2509,7 +2637,9 @@ def slim_docx_file(
                     data = mfp.read(MAX_DOCX_MEMBER_BYTES + 1)
                 if len(data) > MAX_DOCX_MEMBER_BYTES:
                     raise ValueError(f"Member {item.filename!r} exceeded actual read byte limit.")
-                if norm_low == "word/fonttable.xml":
+                if norm_low in ("word/document.xml", "word/footnotes.xml", "word/endnotes.xml"):
+                    data = _heal_damaged_empty_word_ext_in_xml_bytes(data)
+                elif norm_low == "word/fonttable.xml":
                     data = _slim_font_table_xml(data)
                 elif norm_low == "word/settings.xml":
                     data = _slim_settings_xml(data, disable_track_revisions=disable_track_revisions)

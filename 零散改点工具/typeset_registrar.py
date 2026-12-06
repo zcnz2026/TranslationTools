@@ -2069,7 +2069,11 @@ def _clone_rpr_with_yellow(base_rpr: Optional[ET.Element], yellow: bool) -> ET.E
     for hl in list(rpr.findall(f"{W}highlight")):
         rpr.remove(hl)
     if yellow:
-        ET.SubElement(rpr, f"{W}highlight", {f"{W}val": "yellow"})
+        hl_el = ET.Element(f"{W}highlight", {f"{W}val": "yellow"})
+        if docx_xml_utils is not None:
+            docx_xml_utils.insert_rpr_child_ordered(rpr, hl_el)
+        else:
+            rpr.append(hl_el)
     return rpr
 
 
@@ -2254,12 +2258,50 @@ def render_typeset_comparison_docx(
             body.insert(insert_pos, new_p)
 
     if docx_xml_utils:
-        members["word/document.xml"] = docx_xml_utils.serialize_document_xml_with_standard_ns(doc_root)
+        valid_hl = set()
+        if "word/_rels/document.xml.rels" in members:
+            valid_hl = docx_xml_utils._extract_valid_hyperlink_rids_from_rels_bytes(
+                members["word/_rels/document.xml.rels"]
+            )
+        _, src_ns_pairs = docx_xml_utils.register_xml_namespaces(members["word/document.xml"])
+        decl_pfxs = {
+            pfx
+            for pfx, _ in list(docx_xml_utils.STANDARD_DOC_ROOT_NS_DECLS) + list(src_ns_pairs or ())
+            if pfx
+        }
+        cmts_root = None
+        if "word/comments.xml" in members:
+            try:
+                cmts_root = ET.fromstring(members["word/comments.xml"])
+            except Exception:
+                cmts_root = None
+        docx_xml_utils.sanitize_document_ooxml(
+            doc_root,
+            cmts_root,
+            valid_hyperlink_rids=valid_hl,
+            declared_ns_prefixes=decl_pfxs,
+        )
+        members["word/document.xml"] = docx_xml_utils.serialize_document_xml_with_standard_ns(
+            doc_root, extra_ns_pairs=src_ns_pairs
+        )
     else:
         members["word/document.xml"] = ET.tostring(doc_root, encoding="utf-8", xml_declaration=True)
 
     if fn_root is not None:
-        members["word/footnotes.xml"] = ET.tostring(fn_root, encoding="utf-8", xml_declaration=True)
+        if docx_xml_utils:
+            valid_fn_hl = set()
+            if "word/_rels/footnotes.xml.rels" in members:
+                valid_fn_hl = docx_xml_utils._extract_valid_hyperlink_rids_from_rels_bytes(
+                    members["word/_rels/footnotes.xml.rels"]
+                )
+            docx_xml_utils._enforce_canonical_ooxml_structure(
+                fn_root, valid_hyperlink_rids=valid_fn_hl, is_comments_part=False
+            )
+            members["word/footnotes.xml"] = docx_xml_utils._serialize_xml_preserving_root_ns(
+                fn_root, members["word/footnotes.xml"]
+            )
+        else:
+            members["word/footnotes.xml"] = ET.tostring(fn_root, encoding="utf-8", xml_declaration=True)
 
     target_p = out_path
     for attempt in range(1, 20):
