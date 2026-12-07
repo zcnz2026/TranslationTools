@@ -15,6 +15,7 @@ from docx_xml_utils import (
     count_msword_en_words,
     diff_cn_tokens,
     diff_tokens,
+    encode_inline_style_spans,
     ensure_three_column_tables_and_landscape,
     ensure_two_column_tables_and_landscape,
     extract_cell_char_inline_styles,
@@ -1261,43 +1262,154 @@ def main():
 
                 if not has_live_target:
                     # Either row exists in trilingual file with empty Col 3, OR row is absent from trilingual file:
-                    # Retain Col 1 & Col 2, mark entire Col 2 cyan (`RV`) and count into RV words, leave Col 3 empty!
+                    # Retain Col 1 & Col 2; in scattered shaded mode mark ONLY shaded English as cyan (`RV`),
+                    # unless the whole cell or a non-shaded doc/Col-1-shaded row is targeted.
                     missing_target_count += 1
                     tc_diff_inp = tcs[0] if bilingual_2col else tcs[1]
                     inp_diff_exact, inp_diff_styles = extract_cell_char_inline_styles(tc_diff_inp)
-                    ops_mt = [("eq", inp_diff_exact)]
-                    op_styles_mt = extract_ops_inline_styles(
-                        ops_mt, inp_diff_exact, inp_diff_styles, inp_diff_exact, inp_diff_styles
-                    )
-                    w_cnt = (
-                        count_msword_cn_units(inp_diff_exact)
-                        if bilingual_2col
-                        else count_msword_en_words(inp_diff_exact)
-                    )
-                    s_entry_mt = {
-                        "sent_id": f"T{tbl_counter}_R{r_idx}_G0_S0",
-                        "suggested_action": "cyan",
-                        "force_rv_missing_target": True,
-                        "has_edit": False,
-                        "is_cn": bool(bilingual_2col),
-                        "change_ratio": 1.0,
-                        "edit_hunks": 1,
-                        "del_words": 0,
-                        "ins_words": w_cnt,
-                        "eq_words": 0,
-                        "new_words": w_cnt,
-                        "new_text": inp_diff_exact,
-                        "diff_preview": f"[缺外文待补翻] {inp_diff_exact.strip()[:80]}",
-                        "ops": ops_mt,
-                    }
-                    if any(op_styles_mt):
-                        s_entry_mt["op_styles"] = op_styles_mt
+
+                    mt_regions = []
+                    total_rv_w_mt = 0
+                    partial_shaded_mt = False
+                    if (not bilingual_2col) and any_doc_shading and (not args.force_full_diff):
+                        tok_pat_mt = (
+                            re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]|[A-Za-z0-9]+|[^\s\u3400-\u4dbf\u4e00-\u9fff]")
+                            if re.search(r"[\u3400-\u4dbf\u4e00-\u9fff]", inp_diff_exact)
+                            else re.compile(r"\S+")
+                        )
+                        mt_matches = list(tok_pat_mt.finditer(inp_diff_exact))
+                        n_fills = len(inp_fills)
+                        mt_w_fills = [
+                            (inp_fills[m.start()] if m.start() < n_fills else None)
+                            for m in mt_matches
+                        ]
+                        has_any_shd_c2 = any(f is not None for f in mt_w_fills)
+                        has_any_unshd_c2 = any(f is None for f in mt_w_fills)
+                        if has_any_shd_c2 and has_any_unshd_c2:
+                            partial_shaded_mt = True
+                            runs_mt = []
+                            cur_f_mt = mt_w_fills[0]
+                            st_j_mt = 0
+                            for j_mt in range(1, len(mt_w_fills)):
+                                if (mt_w_fills[j_mt] is not None) != (cur_f_mt is not None):
+                                    runs_mt.append((cur_f_mt, st_j_mt, j_mt))
+                                    cur_f_mt = mt_w_fills[j_mt]
+                                    st_j_mt = j_mt
+                            runs_mt.append((cur_f_mt, st_j_mt, len(mt_w_fills)))
+                            for r_idx_mt, (fv_mt, j1_mt, j2_mt) in enumerate(runs_mt):
+                                c1_mt = 0 if r_idx_mt == 0 else mt_matches[j1_mt].start()
+                                c2_mt = len(inp_diff_exact) if r_idx_mt == len(runs_mt) - 1 else mt_matches[j2_mt].start()
+                                seg_txt = inp_diff_exact[c1_mt:c2_mt]
+                                seg_st = inp_diff_styles[c1_mt:c2_mt]
+                                if fv_mt is None:
+                                    unq_mt = {
+                                        "region_idx": r_idx_mt,
+                                        "is_quoted": False,
+                                        "fill_hex": None,
+                                        "src_text": seg_txt,
+                                    }
+                                    st_spans_mt = encode_inline_style_spans(seg_st)
+                                    if st_spans_mt:
+                                        unq_mt["style_spans"] = st_spans_mt
+                                    mt_regions.append(unq_mt)
+                                else:
+                                    w_sub = count_msword_en_words(seg_txt)
+                                    total_rv_w_mt += w_sub
+                                    ops_sub = [("eq", seg_txt)]
+                                    op_st_sub = extract_ops_inline_styles(
+                                        ops_sub, seg_txt, seg_st, seg_txt, seg_st
+                                    )
+                                    s_sub = {
+                                        "sent_id": f"T{tbl_counter}_R{r_idx}_G{r_idx_mt}_S0",
+                                        "suggested_action": "cyan",
+                                        "force_rv_missing_target": True,
+                                        "has_edit": False,
+                                        "is_cn": False,
+                                        "change_ratio": 1.0,
+                                        "edit_hunks": 1,
+                                        "del_words": 0,
+                                        "ins_words": w_sub,
+                                        "eq_words": 0,
+                                        "new_words": w_sub,
+                                        "new_text": seg_txt,
+                                        "diff_preview": f"[缺外文待补翻] {seg_txt.strip()[:80]}",
+                                        "ops": ops_sub,
+                                    }
+                                    if any(op_st_sub):
+                                        s_sub["op_styles"] = op_st_sub
+                                    mt_regions.append({
+                                        "region_idx": r_idx_mt,
+                                        "is_quoted": True,
+                                        "fill_hex": fv_mt,
+                                        "sentences": [s_sub],
+                                    })
+                        elif not has_any_shd_c2:
+                            # Neither Col 2 has shading; check if Col 1 Chinese was shaded by editor
+                            c1_txt_chk, c1_fills_chk = extract_char_shading(tcs[0])
+                            has_c1_shd = any(
+                                (c1_fills_chk[k] is not None)
+                                for k, ch_chk in enumerate(c1_txt_chk)
+                                if not ch_chk.isspace()
+                            )
+                            if not has_c1_shd:
+                                unq_all = {
+                                    "region_idx": 0,
+                                    "is_quoted": False,
+                                    "fill_hex": None,
+                                    "src_text": inp_diff_exact,
+                                }
+                                st_spans_all = encode_inline_style_spans(inp_diff_styles)
+                                if st_spans_all:
+                                    unq_all["style_spans"] = st_spans_all
+                                mt_regions.append(unq_all)
+
+                    if not mt_regions:
+                        ops_mt = [("eq", inp_diff_exact)]
+                        op_styles_mt = extract_ops_inline_styles(
+                            ops_mt, inp_diff_exact, inp_diff_styles, inp_diff_exact, inp_diff_styles
+                        )
+                        w_cnt = (
+                            count_msword_cn_units(inp_diff_exact)
+                            if bilingual_2col
+                            else count_msword_en_words(inp_diff_exact)
+                        )
+                        total_rv_w_mt = w_cnt
+                        s_entry_mt = {
+                            "sent_id": f"T{tbl_counter}_R{r_idx}_G0_S0",
+                            "suggested_action": "cyan",
+                            "force_rv_missing_target": True,
+                            "has_edit": False,
+                            "is_cn": bool(bilingual_2col),
+                            "change_ratio": 1.0,
+                            "edit_hunks": 1,
+                            "del_words": 0,
+                            "ins_words": w_cnt,
+                            "eq_words": 0,
+                            "new_words": w_cnt,
+                            "new_text": inp_diff_exact,
+                            "diff_preview": f"[缺外文待补翻] {inp_diff_exact.strip()[:80]}",
+                            "ops": ops_mt,
+                        }
+                        if any(op_styles_mt):
+                            s_entry_mt["op_styles"] = op_styles_mt
+                        shd_full = next((f for f in inp_fills if f is not None and f != "NONE_FULL"), None) if not bilingual_2col else None
+                        mt_regions.append({
+                            "region_idx": 0,
+                            "is_quoted": True,
+                            "fill_hex": shd_full,
+                            "sentences": [s_entry_mt],
+                        })
 
                     miss_kind = "三语稿缺第3列目标语言" if live_tcs is not None else "三语稿无此行（新增待翻）"
                     cn_prev = normalize_cn(inp_cn)[:60]
-                    print(
-                        f"ℹ️ [{miss_kind}] 表格 {tbl_counter + 1} 第 {r_idx + 1} 行已保留中英并整格标青计入 RV（{w_cnt} 词）: {cn_prev}"
+                    hl_mode_lbl = (
+                        "保留原文（无底色标题/段落，0 词）"
+                        if total_rv_w_mt == 0
+                        else f"按底色局部标青计入 RV（{total_rv_w_mt} 词）"
+                        if partial_shaded_mt
+                        else f"整格标青计入 RV（{total_rv_w_mt} 词）"
                     )
+                    print(f"ℹ️ [{miss_kind}] 表格 {tbl_counter + 1} 第 {r_idx + 1} 行已保留中英并{hl_mode_lbl}: {cn_prev}")
                     rows_manifest.append({
                         "tbl_idx": tbl_counter,
                         "body_idx": body_idx,
@@ -1309,14 +1421,7 @@ def main():
                         "match_stage": f"{match_stage}:empty_col3" if live_tcs is not None else "missing_in_library",
                         "missing_target": True,
                         "col3_preview": "",
-                        "regions": [
-                            {
-                                "region_idx": 0,
-                                "is_quoted": True,
-                                "fill_hex": None,
-                                "sentences": [s_entry_mt],
-                            }
-                        ],
+                        "regions": mt_regions,
                     })
                     continue
 
@@ -1373,7 +1478,11 @@ def main():
                     src_en, src_styles = extract_cell_char_inline_styles(live_tcs[1])
                     col3_preview = get_cell_plain_text(live_tcs[2])[:120]
 
-                    regions = split_into_bg_regions_with_offsets(src_en, inp_en, inp_fills)
+                    bilingual_2col_bw = []
+                    # (boundary_warnings populated below for 3-col shaded regions)
+                    regions, row_boundary_warnings = split_into_bg_regions_with_offsets(
+                        src_en, inp_en, inp_fills, return_boundary_warnings=True
+                    )
                     region_entries = []
                     for reg_idx, (fill_hex, s_c1, s_c2, t_c1, t_c2) in enumerate(regions):
                         src_seg = src_en[s_c1:s_c2]
@@ -1444,7 +1553,7 @@ def main():
                                 "sentences": sent_items,
                             })
 
-                rows_manifest.append({
+                row_obj_out = {
                     "tbl_idx": tbl_counter,
                     "body_idx": body_idx,
                     "row_idx": r_idx,
@@ -1456,7 +1565,10 @@ def main():
                     "missing_target": False,
                     "col3_preview": col3_preview,
                     "regions": region_entries,
-                })
+                }
+                if (not bilingual_2col) and row_boundary_warnings:
+                    row_obj_out["boundary_warnings"] = row_boundary_warnings
+                rows_manifest.append(row_obj_out)
             tbl_counter += 1
 
     lang_code = args.lang.strip().upper() or detect_lang_code(lib_dir, matched_lib_paths or all_idx_files, cfg)

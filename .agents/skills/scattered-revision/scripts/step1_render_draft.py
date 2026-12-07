@@ -13,6 +13,7 @@ from docx_xml_utils import (
     W,
     CommentIdAllocator,
     accept_all_revisions_in_cell,
+    append_comment_to_cell,
     apply_full_sentence_highlight,
     balance_trilingual_table_widths,
     build_rpr,
@@ -667,6 +668,11 @@ def main():
 
         if tc2_comment_anchors:
             reanchor_comments_to_cell(tc_diff, tc2_comment_anchors, working_comments_root, id_allocator)
+
+        b_warns = rm.get("boundary_warnings") or []
+        if b_warns:
+            bw_msg = "【底纹边界需人工核对】\n" + "\n".join(f"• {w}" for w in b_warns) + "\n请人工复核该边界处改点归属与高亮范围。"
+            append_comment_to_cell(tc_diff, bw_msg, working_comments_root, id_allocator, author="边界提醒", initials="边界")
 
     # 4. Directly remove unmatched/skipped rows (and any emptied tables + orphan section titles)
     skipped_list = manifest.get("skipped_rows", [])

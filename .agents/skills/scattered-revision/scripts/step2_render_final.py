@@ -18,6 +18,7 @@ from docx_xml_utils import (
     compute_col2_up_rv_words,
     count_msword_en_words,
     enforce_col2_western_fonts_in_cell,
+    extract_char_shading,
     find_fuzzy_substring_span,
     format_up_rv_count_tag,
     get_cell_plain_text,
@@ -734,9 +735,36 @@ def main():
                             for hl in tcs_mt[1].findall(".//w:rPr/w:highlight", NS)
                         )
                         if has_rv_hl:
-                            c1_txt_mt = get_cell_plain_text(tcs_mt[0])
+                            c1_txt_mt, c1_fills_mt = extract_char_shading(tcs_mt[0])
                             if c1_txt_mt.strip():
-                                apply_highlights_to_col3_cell(tcs_mt[0], _full_nonws_char_spans(c1_txt_mt, "u:single"))
+                                n_c1_mt = min(len(c1_txt_mt), len(c1_fills_mt))
+                                has_c1_shd = any(
+                                    c1_fills_mt[k] is not None
+                                    for k in range(n_c1_mt)
+                                    if not c1_txt_mt[k].isspace()
+                                )
+                                has_c1_unshd = any(
+                                    c1_fills_mt[k] is None
+                                    for k in range(n_c1_mt)
+                                    if not c1_txt_mt[k].isspace()
+                                )
+                                if has_c1_shd and has_c1_unshd:
+                                    # Partial shading in Col 1 Chinese: underline ONLY the shaded portion!
+                                    c1_shd_spans = []
+                                    cur_s_i = None
+                                    for k in range(n_c1_mt):
+                                        is_marked = (not c1_txt_mt[k].isspace()) and (c1_fills_mt[k] is not None)
+                                        if is_marked and cur_s_i is None:
+                                            cur_s_i = k
+                                        elif not is_marked and cur_s_i is not None:
+                                            c1_shd_spans.append((cur_s_i, k, "u:single"))
+                                            cur_s_i = None
+                                    if cur_s_i is not None:
+                                        c1_shd_spans.append((cur_s_i, n_c1_mt, "u:single"))
+                                    if c1_shd_spans:
+                                        apply_highlights_to_col3_cell(tcs_mt[0], c1_shd_spans)
+                                else:
+                                    apply_highlights_to_col3_cell(tcs_mt[0], _full_nonws_char_spans(c1_txt_mt, "u:single"))
 
         for rt in tasks_data.get("row_tasks", []):
             tbl_el = body[rt["body_idx"]]

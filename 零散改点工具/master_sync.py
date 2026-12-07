@@ -711,16 +711,30 @@ def _make_exact_text_run(text: str, rPr_template: Optional[ET.Element]) -> ET.El
     return r_el
 
 
+def _strip_shd_from_rpr_copy(rpr: Optional[ET.Element]) -> Optional[ET.Element]:
+    if rpr is None:
+        return None
+    if _get_shd_fill(rpr) is None:
+        return rpr
+    cp = copy.deepcopy(rpr)
+    docx_xml_utils.remove_rpr_child(cp, "shd")
+    return cp if len(cp) > 0 else None
+
+
 def _surgical_update_cell_text(
     tc: ET.Element,
     latest_text: str,
     is_chinese: bool,
     working_comments_root: Optional[ET.Element],
     id_allocator: docx_xml_utils.MarkupIdAllocator,
+    boundary_warnings_out: Optional[List[str]] = None,
 ) -> bool:
     """
-    Update `tc` text to `latest_text` while 100% preserving `tc`'s `<w:pPr>`, per-character `<w:rPr>`
-    (`DEEAF6` / `F2CEED` / `None` shading, `0000FF` / `FF0000` colors, fonts, sizes, bold), and Word comments.
+    Update `tc` text to `latest_text` sentence-by-sentence via DP alignment while 100% preserving
+    `tc`'s `<w:pPr>`, per-character `<w:rPr>` (`DEEAF6` / `F2CEED` / `None` shading, `0000FF` / `FF0000`
+    colors, fonts, sizes, bold), and Word comments.
+    Prevents shaded<->unshaded boundary bleed across adjacent edited sentences, and attaches a Word
+    comment whenever an ambiguous boundary edit (e.g., cross-boundary merge or boundary insertion) occurs.
     Returns True if text was changed.
     """
     pending_text, pending_chars, orig_pPrs = _extract_cell_char_styles(tc)
@@ -743,62 +757,185 @@ def _surgical_update_cell_text(
         if ppr_rpr is not None:
             fallback_rpr = _sanitize_run_rpr_exact(ppr_rpr)
 
-    p_toks, p_spans = _tokenize_with_spans(pending_text, is_chinese=is_chinese)
-    m_toks, _ = _tokenize_with_spans(latest_text, is_chinese=is_chinese)
+    p_sent_spans = docx_xml_utils.split_text_into_sentence_spans(pending_text, is_chinese=is_chinese)
+    m_sent_spans = docx_xml_utils.split_text_into_sentence_spans(latest_text, is_chinese=is_chinese)
+    aligned_blocks = docx_xml_utils.align_sentence_spans_dp(
+        pending_text, p_sent_spans, latest_text, m_sent_spans, is_chinese=is_chinese
+    )
 
-    sm = difflib.SequenceMatcher(None, p_toks, m_toks, autojunk=False)
+    # Pre-classify shading state of each aligned block on pending_chars
+    blk_meta = []
+    for op_kind, p_c1, p_c2, m_c1, m_c2, sim_sc in aligned_blocks:
+        p_slice = pending_chars[p_c1:p_c2]
+        non_ws_shds = [_get_shd_fill(rpr_e) for ch_e, rpr_e, _ in p_slice if not ch_e.isspace()]
+        if not non_ws_shds:
+            st = "empty"
+        elif all(f is None for f in non_ws_shds):
+            st = "unshaded"
+        elif all(f is not None for f in non_ws_shds):
+            st = "shaded"
+        else:
+            st = "mixed"
+        blk_meta.append({
+            "op": op_kind,
+            "p_c1": p_c1,
+            "p_c2": p_c2,
+            "m_c1": m_c1,
+            "m_c2": m_c2,
+            "sim": sim_sc,
+            "state": st,
+            "has_diff": pending_text[p_c1:p_c2].strip() != latest_text[m_c1:m_c2].strip(),
+        })
+
     out_chars: List[Tuple[str, Optional[ET.Element], int, bool]] = []
-    # 4th tuple field: is_from_edit (True for replace/insert, False for exact equal)
+    cell_boundary_warnings: List[str] = []
 
-    for tag, i1, i2, j1, j2 in sm.get_opcodes():
-        if tag == "equal":
-            if i1 < i2:
-                c_s = p_spans[i1][0]
-                c_e = p_spans[i2 - 1][1]
-                for ch, rpr_el, pidx in pending_chars[c_s:c_e]:
-                    out_chars.append((ch, rpr_el, pidx, False))
-        elif tag == "delete":
-            continue
-        elif tag == "replace":
-            c_s = p_spans[i1][0]
-            c_e = p_spans[i2 - 1][1]
-            src_slice = pending_chars[c_s:c_e]
-            non_nl_src = [(ch, rpr_el, pidx) for ch, rpr_el, pidx in src_slice if ch != "\n"]
-            if not non_nl_src:
-                donor_rpr, donor_pidx = _choose_insert_rpr_and_pidx(
-                    pending_text, pending_chars, c_s, "".join(m_toks[j1:j2]), fallback_rpr
-                )
-                for m_tok in m_toks[j1:j2]:
-                    for ch in m_tok:
-                        out_chars.append((ch, donor_rpr, donor_pidx, True))
-            else:
-                first_key = _rpr_key(non_nl_src[0][1])
-                uniform = all(_rpr_key(rpr_el) == first_key for _, rpr_el, _ in non_nl_src[1:])
-                if uniform:
-                    u_rpr, u_pidx = non_nl_src[0][1], non_nl_src[0][2]
-                    for m_tok in m_toks[j1:j2]:
-                        for ch in m_tok:
-                            out_chars.append((ch, u_rpr, u_pidx, True))
-                else:
-                    new_toks = m_toks[j1:j2]
-                    tot_new_chars = max(1, sum(len(t) for t in new_toks))
-                    cur_off = 0
-                    src_len = len(non_nl_src)
-                    for m_tok in new_toks:
-                        mid = (cur_off + len(m_tok) * 0.5) / tot_new_chars
-                        d_idx = min(src_len - 1, max(0, int(mid * src_len)))
-                        _, d_rpr, d_pidx = non_nl_src[d_idx]
-                        for ch in m_tok:
-                            out_chars.append((ch, d_rpr, d_pidx, True))
-                        cur_off += len(m_tok)
-        elif tag == "insert":
-            c_pos = p_spans[i1][0] if i1 < len(p_spans) else len(pending_chars)
-            ins_str = "".join(m_toks[j1:j2])
+    def _diff_scoped_block(p_c1: int, p_c2: int, m_c1: int, m_c2: int, blk_state: str, op_kind: str) -> List[Tuple[str, Optional[ET.Element], int, bool]]:
+        p_sub = pending_text[p_c1:p_c2]
+        m_sub = latest_text[m_c1:m_c2]
+        p_sub_chars = pending_chars[p_c1:p_c2]
+
+        if p_sub == m_sub:
+            return [(ch, rpr_el, pidx, False) for ch, rpr_el, pidx in p_sub_chars]
+
+        if not p_sub_chars:
+            # Brand-new sentence inserted (`op_kind == "ins"`)
             donor_rpr, donor_pidx = _choose_insert_rpr_and_pidx(
-                pending_text, pending_chars, c_pos, ins_str, fallback_rpr
+                pending_text, pending_chars, p_c1, m_sub, fallback_rpr
             )
-            for ch in ins_str:
-                out_chars.append((ch, donor_rpr, donor_pidx, True))
+            return [(ch, donor_rpr, donor_pidx, True) for ch in m_sub]
+
+        if not m_sub:
+            return []
+
+        p_toks_sub, p_spans_sub = _tokenize_with_spans(p_sub, is_chinese=is_chinese)
+        m_toks_sub, _ = _tokenize_with_spans(m_sub, is_chinese=is_chinese)
+        sm_sub = difflib.SequenceMatcher(None, p_toks_sub, m_toks_sub, autojunk=False)
+        sub_opcodes = sm_sub.get_opcodes()
+        blk_out: List[Tuple[str, Optional[ET.Element], int, bool]] = []
+
+        # Detect mid-sentence unshaded<->shaded transition proximity for mixed blocks
+        if blk_state == "mixed":
+            tok_is_shd = [
+                any(_get_shd_fill(p_sub_chars[k][1]) is not None for k in range(ts, te) if not p_sub_chars[k][0].isspace())
+                if any(not p_sub_chars[k][0].isspace() for k in range(ts, te))
+                else None
+                for ts, te in p_spans_sub
+            ]
+            # Check transitions between True and False (ignoring None whitespace tokens)
+            non_ws_tok_states = [(idx_t, v) for idx_t, v in enumerate(tok_is_shd) if v is not None]
+            bound_tok_indices = set()
+            for idx_k in range(len(non_ws_tok_states) - 1):
+                if non_ws_tok_states[idx_k][1] != non_ws_tok_states[idx_k + 1][1]:
+                    bound_tok_indices.add(non_ws_tok_states[idx_k][0])
+                    bound_tok_indices.add(non_ws_tok_states[idx_k + 1][0])
+            near_mixed_edit = any(
+                tag != "equal" and any(i1 - 1 <= bt <= i2 + 1 for bt in bound_tok_indices)
+                for tag, i1, i2, j1, j2 in sub_opcodes
+            )
+            if op_kind in ("merge", "split") or near_mixed_edit:
+                kind_lbl = "合句/拆句跨底纹分界" if op_kind in ("merge", "split") else "句中底纹边界处存在修改"
+                cell_boundary_warnings.append(f"{kind_lbl}（「{m_sub.strip()[:60]}...」）")
+
+        for tag, i1, i2, j1, j2 in sub_opcodes:
+            if tag == "equal":
+                if i1 < i2:
+                    c_s = p_spans_sub[i1][0]
+                    c_e = p_spans_sub[i2 - 1][1]
+                    for ch, rpr_el, pidx in p_sub_chars[c_s:c_e]:
+                        blk_out.append((ch, rpr_el, pidx, False))
+            elif tag == "delete":
+                continue
+            elif tag == "replace":
+                c_s = p_spans_sub[i1][0]
+                c_e = p_spans_sub[i2 - 1][1]
+                src_slice = p_sub_chars[c_s:c_e]
+                non_nl_src = [(ch, rpr_el, pidx) for ch, rpr_el, pidx in src_slice if ch != "\n"]
+                if not non_nl_src:
+                    donor_rpr, donor_pidx = _choose_insert_rpr_and_pidx(
+                        pending_text, pending_chars, p_c1 + c_s, "".join(m_toks_sub[j1:j2]), fallback_rpr
+                    )
+                    for m_tok in m_toks_sub[j1:j2]:
+                        for ch in m_tok:
+                            blk_out.append((ch, donor_rpr, donor_pidx, True))
+                else:
+                    first_key = _rpr_key(non_nl_src[0][1])
+                    uniform = all(_rpr_key(rpr_el) == first_key for _, rpr_el, _ in non_nl_src[1:])
+                    if uniform:
+                        u_rpr, u_pidx = non_nl_src[0][1], non_nl_src[0][2]
+                        for m_tok in m_toks_sub[j1:j2]:
+                            for ch in m_tok:
+                                blk_out.append((ch, u_rpr, u_pidx, True))
+                    else:
+                        new_toks = m_toks_sub[j1:j2]
+                        tot_new_chars = max(1, sum(len(t) for t in new_toks))
+                        cur_off = 0
+                        src_len = len(non_nl_src)
+                        for m_tok in new_toks:
+                            mid = (cur_off + len(m_tok) * 0.5) / tot_new_chars
+                            d_idx = min(src_len - 1, max(0, int(mid * src_len)))
+                            _, d_rpr, d_pidx = non_nl_src[d_idx]
+                            for ch in m_tok:
+                                blk_out.append((ch, d_rpr, d_pidx, True))
+                            cur_off += len(m_tok)
+            elif tag == "insert":
+                c_pos = p_spans_sub[i1][0] if i1 < len(p_spans_sub) else len(p_sub_chars)
+                ins_str = "".join(m_toks_sub[j1:j2])
+                donor_rpr, donor_pidx = _choose_insert_rpr_and_pidx(
+                    pending_text, pending_chars, p_c1 + c_pos, ins_str, fallback_rpr
+                )
+                for ch in ins_str:
+                    blk_out.append((ch, donor_rpr, donor_pidx, True))
+
+        # Enforce zero shading bleed for uniformly unshaded or uniformly shaded sentences
+        if blk_state == "unshaded":
+            blk_out = [
+                (ch_b, _strip_shd_from_rpr_copy(rpr_b), pidx_b, fe_b)
+                for ch_b, rpr_b, pidx_b, fe_b in blk_out
+            ]
+        elif blk_state == "shaded":
+            # Keep trailing inter-sentence horizontal whitespace matching original trailing whitespace shading,
+            # while ensuring all non-whitespace chars inside this uniformly shaded block stay shaded.
+            trail_ws_start = len(blk_out)
+            while trail_ws_start > 0 and blk_out[trail_ws_start - 1][0] in (" ", "\t"):
+                trail_ws_start -= 1
+            orig_trail_is_unshaded = bool(p_sub_chars) and p_sub_chars[-1][0] in (" ", "\t") and _get_shd_fill(p_sub_chars[-1][1]) is None
+            first_shd_rpr = next((rpr_s for ch_s, rpr_s, _ in p_sub_chars if not ch_s.isspace() and _get_shd_fill(rpr_s) is not None), None)
+            first_shd_el = first_shd_rpr.find("w:shd", NS) if first_shd_rpr is not None else None
+            patched_blk: List[Tuple[str, Optional[ET.Element], int, bool]] = []
+            for idx_k, (ch_b, rpr_b, pidx_b, fe_b) in enumerate(blk_out):
+                if idx_k >= trail_ws_start and orig_trail_is_unshaded:
+                    patched_blk.append((ch_b, _strip_shd_from_rpr_copy(rpr_b), pidx_b, fe_b))
+                elif idx_k < trail_ws_start and not ch_b.isspace() and ch_b != "\n" and _get_shd_fill(rpr_b) is None and first_shd_el is not None:
+                    nr = copy.deepcopy(rpr_b) if rpr_b is not None else ET.Element(f"{W}rPr")
+                    docx_xml_utils.insert_rpr_child_ordered(nr, copy.deepcopy(first_shd_el))
+                    patched_blk.append((ch_b, nr, pidx_b, fe_b))
+                else:
+                    patched_blk.append((ch_b, rpr_b, pidx_b, fe_b))
+            blk_out = patched_blk
+
+        return blk_out
+
+    n_blk = len(blk_meta)
+    for idx_b, bm in enumerate(blk_meta):
+        op_kind = bm["op"]
+        if op_kind == "ins":
+            prev_st = blk_meta[idx_b - 1]["state"] if idx_b > 0 else "empty"
+            next_st = blk_meta[idx_b + 1]["state"] if idx_b + 1 < n_blk else "empty"
+            if {prev_st, next_st} == {"unshaded", "shaded"} or "mixed" in (prev_st, next_st):
+                snip = latest_text[bm["m_c1"] : bm["m_c2"]].strip()[:60]
+                if snip:
+                    cell_boundary_warnings.append(f"底纹边界处新增整句（「{snip}...」)")
+        elif idx_b + 1 < n_blk:
+            nxt_bm = blk_meta[idx_b + 1]
+            if {bm["state"], nxt_bm["state"]} == {"unshaded", "shaded"}:
+                if bm["has_diff"] and nxt_bm["has_diff"] and (bm["sim"] < 0.45 or nxt_bm["sim"] < 0.45):
+                    snip = latest_text[bm["m_c1"] : min(len(latest_text), nxt_bm["m_c2"])].strip()[:70]
+                    cell_boundary_warnings.append(f"底纹边界前后两句均大幅改写（「{snip}...」)")
+
+        out_chars.extend(
+            _diff_scoped_block(bm["p_c1"], bm["p_c2"], bm["m_c1"], bm["m_c2"], bm["state"], op_kind)
+        )
 
     # Zero white-hole continuity pass: ensure no edit-induced whitespace/punctuation inside a shaded block
     # accidentally drops `w:shd` when both neighbors share the exact same non-None `w:shd` fill!
@@ -871,6 +1008,16 @@ def _surgical_update_cell_text(
     if comment_anchors and working_comments_root is not None:
         docx_xml_utils.reanchor_comments_to_cell(tc, comment_anchors, working_comments_root, id_allocator)
 
+    if cell_boundary_warnings:
+        dedup_bw = list(dict.fromkeys(cell_boundary_warnings))
+        if boundary_warnings_out is not None:
+            boundary_warnings_out.extend(dedup_bw)
+        if working_comments_root is not None and id_allocator is not None:
+            msg = "【底纹边界需人工核对】\n" + "\n".join(f"• {w}" for w in dedup_bw) + "\n请人工确认底纹起止范围与改点归属。"
+            docx_xml_utils.append_comment_to_cell(
+                tc, msg, working_comments_root, id_allocator, author="整理组核对", initials="边界"
+            )
+
     return True
 
 
@@ -928,6 +1075,7 @@ def sync_pending_with_latest_master(
     matched_rows = 0
     updated_rows = 0
     unmatched_rows = 0
+    boundary_warning_rows = 0
     cur_title = ""
 
     for ch in body:
@@ -958,12 +1106,21 @@ def sync_pending_with_latest_master(
                     continue
 
                 matched_rows += 1
+                row_bwarns: List[str] = []
                 upd_c0 = _surgical_update_cell_text(
-                    tcs[0], m_row["cn_text"], is_chinese=True, working_comments_root=working_comments, id_allocator=id_allocator
+                    tcs[0], m_row["cn_text"], is_chinese=True, working_comments_root=working_comments, id_allocator=id_allocator,
+                    boundary_warnings_out=row_bwarns,
                 )
                 upd_c1 = _surgical_update_cell_text(
-                    tcs[1], m_row["en_text"], is_chinese=False, working_comments_root=working_comments, id_allocator=id_allocator
+                    tcs[1], m_row["en_text"], is_chinese=False, working_comments_root=working_comments, id_allocator=id_allocator,
+                    boundary_warnings_out=row_bwarns,
                 )
+                if row_bwarns:
+                    boundary_warning_rows += 1
+                    if log_fn:
+                        log_fn(
+                            f"  ⚠️ [底纹边界提醒] [{cur_title or '无标题'}] 第 {r_i + 1} 行已添加 Word 批注：{'；'.join(row_bwarns[:2])}"
+                        )
                 if rev_c0 or rev_c1 or upd_c0 or upd_c1:
                     updated_rows += 1
 
@@ -975,9 +1132,10 @@ def sync_pending_with_latest_master(
     docx_xml_utils.save_docx_xml(pend_p, out_path, root, ns_pairs, comments_root=final_comments)
 
     if log_fn:
+        bw_note = f"，底纹边界批注提醒 {boundary_warning_rows} 段" if boundary_warning_rows else ""
         log_fn(
             f"✅ 最新底稿核对更新完成：匹配 {matched_rows} 段，更新内容 {updated_rows} 段，"
-            f"未匹配 {unmatched_rows} 段 -> 已保存：{out_path.name}"
+            f"未匹配 {unmatched_rows} 段{bw_note} -> 已保存：{out_path.name}"
         )
 
     return {
@@ -985,4 +1143,5 @@ def sync_pending_with_latest_master(
         "matched_rows": matched_rows,
         "updated_rows": updated_rows,
         "unmatched_rows": unmatched_rows,
+        "boundary_warning_rows": boundary_warning_rows,
     }

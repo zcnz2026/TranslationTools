@@ -1406,6 +1406,53 @@ def reanchor_comments_to_cell(
     return len(resolved)
 
 
+def append_comment_to_cell(
+    tc: ET.Element,
+    comment_text: str,
+    comments_root: ET.Element,
+    id_allocator: MarkupIdAllocator,
+    author: str = "整理组核对",
+    initials: str = "CHK",
+) -> None:
+    """
+    Append a native Word `<w:comment>` spanning the first `<w:p>` of `tc` without disturbing
+    existing text runs, revisions, or previously anchored comments.
+    """
+    if tc is None or comments_root is None or id_allocator is None or not (comment_text or "").strip():
+        return
+    p = tc.find("w:p", NS)
+    if p is None:
+        p = ET.SubElement(tc, f"{W}p")
+
+    cid = str(id_allocator.next_id())
+    date_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    clean_msg = strip_illegal_xml_chars(comment_text)
+
+    c_el = ET.SubElement(
+        comments_root,
+        f"{W}comment",
+        {
+            f"{W}id": cid,
+            f"{W}author": author,
+            f"{W}date": date_iso,
+            f"{W}initials": initials,
+        },
+    )
+    for ln in clean_msg.splitlines() or [clean_msg]:
+        cp = ET.SubElement(c_el, f"{W}p")
+        cr = ET.SubElement(cp, f"{W}r")
+        ct = ET.SubElement(cr, f"{W}t")
+        ct.text = ln
+        if ln and (ln[0].isspace() or ln[-1].isspace() or "  " in ln):
+            ct.set(XML_SPACE, "preserve")
+
+    pPr = p.find("w:pPr", NS)
+    ins_pos = 1 if (pPr is not None and len(p) > 0 and p[0] is pPr) else 0
+    p.insert(ins_pos, ET.Element(f"{W}commentRangeStart", {f"{W}id": cid}))
+    p.append(ET.Element(f"{W}commentRangeEnd", {f"{W}id": cid}))
+    p.append(_make_comment_ref_run(cid))
+
+
 def _remap_and_repair_cell_comments(
     paras: list,
     src_cmap: dict,
@@ -3892,36 +3939,287 @@ def extract_ops_inline_styles(
     return out
 
 
-def split_into_bg_regions_with_offsets(src_text: str, inp_text: str, inp_char_fills: list):
+_SPAN_SENT_ABBREVS = frozenset({
+    "mr", "mrs", "ms", "dr", "prof", "rev", "sr", "jr", "st", "vs", "etc",
+    "vol", "vols", "no", "nos", "ch", "chap", "fig", "figs", "pt", "pts",
+    "p", "pp", "cf", "al", "approx", "e.g", "i.e",
+})
+_SPAN_CLOSING_CHARS = frozenset('”’"\'」』】）)]')
+
+
+def split_text_into_sentence_spans(text: str, is_chinese: bool = False) -> list:
     """
-    Align old library text (`src_text`) with new input text (`inp_text`)
-    and return `[(fill_hex_or_None, s_c1, s_c2, t_c1, t_c2), ...]`.
-    Supports both space-delimited English and non-space CJK text.
+    Partition `text` into contiguous half-open `[start, end)` spans covering `[0, len(text))`
+    losslessly along paragraph breaks (`\\n`) and true sentence-ending punctuation.
+    Each sentence span retains its trailing horizontal whitespace (`[ \\t]*`), while each `\\n`
+    forms its own 1-char separator span so paragraph boundaries never merge across edits.
     """
-    if re.search(r"[\u3400-\u4dbf\u4e00-\u9fff]", inp_text) or re.search(r"[\u3400-\u4dbf\u4e00-\u9fff]", src_text):
+    n = len(text)
+    if n == 0:
+        return []
+
+    spans = []
+    start = 0
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch == "\n":
+            if i > start:
+                spans.append((start, i))
+            spans.append((i, i + 1))
+            start = i + 1
+            i += 1
+            continue
+
+        is_cjk_punct = ch in ("。", "！", "？")
+        is_ascii_punct = ch in (".", "!", "?")
+        if not (is_cjk_punct or is_ascii_punct):
+            i += 1
+            continue
+
+        if ch == ".":
+            # Decimal numbers (e.g. `1.5`, `3.14`)
+            if i > 0 and i + 1 < n and text[i - 1].isdigit() and text[i + 1].isdigit():
+                i += 1
+                continue
+
+        # Consume consecutive sentence punctuation (e.g. `...`, `?!`, `？！`)
+        j = i + 1
+        while j < n and text[j] in (".", "!", "?", "。", "！", "？"):
+            j += 1
+        punct_len = j - i
+
+        if ch == "." and punct_len == 1:
+            # Extract preceding word / abbreviation (including `i.e.` / `e.g.`)
+            k = i - 1
+            while k >= start and (text[k].isalpha() or text[k] == "."):
+                k -= 1
+            prev_word = text[k + 1 : i].lower()
+            if prev_word in _SPAN_SENT_ABBREVS:
+                i = j
+                continue
+
+        # Consume immediately adjacent closing quotes/brackets
+        while j < n and text[j] in _SPAN_CLOSING_CHARS:
+            j += 1
+
+        # Require whitespace/newline/EOF after ASCII sentence punctuation (or closing quote)
+        # so domain names or mid-token dots never split erroneously.
+        if is_ascii_punct and j < n and text[j] not in (" ", "\t", "\n"):
+            if not is_chinese:
+                i = j
+                continue
+
+        # Look ahead past horizontal spaces; if ASCII sentence is immediately continued by lowercase
+        # (e.g. `“Why?” he asked.` or `...and more`), keep in the same sentence.
+        ws_end = j
+        while ws_end < n and text[ws_end] in (" ", "\t"):
+            ws_end += 1
+        if is_ascii_punct and ws_end < n and text[ws_end].islower():
+            i = j
+            continue
+
+        spans.append((start, ws_end))
+        start = ws_end
+        i = ws_end
+
+    if start < n:
+        spans.append((start, n))
+    return spans
+
+
+_ALIGN_WORD_RE = re.compile(r"[A-Za-z0-9]+(?:[’'][A-Za-z0-9]+)*(?:\([A-Za-z]+\))?|[\u3400-\u4dbf\u4e00-\u9fff]")
+
+
+def _sentence_span_similarity(s_old: str, s_new: str, is_chinese: bool = False) -> float:
+    """Compute normalized `[0.0, 1.05]` similarity between two sentence spans (`-1.0` for `\\n` mismatch)."""
+    if (s_old == "\n") != (s_new == "\n"):
+        return -1.0
+    if s_old == "\n" and s_new == "\n":
+        return 1.25
+
+    a = re.sub(r"\s+", " ", s_old).strip()
+    b = re.sub(r"\s+", " ", s_new).strip()
+    if not a and not b:
+        return 1.0
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.05
+
+    al = a.lower()
+    bl = b.lower()
+    if al == bl:
+        return 1.02
+
+    if is_chinese or re.search(r"[\u3400-\u4dbf\u4e00-\u9fff]", al + bl):
+        ca = re.findall(r"[\u3400-\u4dbf\u4e00-\u9fffA-Za-z0-9]", al)
+        cb = re.findall(r"[\u3400-\u4dbf\u4e00-\u9fffA-Za-z0-9]", bl)
+        if ca and cb:
+            seq_r = difflib.SequenceMatcher(None, ca, cb, autojunk=False).ratio()
+            sa, sb = set(ca), set(cb)
+            jacc = len(sa & sb) / max(1, len(sa | sb))
+            return 0.65 * seq_r + 0.35 * jacc
+        return difflib.SequenceMatcher(None, al, bl, autojunk=False).ratio()
+
+    wa = _ALIGN_WORD_RE.findall(al)
+    wb = _ALIGN_WORD_RE.findall(bl)
+    if wa and wb:
+        tok_r = difflib.SequenceMatcher(None, wa, wb, autojunk=False).ratio()
+        sa, sb = set(wa), set(wb)
+        jacc = len(sa & sb) / max(1, len(sa | sb))
+        return 0.55 * tok_r + 0.45 * jacc
+    return difflib.SequenceMatcher(None, al, bl, autojunk=False).ratio()
+
+
+def align_sentence_spans_dp(
+    old_text: str,
+    old_spans: list,
+    new_text: str,
+    new_spans: list,
+    is_chinese: bool = False,
+) -> list:
+    """
+    Monotonically align sentence spans between `old_text` and `new_text` using dynamic programming
+    supporting `1-to-1` (`match`), `2-to-1` (`merge`), `1-to-2` (`split`), `1-to-0` (`del`),
+    and `0-to-1` (`ins`) operations.
+
+    Returns ordered list of `(op_kind, old_c1, old_c2, new_c1, new_c2, sim_score)` covering
+    `[0, len(old_text))` and `[0, len(new_text))` cleanly without gaps or overlaps.
+    """
+    M = len(old_spans)
+    N = len(new_spans)
+    if M == 0 and N == 0:
+        return []
+    if M == 0:
+        return [("ins", 0, 0, 0, len(new_text), 0.0)]
+    if N == 0:
+        return [("del", 0, len(old_text), 0, 0, 0.0)]
+
+    o_strs = [old_text[s:e] for s, e in old_spans]
+    n_strs = [new_text[s:e] for s, e in new_spans]
+
+    # Fast banded DP when paragraph is huge; full exact DP for typical lengths
+    band = max(M, N) + 2 if (M <= 65 and N <= 65) else max(22, abs(M - N) + 16)
+    ratio_mn = M / max(1, N)
+
+    def _in_band(ii: int, jj: int) -> bool:
+        return abs(ii - round(jj * ratio_mn)) <= band
+
+    sim_cache = {}
+
+    def _get_sim(i: int, j: int) -> float:
+        key = (i, j)
+        if key not in sim_cache:
+            sim_cache[key] = _sentence_span_similarity(o_strs[i], n_strs[j], is_chinese=is_chinese)
+        return sim_cache[key]
+
+    NEG_INF = -1e12
+    dp = {(0, 0): 0.0}
+    back = {}
+
+    for i in range(M + 1):
+        for j in range(N + 1):
+            cur = dp.get((i, j), NEG_INF)
+            if cur <= NEG_INF * 0.5:
+                continue
+
+            # 1-to-0 delete
+            if i < M and _in_band(i + 1, j):
+                pen = -0.12 if o_strs[i] == "\n" else -0.18
+                nxt_s = cur + pen
+                if nxt_s > dp.get((i + 1, j), NEG_INF):
+                    dp[(i + 1, j)] = nxt_s
+                    back[(i + 1, j)] = ("del", i, j, 0.0)
+
+            # 0-to-1 insert
+            if j < N and _in_band(i, j + 1):
+                pen = -0.12 if n_strs[j] == "\n" else -0.18
+                nxt_s = cur + pen
+                if nxt_s > dp.get((i, j + 1), NEG_INF):
+                    dp[(i, j + 1)] = nxt_s
+                    back[(i, j + 1)] = ("ins", i, j, 0.0)
+
+            # 1-to-1 match
+            if i < M and j < N and _in_band(i + 1, j + 1):
+                sc = _get_sim(i, j)
+                if (o_strs[i] == "\n") != (n_strs[j] == "\n"):
+                    eff = -0.90
+                elif sc < 0.20:
+                    eff = sc - 0.14
+                else:
+                    eff = sc
+                nxt_s = cur + eff
+                if nxt_s > dp.get((i + 1, j + 1), NEG_INF):
+                    dp[(i + 1, j + 1)] = nxt_s
+                    back[(i + 1, j + 1)] = ("match", i, j, max(0.0, sc))
+
+            # 2-to-1 merge
+            if i + 1 < M and j < N and _in_band(i + 2, j + 1):
+                if o_strs[i] != "\n" and o_strs[i + 1] != "\n" and n_strs[j] != "\n":
+                    sc_m = _sentence_span_similarity(o_strs[i] + " " + o_strs[i + 1], n_strs[j], is_chinese=is_chinese)
+                    if sc_m >= 0.45 and sc_m > max(_get_sim(i, j), _get_sim(i + 1, j)) + 0.06:
+                        nxt_s = cur + (sc_m * 1.15 - 0.12)
+                        if nxt_s > dp.get((i + 2, j + 1), NEG_INF):
+                            dp[(i + 2, j + 1)] = nxt_s
+                            back[(i + 2, j + 1)] = ("merge", i, j, sc_m)
+
+            # 1-to-2 split
+            if i < M and j + 1 < N and _in_band(i + 1, j + 2):
+                if o_strs[i] != "\n" and n_strs[j] != "\n" and n_strs[j + 1] != "\n":
+                    sc_sp = _sentence_span_similarity(o_strs[i], n_strs[j] + " " + n_strs[j + 1], is_chinese=is_chinese)
+                    if sc_sp >= 0.45 and sc_sp > max(_get_sim(i, j), _get_sim(i, j + 1)) + 0.06:
+                        nxt_s = cur + (sc_sp * 1.15 - 0.12)
+                        if nxt_s > dp.get((i + 1, j + 2), NEG_INF):
+                            dp[(i + 1, j + 2)] = nxt_s
+                            back[(i + 1, j + 2)] = ("split", i, j, sc_sp)
+
+    # Reconstruct path backwards
+    ops_rev = []
+    ci, cj = M, N
+    if (ci, cj) not in back:
+        return [("match", 0, len(old_text), 0, len(new_text), 0.5)]
+
+    while ci > 0 or cj > 0:
+        kind, pi, pj, sim_sc = back[(ci, cj)]
+        oc1 = old_spans[pi][0] if pi < ci else (old_spans[pi - 1][1] if pi > 0 else 0)
+        oc2 = old_spans[ci - 1][1] if pi < ci else oc1
+        nc1 = new_spans[pj][0] if pj < cj else (new_spans[pj - 1][1] if pj > 0 else 0)
+        nc2 = new_spans[cj - 1][1] if pj < cj else nc1
+        ops_rev.append((kind, oc1, oc2, nc1, nc2, sim_sc))
+        ci, cj = pi, pj
+
+    ops_rev.reverse()
+    return ops_rev
+
+
+def _split_block_subruns_scoped(src_sub: str, inp_sub: str, inp_sub_fills: list, s_off: int, t_off: int) -> tuple:
+    """
+    Token-level fallback used ONLY inside a single sentence (or merged block) when that block
+    itself contains a mid-sentence shaded<->unshaded transition.
+    Returns `(regions_list, has_edit_near_boundary)`.
+    """
+    if re.search(r"[\u3400-\u4dbf\u4e00-\u9fff]", inp_sub) or re.search(r"[\u3400-\u4dbf\u4e00-\u9fff]", src_sub):
         tok_pat = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]|[A-Za-z0-9]+|[^\s\u3400-\u4dbf\u4e00-\u9fff]")
     else:
         tok_pat = re.compile(r"\S+")
-    inp_matches = list(tok_pat.finditer(inp_text))
-    src_matches = list(tok_pat.finditer(src_text))
-    inp_words = [m.group() for m in inp_matches]
-    src_words = [m.group() for m in src_matches]
-    inp_w_fills = [inp_char_fills[m.start()] for m in inp_matches]
+    inp_m = list(tok_pat.finditer(inp_sub))
+    src_m = list(tok_pat.finditer(src_sub))
+    if not inp_m:
+        return [(None, s_off, s_off + len(src_sub), t_off, t_off + len(inp_sub))], False
 
-    if not inp_w_fills or all(f is None for f in inp_w_fills):
-        return [(None, 0, len(src_text), 0, len(inp_text))]
-    if all(f is not None for f in inp_w_fills):
-        dom_fill = next(f for f in inp_w_fills if f is not None)
-        return [(dom_fill, 0, len(src_text), 0, len(inp_text))]
+    inp_w = [m.group() for m in inp_m]
+    src_w = [m.group() for m in src_m]
+    inp_f = [inp_sub_fills[m.start()] for m in inp_m]
 
-    sm = difflib.SequenceMatcher(None, src_words, inp_words, autojunk=False)
+    sm = difflib.SequenceMatcher(None, src_w, inp_w, autojunk=False)
     opcodes = sm.get_opcodes()
 
-    def map_j_to_i(j: int) -> int:
+    def _map_j(j: int) -> int:
         if j <= 0:
             return 0
-        if j >= len(inp_words):
-            return len(src_words)
+        if j >= len(inp_w):
+            return len(src_w)
         for tag, i1, i2, j1, j2 in opcodes:
             if j1 <= j <= j2:
                 if tag == "equal":
@@ -3930,40 +4228,175 @@ def split_into_bg_regions_with_offsets(src_text: str, inp_text: str, inp_char_fi
                     return i1
                 if j == j2:
                     return i2
-
-                def _ends_sent(w: str) -> bool:
-                    s = w.rstrip("”’\"')")
-                    return bool(s) and s[-1] in ".?!"
-
-                inp_sent_ends = sum(1 for w in inp_words[j1:j] if _ends_sent(w))
-                src_end_positions = [idx_s + 1 for idx_s in range(i1, i2) if _ends_sent(src_words[idx_s])]
-                if inp_sent_ends > 0 and len(src_end_positions) >= inp_sent_ends:
-                    return src_end_positions[inp_sent_ends - 1]
-                if inp_sent_ends == 0 and src_end_positions and _ends_sent(inp_words[j - 1]):
-                    return src_end_positions[0]
                 ratio = (j - j1) / max(1, (j2 - j1))
                 return i1 + round(ratio * (i2 - i1))
-        return len(src_words)
+        return len(src_w)
 
     runs = []
-    cur_f = inp_w_fills[0]
-    start_j = 0
-    for j in range(1, len(inp_w_fills)):
-        if (inp_w_fills[j] is not None) != (cur_f is not None):
-            runs.append((cur_f, start_j, j))
-            cur_f = inp_w_fills[j]
-            start_j = j
-    runs.append((cur_f, start_j, len(inp_w_fills)))
+    cur_f = inp_f[0]
+    st_j = 0
+    for j in range(1, len(inp_f)):
+        if (inp_f[j] is not None) != (cur_f is not None):
+            runs.append((cur_f, st_j, j))
+            cur_f = inp_f[j]
+            st_j = j
+    runs.append((cur_f, st_j, len(inp_f)))
+
+    # Check if any diff opcode is adjacent to a shading transition index `j_bound`
+    near_edit = False
+    for r_idx_b in range(1, len(runs)):
+        j_bound = runs[r_idx_b][1]
+        for tag, i1, i2, j1, j2 in opcodes:
+            if tag != "equal" and j1 <= j_bound + 1 and j2 >= j_bound - 1:
+                near_edit = True
+                break
 
     out = []
-    for idx, (fill_val, j1, j2) in enumerate(runs):
-        i1 = map_j_to_i(j1)
-        i2 = map_j_to_i(j2)
-        s_c1 = 0 if idx == 0 else (src_matches[i1].start() if i1 < len(src_matches) else len(src_text))
-        s_c2 = len(src_text) if idx == len(runs) - 1 else (src_matches[i2].start() if i2 < len(src_matches) else len(src_text))
-        t_c1 = 0 if idx == 0 else (inp_matches[j1].start() if j1 < len(inp_matches) else len(inp_text))
-        t_c2 = len(inp_text) if idx == len(runs) - 1 else (inp_matches[j2].start() if j2 < len(inp_matches) else len(inp_text))
-        out.append((fill_val, s_c1, s_c2, t_c1, t_c2))
+    for idx, (fv, j1, j2) in enumerate(runs):
+        i1 = _map_j(j1)
+        i2 = _map_j(j2)
+        s1 = s_off + (0 if idx == 0 else (src_m[i1].start() if i1 < len(src_m) else len(src_sub)))
+        s2 = s_off + (len(src_sub) if idx == len(runs) - 1 else (src_m[i2].start() if i2 < len(src_m) else len(src_sub)))
+        t1 = t_off + (0 if idx == 0 else (inp_m[j1].start() if j1 < len(inp_m) else len(inp_sub)))
+        t2 = t_off + (len(inp_sub) if idx == len(runs) - 1 else (inp_m[j2].start() if j2 < len(inp_m) else len(inp_sub)))
+        out.append((fv, s1, s2, t1, t2))
+    return out, near_edit
+
+
+def split_into_bg_regions_with_offsets(
+    src_text: str,
+    inp_text: str,
+    inp_char_fills: list,
+    return_boundary_warnings: bool = False,
+):
+    """
+    Align old library text (`src_text`) with new input text (`inp_text`) using sentence-level
+    dynamic programming so shaded<->unshaded boundaries NEVER bleed edits across neighboring sentences,
+    and return `[(fill_hex_or_None, s_c1, s_c2, t_c1, t_c2), ...]`.
+    When `return_boundary_warnings=True`, returns `(regions, boundary_warnings_list)`.
+    """
+    is_cjk = bool(re.search(r"[\u3400-\u4dbf\u4e00-\u9fff]", inp_text) or re.search(r"[\u3400-\u4dbf\u4e00-\u9fff]", src_text))
+    if is_cjk:
+        tok_pat = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]|[A-Za-z0-9]+|[^\s\u3400-\u4dbf\u4e00-\u9fff]")
+    else:
+        tok_pat = re.compile(r"\S+")
+    inp_matches = list(tok_pat.finditer(inp_text))
+    inp_w_fills = [inp_char_fills[m.start()] for m in inp_matches]
+
+    if not inp_w_fills or all(f is None for f in inp_w_fills):
+        res = [(None, 0, len(src_text), 0, len(inp_text))]
+        return (res, []) if return_boundary_warnings else res
+    if all(f is not None for f in inp_w_fills):
+        dom_fill = next(f for f in inp_w_fills if f is not None)
+        res = [(dom_fill, 0, len(src_text), 0, len(inp_text))]
+        return (res, []) if return_boundary_warnings else res
+
+    src_sent_spans = split_text_into_sentence_spans(src_text, is_chinese=is_cjk)
+    inp_sent_spans = split_text_into_sentence_spans(inp_text, is_chinese=is_cjk)
+    aligned_blocks = align_sentence_spans_dp(src_text, src_sent_spans, inp_text, inp_sent_spans, is_chinese=is_cjk)
+
+    # First pass: classify each aligned block's shading state on non-whitespace characters
+    block_info = []
+    for op_kind, s1, s2, t1, t2, sim_sc in aligned_blocks:
+        non_ws_fills = [
+            inp_char_fills[idx_c]
+            for idx_c in range(t1, t2)
+            if not inp_text[idx_c].isspace()
+        ]
+        if not non_ws_fills:
+            st_kind = "empty"
+            dom_f = None
+        elif all(f is None for f in non_ws_fills):
+            st_kind = "unshaded"
+            dom_f = None
+        elif all(f is not None for f in non_ws_fills):
+            st_kind = "shaded"
+            dom_f = next(f for f in non_ws_fills if f is not None)
+        else:
+            st_kind = "mixed"
+            dom_f = next((f for f in non_ws_fills if f is not None), None)
+        has_diff = src_text[s1:s2].strip() != inp_text[t1:t2].strip()
+        block_info.append({
+            "op": op_kind,
+            "s1": s1,
+            "s2": s2,
+            "t1": t1,
+            "t2": t2,
+            "sim": sim_sc,
+            "state": st_kind,
+            "fill": dom_f,
+            "has_diff": has_diff,
+        })
+
+    # Resolve "empty" blocks (e.g. `\n` spans) to match surrounding shading state without inventing a split
+    for idx_b, bi in enumerate(block_info):
+        if bi["state"] == "empty":
+            prev_f = block_info[idx_b - 1]["fill"] if idx_b > 0 else None
+            next_f = block_info[idx_b + 1]["fill"] if idx_b + 1 < len(block_info) else None
+            bi["fill"] = prev_f if (prev_f is not None and next_f is not None) else None
+
+    boundary_warnings = []
+    raw_regions = []
+    n_blk = len(block_info)
+
+    for idx_b, bi in enumerate(block_info):
+        op_kind = bi["op"]
+        s1, s2, t1, t2 = bi["s1"], bi["s2"], bi["t1"], bi["t2"]
+        st_kind = bi["state"]
+        sim_sc = bi["sim"]
+
+        if st_kind == "mixed":
+            sub_regs, near_edit = _split_block_subruns_scoped(
+                src_text[s1:s2], inp_text[t1:t2], inp_char_fills[t1:t2], s1, t1
+            )
+            raw_regions.extend(sub_regs)
+            if bi["has_diff"] and (near_edit or op_kind in ("merge", "split")):
+                snip = inp_text[t1:t2].strip()[:80]
+                boundary_warnings.append(
+                    f"句中底纹边界处存在修改（或合句/拆句）：「{snip}...」，请核对标色起止位置。"
+                )
+        else:
+            raw_regions.append((bi["fill"], s1, s2, t1, t2))
+
+        # Check ambiguous transitions between adjacent blocks
+        if idx_b + 1 < n_blk:
+            nxt = block_info[idx_b + 1]
+            cur_shaded = (bi["fill"] is not None) if st_kind != "mixed" else None
+            nxt_shaded = (nxt["fill"] is not None) if nxt["state"] != "mixed" else None
+            if cur_shaded is not None and nxt_shaded is not None and cur_shaded != nxt_shaded:
+                if op_kind == "ins" or nxt["op"] == "ins":
+                    ins_blk = bi if op_kind == "ins" else nxt
+                    snip = inp_text[ins_blk["t1"] : ins_blk["t2"]].strip()[:70]
+                    if snip:
+                        boundary_warnings.append(
+                            f"底纹交界处存在新增整句「{snip}...」，请确认是否应纳入引用底纹范围。"
+                        )
+                elif (bi["has_diff"] and nxt["has_diff"]) and (
+                    sim_sc < 0.45 or nxt["sim"] < 0.45 or op_kind in ("merge", "split") or nxt["op"] in ("merge", "split")
+                ):
+                    snip = inp_text[bi["t1"] : min(len(inp_text), nxt["t2"])].strip()[:80]
+                    boundary_warnings.append(
+                        f"底纹分界处前后两句均发生大幅改写或句界变动：「{snip}...」，请人工核对边界归属。"
+                    )
+
+    # Coalesce adjacent tuples sharing identical `(fill_val is not None)` status
+    out = []
+    for fv, s1, s2, t1, t2 in raw_regions:
+        if s1 == s2 and t1 == t2:
+            continue
+        if out and (out[-1][0] is not None) == (fv is not None) and out[-1][2] == s1 and out[-1][4] == t1:
+            prev_fv, ps1, _, pt1, _ = out[-1]
+            out[-1] = (prev_fv if prev_fv is not None else fv, ps1, s2, pt1, t2)
+        else:
+            out.append((fv, s1, s2, t1, t2))
+
+    if not out:
+        out = [(None, 0, len(src_text), 0, len(inp_text))]
+
+    if return_boundary_warnings:
+        # Deduplicate while preserving order
+        dedup_w = list(dict.fromkeys(boundary_warnings))
+        return out, dedup_w
     return out
 
 
