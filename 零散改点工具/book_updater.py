@@ -94,6 +94,35 @@ _FOOTNOTE_NOTE_PREFIX_RE = re.compile(
     r"^(?:Забележка|Note|Notes|Примечание|Примечания|Megjegyzés|Nota|Anmerkung|Remarque|Uwaga|Notă|注|註)\s*[:：]",
     re.IGNORECASE,
 )
+_FOOTNOTE_ITEM_PREFIX_RE = re.compile(
+    r"^(?:(?:[a-z\u0430-\u044f\u0451]|[1-9]\d?)\.\s+|[\(\[]\s*(?:[a-z\u0430-\u044f\u0451]|[1-9]\d?)\s*[\)\]]\s+)",
+    re.IGNORECASE,
+)
+
+
+def _is_footnote_explanation_para(txt: str) -> bool:
+    """Return True if `txt` begins with a footnote/note item prefix (e.g. `a. `, `а. `, `1. `, `[1] `, `Nota:`)."""
+    t = (txt or "").strip()
+    if not t:
+        return False
+    return bool(_FOOTNOTE_NOTE_PREFIX_RE.match(t) or _FOOTNOTE_ITEM_PREFIX_RE.match(t))
+
+
+def _is_citation_para(txt: str, jc: Optional[str], eff_sz: int) -> bool:
+    """
+    Identify right-aligned citation lines across languages (with or without parentheses/dashes,
+    e.g. `(Словото, Т.1 – ...)`, `A Palavra, vol. 1: ...`, `— The Word, Vol. 1`).
+    """
+    if jc not in ("right", "end") or eff_sz > 22:
+        return False
+    t = (txt or "").strip()
+    if len(t) < 4 or len(t) > 350:
+        return False
+    if re.fullmatch(r"[\d\s\-–—./·•]+", t):
+        return False
+    if _is_footnote_explanation_para(t):
+        return False
+    return True
 
 # Tokenization: word (with internal apostrophe/hyphen) | CJK single char | single punct/symbol, plus trailing spaces
 _TOKEN_SCAN_RE = re.compile(
@@ -997,7 +1026,7 @@ def smart_detect_book_update_inputs(dropped_paths: Sequence[Union[str, Path]]) -
     # 2. Classify candidate directories into `book_dir` vs `corpus_dir`
     book_dir_candidates: List[Tuple[int, Path]] = []
     for d in cand_dirs:
-        if any(k in d.name for k in ("软件更新", "人工更新", "更新后单语稿", "黄底审阅")):
+        if any(k in d.name for k in ("软件更新", "人工更新", "人工改后", "改后", "更新后单语稿", "黄底审阅")):
             continue
         direct_docxs = sorted(
             x for x in d.glob("*.docx")
@@ -1018,7 +1047,7 @@ def smart_detect_book_update_inputs(dropped_paths: Sequence[Union[str, Path]]) -
             if not result["corpus_dir"]:
                 result["corpus_dir"] = str(d)
         elif "book" in kinds:
-            b_score = 10 if any(k in d.name for k in ("单语稿", "旧稿", "待更新")) else 0
+            b_score = 10 if any(k in d.name for k in ("单语稿", "旧稿", "待更新", "改前")) else 0
             book_dir_candidates.append((b_score, d))
     if book_dir_candidates and not result["book_dir"]:
         book_dir_candidates.sort(key=lambda x: x[0], reverse=True)
@@ -1370,7 +1399,10 @@ def _extract_book_quotes(
         stripped = vis_txt.strip()
         jc, eff_sz, is_out_h = resolve_para(p_el)
         p_meta.append((i, p_el, stripped, jc, eff_sz, is_out_h))
-        if stripped and jc != "right" and eff_sz <= 21:
+        if stripped and jc not in ("right", "end") and (
+            (eff_sz <= 22 and _is_footnote_explanation_para(stripped))
+            or (eff_sz <= 18 and len(stripped) < 350)
+        ):
             footnote_notes_map[i] = stripped
 
     quote_paras: List[BookParagraphQuote] = []
@@ -1379,14 +1411,7 @@ def _extract_book_quotes(
     for idx, (i, _p_el, txt, jc, eff_sz, _is_out_h) in enumerate(p_meta):
         if not txt:
             continue
-        is_citation = (
-            jc == "right"
-            and eff_sz <= 22
-            and (
-                txt.startswith(("(", "（", "—", "——", "–", "-", "―"))
-                or txt.endswith((")", "）"))
-            )
-        )
+        is_citation = _is_citation_para(txt, jc, eff_sz)
         if not is_citation:
             continue
 
@@ -1399,13 +1424,13 @@ def _extract_book_quotes(
                 j -= 1
                 continue
             # Stop boundaries
-            if pjc in ("right", "center"):
+            if pjc in ("right", "end", "center"):
                 break
             if psz >= 26 or pout:
                 break
-            if psz <= 21:
+            if psz <= 22 and _is_footnote_explanation_para(ptxt):
                 break
-            if psz <= 22 and _FOOTNOTE_NOTE_PREFIX_RE.match(ptxt):
+            if psz <= 18 and len(ptxt) < 350:
                 break
             if _is_section_banner_text(ptxt):
                 break
@@ -2062,13 +2087,11 @@ def _locate_excerpt_slice_in_tokens(
     s0 = max(0, min(s0, len(para_tokens)))
     s1 = max(s0, min(s1, len(para_tokens)))
 
-    # 5. Guard against mid-sentence subject-borrowing false start (e.g. `B03 P546`: editor borrowed
-    # `"A becsületes ember"` from the tail of the preceding sentence `"…ez a becsületes ember egyik megnyilvánulása."`
-    # to replace `"Ezenkívül a"` in `"Ezenkívül a legfontosabb megnyilvánulás..."`)
+    # 5. Guard against mid-sentence or preceding-sentence subject-borrowing false start (e.g. `B03 P546`, `PT_03 P1328`)
     if (
         0 < s0 < s1
+        and not t_flags["starts_at_para_start"]
         and not t_flags["cut_after_colon"]
-        and para_tokens[s0 - 1].core not in (".", "!", "?", "。", "！", "？", ":", "：", ";", "；", "…", "\n", "„", "“", '"', "«")
     ):
         sl_sents = _split_tokens_into_sentences(para_tokens[s0:s1])
         b_sents_loc = _split_tokens_into_sentences(book_tokens)
@@ -2078,7 +2101,15 @@ def _locate_excerpt_slice_in_tokens(
             cs2_low = [t.low for t in para_tokens[s0 + sl_sents[1][0]:s0 + sl_sents[1][1]]]
             r_cs1 = difflib.SequenceMatcher(None, bs1_low, cs1_low, autojunk=False).ratio()
             r_cs2 = difflib.SequenceMatcher(None, bs1_low, cs2_low, autojunk=False).ratio()
-            if r_cs2 >= 0.52 and r_cs2 > r_cs1 + 0.12:
+            drop_first = (r_cs2 >= 0.52 and r_cs2 > r_cs1 + 0.12)
+            if not drop_first and len(b_sents_loc) >= 2 and len(sl_sents) >= 3:
+                bs2_low = [t.low for t in book_tokens[b_sents_loc[1][0]:b_sents_loc[1][1]]]
+                cs3_low = [t.low for t in para_tokens[s0 + sl_sents[2][0]:s0 + sl_sents[2][1]]]
+                r_b2_c2 = difflib.SequenceMatcher(None, bs2_low, cs2_low, autojunk=False).ratio()
+                r_b2_c3 = difflib.SequenceMatcher(None, bs2_low, cs3_low, autojunk=False).ratio()
+                if r_b2_c3 >= 0.80 and r_b2_c2 < 0.45 and r_cs1 < 0.50:
+                    drop_first = True
+            if drop_first:
                 s0 = s0 + sl_sents[1][0]
 
     return s0, s1
@@ -2741,30 +2772,61 @@ def _check_opening_connector_omission(
     return 1 <= deleted_words <= 4
 
 
-def _needs_closing_quote_preserved(book_clean: str, corp_slice: Sequence[MergeToken]) -> str:
+def _needs_closing_quote_preserved(book_clean: str, corp_slice: Sequence[MergeToken]) -> Tuple[str, bool]:
     """
-    If `book_clean` ended with a closing quotation mark (`”`, `»`, `"`) that balanced an opening quote
-    inside `book_clean` (`„`, `“`, `«`, `"`), while `corp_slice` cut off mid-quotation before the closing
-    quote at the end of a later unexcerpted sentence (`B05 P1222`), return that closing quote character!
+    If `book_clean` ended with a closing quotation mark (`”`, `»`, `"`) — either at the very end (`szeretetét.”`)
+    or immediately before terminal punctuation (`Criador”.` in Portuguese/British/French punctuation) —
+    balancing an opening quote inside `book_clean`, while `corp_slice` omitted that closing quote,
+    return `(closing_quote_char, before_terminal_punct)`. Otherwise return `("", False)`.
     """
     bs = (book_clean or "").rstrip()
     if not bs or not corp_slice:
-        return ""
-    last_ch = bs[-1]
-    if last_ch not in ('”', '»', '"', '”'):
-        return ""
-    if corp_slice[-1].core == last_ch or corp_slice[-1].core.endswith(last_ch):
-        return ""
-    # Check quote presence inside `bs[:-1]`
-    body = bs[:-1]
-    if last_ch == "”" and ("„" in body or "“" in body):
+        return "", False
+
+    q_ch = ""
+    before_punct = False
+    body = ""
+    tail_cores = [t.core for t in corp_slice[-2:]]
+
+    if bs[-1] in ('”', '»', '"'):
+        q_ch = bs[-1]
+        if corp_slice[-1].core == q_ch or corp_slice[-1].core.endswith(q_ch):
+            return "", False
+        body = bs[:-1]
+    elif len(bs) >= 2 and bs[-2] in ('”', '»', '"') and bs[-1] in (".", "!", "?", "。", "！", "？"):
+        q_ch = bs[-2]
+        before_punct = True
+        if q_ch in tail_cores or any(c.endswith(q_ch) for c in tail_cores):
+            return "", False
+        body = bs[:-2]
+    else:
+        return "", False
+
+    if q_ch == "”" and ("„" in body or "“" in body):
         if body.count("„") + body.count("“") > body.count("”"):
-            return last_ch
-    elif last_ch == "»" and "«" in body and body.count("«") > body.count("»"):
-        return last_ch
-    elif last_ch == '"' and (body.count('"') % 2 == 1):
-        return last_ch
-    return ""
+            return q_ch, before_punct
+    elif q_ch == "»" and "«" in body and body.count("«") > body.count("»"):
+        return q_ch, before_punct
+    elif q_ch == '"' and (body.count('"') % 2 == 1):
+        return q_ch, before_punct
+    return "", False
+
+
+def _s1_has_opening_divergence(
+    b_s1: Sequence[MergeToken],
+    c_s1: Sequence[MergeToken],
+    prefix_words: int = 4,
+) -> bool:
+    """
+    Return True if Sentence 1 diverges in its opening words (e.g. subject rewrite or connector adaptation),
+    and False if at least the first `prefix_words` word tokens match identically (meaning the edit is a genuine
+    mid/late-sentence retranslation such as `Ele opera... -> Deus opera...` rather than a subject adaptation).
+    """
+    bw = [t.low for t in b_s1 if any(ch.isalnum() for ch in t.core)]
+    cw = [t.low for t in c_s1 if any(ch.isalnum() for ch in t.core)]
+    if len(bw) >= prefix_words and len(cw) >= prefix_words and bw[:prefix_words] == cw[:prefix_words]:
+        return False
+    return True
 
 
 def _merge_token_sequences_clean(
@@ -2999,18 +3061,33 @@ def _direct_corpus_merge_segment(
     ):
         corp_slice[0].core = _apply_initial_case(corp_slice[0].core, "upper")
 
-    # 2. Preserve balancing closing quote at end of mid-paragraph excerpt (`B05 P1222` `szeretetét.”`)
-    closing_q = _needs_closing_quote_preserved(seg.clean_text, corp_slice)
+    # 2. Preserve balancing closing quote at end of mid-paragraph excerpt (`B05 P1222` `szeretetét.”`, `PT_05 P1222` `Criador”.`)
+    closing_q, before_punct = _needs_closing_quote_preserved(seg.clean_text, corp_slice)
     if closing_q:
-        corp_slice[-1].ws = ""
-        corp_slice.append(MergeToken(
-            core=closing_q,
-            ws="",
-            low=closing_q,
-            char_start=corp_slice[-1].char_end,
-            char_end=corp_slice[-1].char_end,
-            rpr=b_tokens[-1].rpr or base_rpr,
-        ))
+        if before_punct and len(corp_slice) >= 1 and corp_slice[-1].core in (".", "!", "?", "。", "！", "？"):
+            term_tok = corp_slice[-1]
+            if len(corp_slice) >= 2:
+                corp_slice[-2].ws = ""
+            term_tok.ws = ""
+            q_tok = MergeToken(
+                core=closing_q,
+                ws="",
+                low=closing_q,
+                char_start=term_tok.char_start,
+                char_end=term_tok.char_start,
+                rpr=b_tokens[-2].rpr if len(b_tokens) >= 2 and b_tokens[-2].rpr is not None else base_rpr,
+            )
+            corp_slice.insert(len(corp_slice) - 1, q_tok)
+        else:
+            corp_slice[-1].ws = ""
+            corp_slice.append(MergeToken(
+                core=closing_q,
+                ws="",
+                low=closing_q,
+                char_start=corp_slice[-1].char_end,
+                char_end=corp_slice[-1].char_end,
+                rpr=b_tokens[-1].rpr or base_rpr,
+            ))
     else:
         corp_slice[-1].ws = ""
 
@@ -3183,11 +3260,32 @@ def _direct_corpus_merge_segment(
         )
 
     # 5. Deterministic Rule B: Editorial Subject / Clause Adaptation on Sentence 1
+    if len(c_sents) > len(b_sents) and len(c_sents) >= 3 and len(b_sents) >= 2:
+        bs1_l = [t.low for t in b_s1]
+        cs1_l = [t.low for t in c_s1]
+        cs2_l = [t.low for t in corp_slice[c_sents[1][0]:c_sents[1][1]]]
+        r1 = difflib.SequenceMatcher(None, bs1_l, cs1_l, autojunk=False).ratio()
+        r2 = difflib.SequenceMatcher(None, bs1_l, cs2_l, autojunk=False).ratio()
+        align_shift = (r2 > r1 + 0.10 and r2 >= 0.45)
+        if not align_shift:
+            bs2_l = [t.low for t in b_tokens[b_sents[1][0]:b_sents[1][1]]]
+            cs3_l = [t.low for t in corp_slice[c_sents[2][0]:c_sents[2][1]]]
+            r_b2_c2 = difflib.SequenceMatcher(None, bs2_l, cs2_l, autojunk=False).ratio()
+            r_b2_c3 = difflib.SequenceMatcher(None, bs2_l, cs3_l, autojunk=False).ratio()
+            if r_b2_c3 >= 0.80 and r_b2_c2 < 0.45 and r1 < 0.50:
+                align_shift = True
+        if align_shift:
+            corp_slice = corp_slice[c_sents[1][0]:]
+            c_sents = _split_tokens_into_sentences(corp_slice)
+            c_s1 = corp_slice[c_sents[0][0]:c_sents[0][1]] if c_sents else corp_slice
+            c_rest = corp_slice[c_sents[0][1]:] if len(c_sents) >= 2 else []
+
     t_flags = _compute_template_boundary_flags(seg.tmpl_hint, corpus_row)
     rest_unchanged = bool(len(b_sents) >= 2 and len(b_rest) >= 12 and _tokens_match_modulo_dash_and_init_case(b_rest, c_rest))
     s1_diverged = not _tokens_match_modulo_dash_and_init_case(b_s1, c_s1, allow_init_case_diff=True)
+    opening_div = _s1_has_opening_divergence(b_s1, c_s1)
 
-    if s1_diverged and (t_flags["s1_editorial_rewrite"] or (rest_unchanged and c0 > 0)):
+    if s1_diverged and (t_flags["s1_editorial_rewrite"] or (rest_unchanged and c0 > 0 and opening_div)):
         if rest_unchanged:
             # S2..end are 100% untouched in corpus & S1 is a mid-paragraph excerpt/subject adaptation -> keep as-is!
             return RenderedSegmentPlan(
