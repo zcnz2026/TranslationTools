@@ -134,7 +134,8 @@ _SENT_END_PUNCT_CHARS = frozenset(".!?。！？…")
 _CLOSING_QUOTE_BRACKET_CHARS = frozenset('”"»’\')]）】』」›“')
 _ABBREV_LOW_SET = frozenset({
     "т", "ч", "гл", "стр", "в", "г", "гр", "ул", "св", "проф", "д-р", "т.е", "т.нар",
-    "mr", "mrs", "ms", "dr", "st", "vol", "no", "ch", "fig", "vs", "etc", "inc", "ltd", "jr", "sr", "p", "pp",
+    "mr", "mrs", "ms", "dr", "dra", "sr", "sra", "st", "sta", "vol", "cap", "no", "n", "nº",
+    "ch", "fig", "vs", "etc", "inc", "ltd", "jr", "p", "pp", "pág", "págs", "art", "cf", "ex",
 })
 
 # Multilingual fixed section headings in single-language books ("末世全能神的话语", "圣经中的话", "相关诗歌", etc.)
@@ -294,6 +295,8 @@ class CorpusRow:
     tgt_norm: str
     words_low: List[str] = field(default_factory=list)
     word_set: Set[str] = field(default_factory=set)
+    rel_path: str = ""
+    vol_num: int = 0
 
 
 @dataclass
@@ -311,10 +314,33 @@ class BaselineEntry:
     latest_tgt: str = ""
     latest_tgt_norm: str = ""
     src_file: str = ""
+    rel_path: str = ""
+    vol_num: int = 0
     matched_corpus: bool = False
     changed: bool = False
     words_low: List[str] = field(default_factory=list)
     word_set: Set[str] = field(default_factory=set)
+
+
+@dataclass
+class AlignedSentencePair:
+    """One semantically aligned old-vs-new complete sentence unit (`1:1`, `1:N` split, or `N:1` merge)."""
+    old_toks: List[MergeToken]
+    new_toks: List[MergeToken]
+    old_surface: str
+    new_surface: str
+    old_sent_count: int
+    new_sent_count: int
+    changed: bool
+
+
+@dataclass
+class RichExcelText:
+    """Inline rich-text runs `[(text_chunk, rgb_hex_or_empty), ...]` for OOXML `.xlsx` word-diff highlighting."""
+    runs: List[Tuple[str, str]]
+
+    def plain_text(self) -> str:
+        return "".join(t for t, _ in self.runs)
 
 
 @dataclass
@@ -604,15 +630,50 @@ def _detect_groups_from_rows(rows: Sequence[Sequence[str]]) -> List[Dict[str, An
         if _CJK_RE.search(r0_z) and len(r0_z) >= 8:
             groups.append({"label": "默认列(1-3)", "zh_col": 0, "en_col": 1, "tgt_col": 2})
 
+    # Pattern 4: Additional standalone old/version target-language columns (e.g. Column F sharing Col A/B's zh/en)
+    if groups and sample_rows:
+        z0 = int(groups[0]["zh_col"])
+        e0 = int(groups[0]["en_col"])
+        claimed = {int(g[k]) for g in groups for k in ("zh_col", "en_col", "tgt_col")}
+        for c_extra in range(ncols):
+            if c_extra in claimed:
+                continue
+            hdr_ex = row0[c_extra].strip()
+            hdr_ex_l = hdr_ex.lower()
+            if hdr_ex_l in _BAD_GROUP_HEADER_SET or hdr_ex_l.startswith("#"):
+                continue
+            if any(k in hdr_ex_l for k in ("备注", "状态", "结果", "说明", "status", "remark", "note", "match")):
+                continue
+            vals_ex = [
+                str(r[c_extra]).strip()
+                for r in sample_rows
+                if c_extra < len(r) and str(r[c_extra]).strip() and not str(r[c_extra]).strip().lower().startswith("#")
+            ]
+            if len(vals_ex) < max(2, len(sample_rows) // 3):
+                continue
+            avg_len = sum(len(v) for v in vals_ex) / max(1, len(vals_ex))
+            if avg_len < 28:
+                continue
+            col_let = ""
+            n_tmp = c_extra + 1
+            while n_tmp > 0:
+                n_tmp, rem_c = divmod(n_tmp - 1, 26)
+                col_let = chr(65 + rem_c) + col_let
+            lbl_ex = hdr_ex if hdr_ex else f"{col_let}列"
+            groups.append({"label": lbl_ex, "zh_col": z0, "en_col": e0, "tgt_col": c_extra, "single_col": True})
+
     return groups
 
 
 def inspect_baseline_table_groups(table_path: Union[str, Path]) -> List[Dict[str, Any]]:
     """
-    Inspect Row 0 of a `.csv` or `.xlsx` baseline paragraph check table and return all 3-column
-    trilingual groups: `[{"label": str, "zh_col": int, "en_col": int, "tgt_col": int}, ...]`.
+    Inspect a `.csv`/`.xlsx` baseline check table (or an old `.docx` corpus directory) and return
+    selectable baseline groups: `[{"label": str, "zh_col": int, "en_col": int, "tgt_col": int}, ...]`.
     """
-    rows = _read_table_rows_any(table_path)
+    p = Path(table_path).resolve()
+    if p.is_dir():
+        return [{"label": f"旧版Word库({p.name})", "zh_col": 0, "en_col": 1, "tgt_col": 2, "is_docx_dir": True}]
+    rows = _read_table_rows_any(p)
     return _detect_groups_from_rows(rows)
 
 
@@ -885,7 +946,7 @@ def _classify_docx_kind(docx_path: Path) -> str:
 
 
 _SKIP_DIR_KEYWORDS = ("更新后单语稿", "更新黄底审阅稿", "书籍更新输出", "输出结果", "对比稿", "__pycache__", ".git")
-_SKIP_XLSX_PREFIXES = ("改前改后句子对照表", "涉及改点段落汇总表", "排版组登记改点")
+_SKIP_XLSX_PREFIXES = ("改前改后句子对照表", "涉及改点段落汇总表", "排版组登记改点", "五大项引文回搜", "人工复查核对表")
 
 
 def _infer_lang_from_texts_and_paths(hint_strings: Sequence[str], sample_docx: Optional[Path] = None) -> str:
@@ -1002,6 +1063,8 @@ def smart_detect_book_update_inputs(dropped_paths: Sequence[Union[str, Path]]) -
                 template_candidates.append((t_score, cf))
                 continue
             score = 0
+            if any(k in cf.name for k in ("旧稿", "旧版", "历史")):
+                score += 15
             if any(k in cf.name for k in ("神话段落", "检查", "底表")):
                 score += 10
             if "最新快照" in cf.name:
@@ -1023,8 +1086,9 @@ def smart_detect_book_update_inputs(dropped_paths: Sequence[Union[str, Path]]) -
         template_candidates.sort(key=lambda x: (x[0], x[1].stat().st_mtime), reverse=True)
         result["template_file"] = str(template_candidates[0][1])
 
-    # 2. Classify candidate directories into `book_dir` vs `corpus_dir`
+    # 2. Classify candidate directories into `book_dir` vs `corpus_dir` (and optional old `.docx` corpus dir!)
     book_dir_candidates: List[Tuple[int, Path]] = []
+    corpus_dir_candidates: List[Tuple[int, Path]] = []
     for d in cand_dirs:
         if any(k in d.name for k in ("软件更新", "人工更新", "人工改后", "改后", "更新后单语稿", "黄底审阅")):
             continue
@@ -1044,11 +1108,28 @@ def smart_detect_book_update_inputs(dropped_paths: Sequence[Union[str, Path]]) -
             continue
         kinds = [_classify_docx_kind(sp) for sp in sample_list]
         if "corpus" in kinds:
-            if not result["corpus_dir"]:
-                result["corpus_dir"] = str(d)
+            is_old_hint = 1 if any(k in d.name.lower() for k in ("旧", "历史", "改前", "old", "prev")) else 0
+            corpus_dir_candidates.append((is_old_hint, d))
         elif "book" in kinds:
             b_score = 10 if any(k in d.name for k in ("单语稿", "旧稿", "待更新", "改前")) else 0
             book_dir_candidates.append((b_score, d))
+    if corpus_dir_candidates:
+        # Non-old corpus dirs first for `corpus_dir`; if a second old corpus dir exists and no baseline table, use it as old corpus baseline!
+        new_cands = [d for is_old, d in corpus_dir_candidates if not is_old]
+        old_cands = [d for is_old, d in corpus_dir_candidates if is_old]
+        if new_cands:
+            result["corpus_dir"] = str(new_cands[0])
+            if old_cands and not result["baseline_file"]:
+                result["baseline_file"] = str(old_cands[0])
+            elif len(new_cands) >= 2 and not result["baseline_file"]:
+                by_mtime = sorted(new_cands, key=lambda x: x.stat().st_mtime, reverse=True)
+                result["corpus_dir"] = str(by_mtime[0])
+                result["baseline_file"] = str(by_mtime[-1])
+        else:
+            by_mtime = sorted([d for _, d in corpus_dir_candidates], key=lambda x: x.stat().st_mtime, reverse=True)
+            result["corpus_dir"] = str(by_mtime[0])
+            if len(by_mtime) >= 2 and not result["baseline_file"]:
+                result["baseline_file"] = str(by_mtime[-1])
     if book_dir_candidates and not result["book_dir"]:
         book_dir_candidates.sort(key=lambda x: x[0], reverse=True)
         result["book_dir"] = str(book_dir_candidates[0][1])
@@ -1541,17 +1622,88 @@ def _extract_words_lower(norm_text: str) -> List[str]:
     return words
 
 
+def _infer_vol_num_from_corpus_rel_path(rel_path_str: str) -> int:
+    """Infer volume number `1..7` (or `0` for fellowship/fragments) from corpus relative file path."""
+    s = (rel_path_str or "").replace("\\", "/")
+    first_seg = s.split("/")[0] if "/" in s else s
+    m_lead = re.match(r"^0*([1-7])(?:[\s\-_]|$)", first_seg)
+    if m_lead:
+        return int(m_lead.group(1))
+    v_hint = _extract_vol_num_hint(s)
+    if v_hint > 0:
+        return v_hint
+    if "话在肉身显现" in s:
+        return 1
+    if "关于认识神" in s:
+        return 2
+    if "末世基督座谈纪要" in s:
+        return 3
+    if "揭示敌基督" in s:
+        return 4
+    if "带领工人的职责" in s:
+        return 5
+    return 0
+
+
+def _read_single_plain_docx_paras(docx_path: Path) -> List[Tuple[str, str]]:
+    """Fallback reader for 1-column single-language old `.docx` files when no 3-column table is present."""
+    out: List[Tuple[str, str]] = []
+    try:
+        with zipfile.ZipFile(docx_path, "r") as zf:
+            _validate_zip_safe(zf)
+            if "word/document.xml" not in zf.namelist():
+                return out
+            raw = _read_zip_member_safe(zf, "word/document.xml")
+        root = _parse_xml_bytes_safe(raw)
+        for p_el in root.findall(f".//{W}p"):
+            parts: List[str] = []
+            def _walk_p(nd: ET.Element) -> None:
+                loc = _local_name(nd.tag)
+                if loc in ("del", "instrText", "delInstrText"):
+                    return
+                if loc == "t" and nd.text:
+                    parts.append(nd.text)
+                    return
+                for ch in nd:
+                    _walk_p(ch)
+            _walk_p(p_el)
+            txt = "".join(parts).strip()
+            if len(txt) >= 12 and not _is_section_banner_text(txt) and not _is_footnote_explanation_para(txt):
+                out.append((txt, docx_path.name))
+    except Exception:
+        return out
+    return out
+
+
+def _is_non_god_footnote_row(oz_norm: str, ot_raw: str, ot_norm: str) -> bool:
+    """Return True if a CSV/XLSX row is a translator footnote header/item with empty Chinese rather than a God's-words paragraph."""
+    if oz_norm:
+        return False
+    if not ot_norm:
+        return True
+    if _is_footnote_explanation_para(ot_raw):
+        return True
+    low_hdr = ot_norm.lower().rstrip(":：.")
+    if low_hdr in (
+        "nota de rodapé", "notas de rodapé", "nota", "notas", "footnote", "footnotes", "note", "notes",
+        "забележка", "забележки", "примечание", "примечания", "megjegyzés", "megjegyzések", "anmerkung",
+    ):
+        return True
+    return len(ot_norm) < 25
+
+
 def _load_trilingual_corpus(
-    corpus_dir: Path,
+    corpus_dir: Union[str, Path],
     log_fn: Optional[Callable[[str], None]] = None,
 ) -> Tuple[List[CorpusRow], Dict[str, CorpusRow], Dict[str, CorpusRow]]:
+    cdir = Path(corpus_dir).resolve()
     docxs = [
-        p for p in sorted(corpus_dir.rglob("*.docx"))
+        p for p in sorted(cdir.rglob("*.docx"))
         if not p.name.startswith(("~$", "."))
-        and not any(k in str(p.relative_to(corpus_dir)) for k in _SKIP_DIR_KEYWORDS)
+        and not any(k in str(p.relative_to(cdir)) for k in _SKIP_DIR_KEYWORDS)
     ]
     if not docxs:
-        raise ValueError(f"在最新三语总库目录中未找到任何 .docx 文档：{corpus_dir}")
+        raise ValueError(f"在最新三语总库目录中未找到任何 .docx 文档：{cdir}")
 
     max_w = min(8, max(1, os.cpu_count() or 4))
     with ThreadPoolExecutor(max_workers=max_w) as ex:
@@ -1562,7 +1714,9 @@ def _load_trilingual_corpus(
     en_map: Dict[str, CorpusRow] = {}
 
     row_id = 0
-    for file_rows in per_file:
+    for docx_p, file_rows in zip(docxs, per_file):
+        rel_str = str(docx_p.relative_to(cdir)).replace("\\", "/")
+        v_num = _infer_vol_num_from_corpus_rel_path(rel_str)
         for zh, en, tgt, fn in file_rows:
             zn = _norm_compare_text(zh)
             en_n = _norm_compare_text(en)
@@ -1581,6 +1735,8 @@ def _load_trilingual_corpus(
                 tgt_norm=tn,
                 words_low=w_low,
                 word_set=set(w_low),
+                rel_path=rel_str,
+                vol_num=v_num,
             )
             corpus_rows.append(cr)
             # Later sorted files (e.g. newer date suffix) override earlier duplicates cleanly
@@ -1591,10 +1747,130 @@ def _load_trilingual_corpus(
             row_id += 1
 
     if not corpus_rows:
-        raise ValueError(f"在目录 {corpus_dir} 的 .docx 文档中未能提取到任何三语三列表格段落。")
+        raise ValueError(f"在目录 {cdir} 的 .docx 文档中未能提取到任何三语三列表格段落。")
     if log_fn:
         log_fn(f"📚 已加载最新三语总库：{len(docxs)} 篇 .docx，共 {len(corpus_rows)} 个三语段落。")
     return corpus_rows, zh_map, en_map
+
+
+def _load_old_docx_corpus_as_baseline(
+    old_dir: Path,
+    corpus_rows: Sequence[CorpusRow],
+    zh_map: Dict[str, CorpusRow],
+    en_map: Dict[str, CorpusRow],
+    zh_index: "_FastParagraphIndex",
+    corpus_index: "_FastParagraphIndex",
+    log_fn: Optional[Callable[[str], None]] = None,
+) -> List[BaselineEntry]:
+    """
+    Load an old `.docx` corpus directory (either 3-column trilingual `.docx` files or 1-column single-language
+    `.docx` files) directly into `List[BaselineEntry]` paired 1-to-1 against `latest_corpus`.
+    """
+    odir = Path(old_dir).resolve()
+    docxs = [
+        p for p in sorted(odir.rglob("*.docx"))
+        if not p.name.startswith(("~$", "."))
+        and not any(k in str(p.relative_to(odir)) for k in _SKIP_DIR_KEYWORDS)
+    ]
+    if not docxs:
+        raise ValueError(f"在旧版 Word 神话库目录中未找到任何 .docx 文档：{odir}")
+
+    max_w = min(8, max(1, os.cpu_count() or 4))
+    with ThreadPoolExecutor(max_workers=max_w) as ex:
+        tri_per_file = list(ex.map(_read_single_corpus_docx, docxs))
+
+    # Deduplicate by `ozn` (or `otn` when `ozn` is empty), keeping later sorted file
+    dedup_records: Dict[str, Tuple[str, str, str, str, int]] = {}
+    order_keys: List[str] = []
+
+    has_trilingual = any(bool(fr) for fr in tri_per_file)
+    if has_trilingual:
+        for docx_p, f_rows in zip(docxs, tri_per_file):
+            rel_s = str(docx_p.relative_to(odir)).replace("\\", "/")
+            v_num = _infer_vol_num_from_corpus_rel_path(rel_s)
+            for oz, oe, ot, _fn in f_rows:
+                ozn = _norm_compare_text(oz)
+                otn = _norm_compare_text(ot)
+                if not otn or _is_non_god_footnote_row(ozn, ot, otn):
+                    continue
+                k = f"zh:{ozn}" if ozn else f"tg:{otn}"
+                if k not in dedup_records:
+                    order_keys.append(k)
+                dedup_records[k] = (oz, oe, ot, rel_s, v_num)
+    else:
+        with ThreadPoolExecutor(max_workers=max_w) as ex:
+            plain_per_file = list(ex.map(_read_single_plain_docx_paras, docxs))
+        for docx_p, p_rows in zip(docxs, plain_per_file):
+            rel_s = str(docx_p.relative_to(odir)).replace("\\", "/")
+            v_num = _infer_vol_num_from_corpus_rel_path(rel_s)
+            for ot, _fn in p_rows:
+                otn = _norm_compare_text(ot)
+                if not otn:
+                    continue
+                k = f"tg:{otn}"
+                if k not in dedup_records:
+                    order_keys.append(k)
+                dedup_records[k] = ("", "", ot, rel_s, v_num)
+
+    entries: List[BaselineEntry] = []
+    for r_idx, k in enumerate(order_keys):
+        oz, oe, ot, rel_s, v_num = dedup_records[k]
+        ozn = _norm_compare_text(oz)
+        oen = _norm_compare_text(oe)
+        otn = _norm_compare_text(ot)
+        w_low = _extract_words_lower(otn)
+
+        hit: Optional[CorpusRow] = zh_map.get(ozn) if ozn else None
+        if hit is None and oen and len(oen) >= 20:
+            hit = en_map.get(oen)
+        if hit is None and ozn:
+            zi, zsc = zh_index.find_best(ozn)
+            if zi >= 0 and zsc >= 0.90:
+                hit = corpus_rows[zi]
+        if hit is None and not ozn and otn:
+            ci, csc = corpus_index.find_best(otn)
+            if ci >= 0 and csc >= 0.78:
+                hit = corpus_rows[ci]
+
+        be = BaselineEntry(
+            row_idx=r_idx,
+            sheet_row_num=r_idx + 1,
+            old_zh=oz,
+            old_en=oe,
+            old_tgt=ot,
+            old_zh_norm=ozn,
+            old_en_norm=oen,
+            old_tgt_norm=otn,
+            rel_path=rel_s,
+            vol_num=v_num,
+            words_low=w_low,
+            word_set=set(w_low),
+        )
+        if hit is not None:
+            be.matched_corpus = True
+            be.latest_zh = hit.zh
+            be.latest_en = hit.en
+            be.latest_tgt = hit.tgt
+            be.latest_tgt_norm = hit.tgt_norm
+            be.src_file = hit.src_file
+            be.rel_path = hit.rel_path or rel_s
+            be.vol_num = hit.vol_num or v_num
+            be.changed = bool(otn and hit.tgt_norm and otn != hit.tgt_norm)
+        else:
+            be.latest_zh = oz
+            be.latest_en = oe
+            be.latest_tgt = ot
+            be.latest_tgt_norm = otn
+            be.src_file = Path(rel_s).name
+            be.changed = False
+        entries.append(be)
+
+    if log_fn:
+        log_fn(
+            f"📂 已加载旧版 Word 神话库（{'三语表格' if has_trilingual else '单语段落'}）：{len(docxs)} 篇 .docx，"
+            f"去重后共 {len(entries)} 个段落。"
+        )
+    return entries
 
 
 class _FastParagraphIndex:
@@ -1756,6 +2032,65 @@ class _FastParagraphIndex:
 
         return best_idx, min(best_score, 0.99)
 
+    def find_best_with_context(
+        self,
+        norm_seg: str,
+        doc_vols: Sequence[int],
+        doc_src_files: Sequence[str],
+        cite_vol: int = 0,
+        sibling_src_files: Optional[Set[str]] = None,
+        sibling_row_idxs: Optional[Sequence[int]] = None,
+    ) -> Tuple[int, float]:
+        """
+        Disambiguate exact/fuzzy paragraph locks using citation volume (`cite_vol`) and sibling paragraphs
+        under the same citation block (`sibling_src_files` / `sibling_row_idxs`), preventing short-sentence
+        cross-chapter collisions (e.g. `P902` vs `P1073`).
+        """
+        if not norm_seg:
+            return -1, 0.0
+        exact_hits = self.find_exact_substring_hits(norm_seg)
+        if exact_hits:
+            if len(exact_hits) == 1:
+                return exact_hits[0], 1.0
+
+            def _exact_tie_key(doc_i: int) -> Tuple[int, int, int, int]:
+                same_src = 1 if (sibling_src_files and doc_i < len(doc_src_files) and doc_src_files[doc_i] in sibling_src_files) else 0
+                same_vol = 1 if (cite_vol > 0 and doc_i < len(doc_vols) and doc_vols[doc_i] == cite_vol) else 0
+                near_sib = 0
+                if sibling_row_idxs:
+                    min_dist = min(abs(doc_i - s_i) for s_i in sibling_row_idxs)
+                    near_sib = -min_dist if min_dist <= 30 else -999999
+                return (same_src, same_vol, near_sib, -doc_i)
+
+            chosen = max(exact_hits, key=_exact_tie_key)
+            return chosen, 1.0
+
+        # Non-exact: if cite_vol or sibling_src_files is available, check top candidates with context tie-break
+        idx, sc = self.find_best(norm_seg)
+        if idx < 0 or (cite_vol <= 0 and not sibling_src_files):
+            return idx, sc
+        if cite_vol > 0 and idx < len(doc_vols) and doc_vols[idx] > 0 and doc_vols[idx] != cite_vol:
+            # Check if another high-scoring candidate matches `cite_vol` closely
+            wlist = _extract_words_lower(norm_seg)
+            wset = set(wlist)
+            vote_counts: Counter[int] = Counter()
+            if len(wlist) >= 4:
+                for k in range(len(wlist) - 3):
+                    g = (wlist[k], wlist[k + 1], wlist[k + 2], wlist[k + 3])
+                    for doc_i in self.gram4_postings.get(g, ()):
+                        vote_counts[doc_i] += 3
+            for doc_i, _ in vote_counts.most_common(15):
+                if doc_i < len(doc_vols) and doc_vols[doc_i] == cite_vol:
+                    dw = self.words_lists[doc_i]
+                    if dw:
+                        sm = difflib.SequenceMatcher(None, dw, wlist, autojunk=False)
+                        ar = sum(mb.size for mb in sm.get_matching_blocks()) / max(1, len(wlist))
+                        ov = len(wset & self.word_sets[doc_i]) / max(1, len(wset))
+                        alt_sc = max(ar, ov)
+                        if alt_sc >= sc - 0.06 and alt_sc >= 0.62:
+                            return doc_i, min(alt_sc, 0.99)
+        return idx, sc
+
 
 # ---------------------------------------------------------------------------
 # Tokenization, Slice Projection & Conflict-Aware Three-Way Merge
@@ -1797,7 +2132,7 @@ def _tokenize_plain_with_footnotes(text: str) -> List[MergeToken]:
         raw_ws = m.group(2)
         c_start = m.start(1)
         c_end = m.end(1)
-        ws_norm = " " if raw_ws else ""
+        ws_norm = "\n" if "\n" in raw_ws else (" " if raw_ws else "")
         # Collect footnotes attached anywhere from `c_start + 1` through `m.end(2)` (usually right at `c_end`)
         attached: List[str] = []
         if leading_fns and not tokens:
@@ -2676,27 +3011,69 @@ def _three_way_merge_segment(
 # ---------------------------------------------------------------------------
 
 def _split_tokens_into_sentences(tokens: Sequence[MergeToken]) -> List[Tuple[int, int]]:
-    """Split `tokens` into `[start, end)` sentence spans at `.`, `!`, `?`, `。`, `！`, `？`."""
+    """
+    Split `tokens` into `[start, end)` complete sentence spans at `.`, `!`, `?`, `。`, `！`, `？`
+    (and `\n` hard breaks or sentence-ending `…`), without breaking abbreviations (`vol.`, `Т.1`, `Sr.`, etc.)
+    or consuming the next sentence's opening quotation mark.
+    """
     spans: List[Tuple[int, int]] = []
     n = len(tokens)
     if n == 0:
         return spans
     cur_s = 0
     i = 0
+    closing_set = frozenset({'”', '"', "»", "’", "'", ")", "）", "】", "』", "」", "›"})
+    end_punct_set = frozenset({".", "!", "?", "。", "！", "？"})
+
     while i < n:
         ck = tokens[i].core
-        if ck in (".", "!", "?", "。", "！", "？"):
+        # 1. Hard newline break right after `tokens[i]` (when not already handled by sentence end)
+        if "\n" in tokens[i].ws and ck not in end_punct_set and ck != "…":
+            spans.append((cur_s, i + 1))
+            cur_s = i + 1
+            i += 1
+            continue
+
+        # 2. Standard sentence-ending punctuation
+        if ck in end_punct_set:
+            prev_core = tokens[i - 1].core if i > 0 else ""
             prev_low = tokens[i - 1].low if i > 0 else ""
-            if ck == "." and prev_low in _ABBREV_LOW_SET:
-                i += 1
-                continue
+            if ck == "." and (prev_low in _ABBREV_LOW_SET or (len(prev_core) == 1 and prev_core.isupper())):
+                if "\n" not in tokens[i].ws:
+                    i += 1
+                    continue
             j = i + 1
-            while j < n and tokens[j].core in ('”', '"', "»", "’", ")", "）", "】", "』", "」"):
+            # Consume consecutive sentence-ending punctuation (`...`, `?!`, `!?`, `.…`)
+            while j < n and tokens[j - 1].ws == "" and tokens[j].core in (end_punct_set | {"…"}):
+                j += 1
+            # Consume attached closing quotes/brackets (`ws == ""` on preceding token prevents eating next sentence's opening `"`)
+            while j < n and tokens[j - 1].ws == "" and tokens[j].core in closing_set:
                 j += 1
             spans.append((cur_s, j))
             cur_s = j
             i = j
             continue
+
+        # 3. Ellipsis `…` acting as sentence terminator (end of text, before `\n`, or followed by uppercase sentence start)
+        if ck == "…":
+            j = i + 1
+            while j < n and tokens[j - 1].ws == "" and tokens[j].core == "…":
+                j += 1
+            while j < n and tokens[j - 1].ws == "" and tokens[j].core in closing_set:
+                j += 1
+            is_sent_end = (j == n) or ("\n" in tokens[j - 1].ws)
+            if not is_sent_end and j < n:
+                nxt = tokens[j].core
+                if nxt in ("“", "«", "„") and j + 1 < n:
+                    nxt = tokens[j + 1].core
+                if nxt and nxt[:1].isalpha() and nxt[:1].isupper():
+                    is_sent_end = True
+            if is_sent_end:
+                spans.append((cur_s, j))
+                cur_s = j
+                i = j
+                continue
+
         i += 1
     if cur_s < n:
         spans.append((cur_s, n))
@@ -3826,25 +4203,629 @@ def _split_sentences_multilingual(text: str) -> List[str]:
     return sents
 
 
+def _token_slices_similarity(a_toks: Sequence[MergeToken], b_toks: Sequence[MergeToken]) -> float:
+    """Compute lexical + length similarity `[0.0..1.0]` between two sentence token slices."""
+    wa = [t.low for t in a_toks if any(ch.isalnum() for ch in t.core)]
+    wb = [t.low for t in b_toks if any(ch.isalnum() for ch in t.core)]
+    if not wa and not wb:
+        ca = [t.core for t in a_toks]
+        cb = [t.core for t in b_toks]
+        return 1.0 if ca == cb else 0.0
+    if not wa or not wb:
+        return 0.0
+    # For CJK single-token clauses without spaces, compare 2-gram characters
+    if len(wa) <= 2 and len(wb) <= 2:
+        sa = "".join(wa)
+        sb = "".join(wb)
+        if _CJK_RE.search(sa) or _CJK_RE.search(sb):
+            wa = [sa[i:i + 2] for i in range(max(1, len(sa) - 1))]
+            wb = [sb[i:i + 2] for i in range(max(1, len(sb) - 1))]
+    sm = difflib.SequenceMatcher(None, wa, wb, autojunk=False)
+    ratio = sm.ratio()
+    len_r = min(len(wa), len(wb)) / max(len(wa), len(wb))
+    return 0.76 * ratio + 0.24 * len_r
+
+
+def _join_sent_token_slices(slices: Sequence[Sequence[MergeToken]]) -> List[MergeToken]:
+    """Concatenate `1..N` adjacent sentence token slices, ensuring single-space separation between joined sentences."""
+    out: List[MergeToken] = []
+    for s_idx, sl in enumerate(slices):
+        if not sl:
+            continue
+        if out and not out[-1].ws:
+            out[-1].ws = " "
+        for t_idx, tok in enumerate(sl):
+            cp = copy.copy(tok)
+            if s_idx == len(slices) - 1 and t_idx == len(sl) - 1:
+                cp.ws = ""
+            elif t_idx == len(sl) - 1 and not cp.ws:
+                cp.ws = " "
+            out.append(cp)
+    if out:
+        out[-1].ws = ""
+    return out
+
+
+def _dp_align_sentence_slices(
+    a_slices: Sequence[List[MergeToken]],
+    b_slices: Sequence[List[MergeToken]],
+) -> Tuple[List[Tuple[List[int], List[int]]], float]:
+    """
+    Dynamic-programming semantic sentence alignment over `(1:1, 1:2, 1:3, 1:4, 2:1, 3:1, 4:1)`
+    (with penalized `1:0` / `0:1` absorbed into adjacent pair so neither side is ever empty).
+    Prevents both `Row 25/26` 1-to-2 split misalignment and giant multi-sentence block lumping!
+    Returns `(index_group_pairs, min_pair_similarity)`.
+    """
+    m, k = len(a_slices), len(b_slices)
+    if m == 0 or k == 0:
+        if m == 0 and k == 0:
+            return [], 1.0
+        return [(list(range(m)), list(range(k)))], 0.0
+    if m == 1 and k == 1:
+        return [([0], [0])], _token_slices_similarity(a_slices[0], b_slices[0])
+    if m == 1:
+        return [([0], list(range(k)))], _token_slices_similarity(a_slices[0], _join_sent_token_slices(b_slices))
+    if k == 1:
+        return [(list(range(m)), [0])], _token_slices_similarity(_join_sent_token_slices(a_slices), b_slices[0])
+
+    neg_inf = -1e9
+    dp = [[neg_inf] * (k + 1) for _ in range(m + 1)]
+    prev: List[List[Optional[Tuple[int, int]]]] = [[None] * (k + 1) for _ in range(m + 1)]
+    dp[0][0] = 0.0
+
+    moves = (
+        (1, 1),
+        (1, 2), (1, 3), (1, 4),
+        (2, 1), (3, 1), (4, 1),
+        (2, 2),
+        (1, 0), (0, 1),
+    )
+    for i in range(m + 1):
+        for j in range(k + 1):
+            base_v = dp[i][j]
+            if base_v <= neg_inf / 2:
+                continue
+            for di, dj in moves:
+                ni, nj = i + di, j + dj
+                if ni > m or nj > k:
+                    continue
+                if di == 0 or dj == 0:
+                    val = base_v - 0.35
+                else:
+                    ja = a_slices[i] if di == 1 else _join_sent_token_slices(a_slices[i:ni])
+                    jb = b_slices[j] if dj == 1 else _join_sent_token_slices(b_slices[j:nj])
+                    sc = _token_slices_similarity(ja, jb)
+                    weight = (di + dj) / 2.0
+                    bonus = 0.04 if (di == 1 and dj == 1) else (-0.06 if (di == 2 and dj == 2) else 0.0)
+                    val = base_v + sc * weight + bonus
+                if val > dp[ni][nj]:
+                    dp[ni][nj] = val
+                    prev[ni][nj] = (i, j)
+
+    if prev[m][k] is None:
+        return [(list(range(m)), list(range(k)))], 0.0
+
+    raw_steps: List[Tuple[List[int], List[int]]] = []
+    ci, cj = m, k
+    while (ci, cj) != (0, 0):
+        step_p = prev[ci][cj]
+        assert step_p is not None
+        pi, pj = step_p
+        raw_steps.append((list(range(pi, ci)), list(range(pj, cj))))
+        ci, cj = pi, pj
+    raw_steps.reverse()
+
+    # Absorb any rare `1:0` or `0:1` orphan step into its adjacent step so every pair has non-empty old & new
+    merged_steps: List[Tuple[List[int], List[int]]] = []
+    for o_idxs, n_idxs in raw_steps:
+        if (not o_idxs or not n_idxs) and merged_steps:
+            po, pn = merged_steps[-1]
+            merged_steps[-1] = (po + o_idxs, pn + n_idxs)
+        else:
+            merged_steps.append((o_idxs, n_idxs))
+    if len(merged_steps) >= 2 and (not merged_steps[0][0] or not merged_steps[0][1]):
+        o0, n0 = merged_steps.pop(0)
+        merged_steps[0] = (o0 + merged_steps[0][0], n0 + merged_steps[0][1])
+
+    min_sim = 1.0
+    for o_idxs, n_idxs in merged_steps:
+        if o_idxs and n_idxs:
+            ja = _join_sent_token_slices([a_slices[x] for x in o_idxs])
+            jb = _join_sent_token_slices([b_slices[y] for y in n_idxs])
+            min_sim = min(min_sim, _token_slices_similarity(ja, jb))
+    return merged_steps, min_sim
+
+
+def _validate_ai_index_alignments(
+    raw_alignments: Any,
+    m: int,
+    k: int,
+) -> Optional[List[Tuple[List[int], List[int]]]]:
+    """
+    Strictly verify that AI's returned `alignments` form an exact, contiguous, monotonic, non-empty
+    partition of `old` `[0..m-1]` and `new` `[0..k-1]`. Guarantees 0% text hallucination!
+    """
+    if not isinstance(raw_alignments, list) or not raw_alignments:
+        return None
+    out: List[Tuple[List[int], List[int]]] = []
+    exp_o = 0
+    exp_n = 0
+    for item in raw_alignments:
+        if not isinstance(item, dict):
+            return None
+        o_list = item.get("old")
+        n_list = item.get("new")
+        if not isinstance(o_list, list) or not isinstance(n_list, list) or not o_list or not n_list:
+            return None
+        try:
+            o_ints = [int(x) for x in o_list]
+            n_ints = [int(y) for y in n_list]
+        except (TypeError, ValueError):
+            return None
+        if o_ints != list(range(exp_o, exp_o + len(o_ints))):
+            return None
+        if n_ints != list(range(exp_n, exp_n + len(n_ints))):
+            return None
+        exp_o += len(o_ints)
+        exp_n += len(n_ints)
+        out.append((o_ints, n_ints))
+    if exp_o != m or exp_n != k:
+        return None
+    return out
+
+
+def _call_ai_align_sentence_indices(
+    old_sents_str: Sequence[str],
+    new_sents_str: Sequence[str],
+    zh_context: str,
+    en_context: str,
+    api_key_pool: Any,
+    model_name: str,
+    api_mode: str = "auto",
+) -> Optional[List[Tuple[List[int], List[int]]]]:
+    """
+    Use Gemini AI (`call_gemini_json` across unlimited `api_key_pool`) ONLY to return sentence-index pairings
+    `{"alignments": [{"old": [0], "new": [0, 1]}, ...]}` for heavily edited / re-punctuated blocks.
+    """
+    if api_key_pool is None or not callable(call_gemini_json):
+        return None
+    m, k = len(old_sents_str), len(new_sents_str)
+    sys_instruction = (
+        "你是多语种平行语料句子边界对齐专家。给定同一段落的【旧版外文句子列表】(编号 0..M-1) 与【新版外文句子列表】(编号 0..K-1)，"
+        "请将它们按语义严格顺序一一对齐：\n"
+        "1. 若旧版 1 句对应新版 1 句，输出 {\"old\": [i], \"new\": [j]}；\n"
+        "2. 若旧版 1 句在新版中被断句拆成了 2 句（或多句），必须把新版这几句合并对应到旧版那 1 句：{\"old\": [i], \"new\": [j, j+1]}；\n"
+        "3. 若旧版 2 句（或多句）在新版中被合并成了 1 句，必须把旧版这几句合并对应到新版那 1 句：{\"old\": [i, i+1], \"new\": [j]}；\n"
+        "4. 严禁把互不相关的多个 1对1 句子笼统拼成一个大块！所有 old 编号必须从 0 到 M-1 连续无遗漏无重复，所有 new 编号必须从 0 到 K-1 连续无遗漏无重复，且每组 old 与 new 均不能为空。\n"
+        '仅返回严格 JSON：{"alignments": [{"old": [0], "new": [0]}, ...]}'
+    )
+    old_lines = "\n".join(f"[{idx}] {s}" for idx, s in enumerate(old_sents_str))
+    new_lines = "\n".join(f"[{idx}] {s}" for idx, s in enumerate(new_sents_str))
+    ctx_parts: List[str] = []
+    if zh_context:
+        ctx_parts.append(f"【段落中文参考】：\n{zh_context[:1200]}")
+    if en_context:
+        ctx_parts.append(f"【段落英文参考】：\n{en_context[:1500]}")
+    ctx_parts.append(f"【旧版外文句子 (共 {m} 句，编号 0..{m - 1})】：\n{old_lines}")
+    ctx_parts.append(f"【新版外文句子 (共 {k} 句，编号 0..{k - 1})】：\n{new_lines}")
+    user_prompt = "\n\n".join(ctx_parts)
+
+    resp: Any = None
+    for attempt in range(4):
+        try:
+            resp = call_gemini_json(
+                api_key=api_key_pool,
+                model=model_name or "gemini-2.5-flash",
+                system_instruction=sys_instruction,
+                user_prompt=user_prompt,
+                api_mode=api_mode or "auto",
+            )
+            break
+        except Exception as ex:
+            err_s = str(ex)
+            if attempt < 3 and any(c in err_s for c in ("429", "503", "超时", "繁忙", "额度", "timeout", "Timeout")):
+                time.sleep(2.0 * (attempt + 1))
+                continue
+            return None
+    if not isinstance(resp, dict):
+        return None
+    return _validate_ai_index_alignments(resp.get("alignments"), m, k)
+
+
+def _align_all_changed_baseline_paragraphs(
+    baseline_entries: Sequence[BaselineEntry],
+    eff_pool: Any = None,
+    model_name: str = "gemini-2.5-flash",
+    api_mode: str = "auto",
+    log_fn: Optional[Callable[[str], None]] = None,
+    prog_fn: Optional[Callable[[float, str], None]] = None,
+) -> Dict[int, List[AlignedSentencePair]]:
+    """
+    For every `be` with `be.changed == True`, split `old_tgt` and `latest_tgt` into complete sentences
+    and align them (`1:1`, `1:N` split, `N:1` merge) using DP + concurrent AI index alignment on complex blocks.
+    Returns `{row_idx: [AlignedSentencePair, ...]}` covering ALL sentences (both changed and unchanged) of `be`.
+    """
+    # Structure per changed row: list of either `("eq", old_sl, new_sl)` or `("blk", blk_id, a_slices, b_slices, dp_groups)`
+    staged_by_row: Dict[int, List[Tuple[Any, ...]]] = {}
+    ai_jobs: Dict[int, Tuple[List[str], List[str], str, str]] = {}
+    next_blk_id = 0
+
+    for be in baseline_entries:
+        if not be.changed:
+            continue
+        o_toks = _tokenize_plain_with_footnotes(be.old_tgt)
+        n_toks = _tokenize_plain_with_footnotes(be.latest_tgt)
+        o_spans = _split_tokens_into_sentences(o_toks)
+        n_spans = _split_tokens_into_sentences(n_toks)
+        o_slices = [o_toks[s0:s1] for s0, s1 in o_spans]
+        n_slices = [n_toks[s0:s1] for s0, s1 in n_spans]
+
+        o_keys = [tuple(t.core for t in sl) for sl in o_slices]
+        n_keys = [tuple(t.core for t in sl) for sl in n_slices]
+        sm = difflib.SequenceMatcher(None, o_keys, n_keys, autojunk=False)
+
+        row_stages: List[Tuple[Any, ...]] = []
+        for tag, i1, i2, j1, j2 in sm.get_opcodes():
+            if tag == "equal":
+                for off in range(i2 - i1):
+                    row_stages.append(("eq", o_slices[i1 + off], n_slices[j1 + off]))
+            else:
+                a_sub = o_slices[i1:i2]
+                b_sub = n_slices[j1:j2]
+                dp_grps, min_sim = _dp_align_sentence_slices(a_sub, b_sub)
+                bid = next_blk_id
+                next_blk_id += 1
+                row_stages.append(("blk", bid, a_sub, b_sub, dp_grps))
+                # Invoke AI index alignment if multi-sentence block has sentence-count split/merge or heavy retranslation
+                if eff_pool is not None and len(a_sub) >= 2 and len(b_sub) >= 2 and (
+                    len(a_sub) != len(b_sub) or min_sim < 0.52
+                ):
+                    ai_jobs[bid] = (
+                        [_tokens_slice_surface(sl) for sl in a_sub],
+                        [_tokens_slice_surface(sl) for sl in b_sub],
+                        be.latest_zh or be.old_zh,
+                        be.latest_en or be.old_en,
+                    )
+        staged_by_row[be.row_idx] = row_stages
+
+    ai_results: Dict[int, List[Tuple[List[int], List[int]]]] = {}
+    if ai_jobs and eff_pool is not None:
+        pool_workers = max(1, min(12, len(eff_pool)))
+        if prog_fn:
+            prog_fn(48.0, f"正在调用 AI 对齐 {len(ai_jobs)} 处断句拆合/重译复杂段落的句子边界...")
+        if log_fn:
+            log_fn(f"🤖 检测到 {len(ai_jobs)} 处存在断句拆合（1拆2 / 2合1）或大幅重译的段落块，启动 AI 句子边界语义对齐（{pool_workers} 并发）...")
+
+        def _run_ai_blk(item: Tuple[int, Tuple[List[str], List[str], str, str]]) -> Tuple[int, Optional[List[Tuple[List[int], List[int]]]]]:
+            b_id, (os_l, ns_l, z_c, e_c) = item
+            res_g = _call_ai_align_sentence_indices(
+                old_sents_str=os_l,
+                new_sents_str=ns_l,
+                zh_context=z_c,
+                en_context=e_c,
+                api_key_pool=eff_pool,
+                model_name=model_name,
+                api_mode=api_mode,
+            )
+            return b_id, res_g
+
+        with ThreadPoolExecutor(max_workers=pool_workers) as ex_p:
+            for b_id, g_res in ex_p.map(_run_ai_blk, list(ai_jobs.items())):
+                if g_res is not None:
+                    ai_results[b_id] = g_res
+        if log_fn:
+            log_fn(f"✅ AI 句子级边界对齐完成：成功校验 {len(ai_results)}/{len(ai_jobs)} 处复杂断句块。")
+
+    aligned_by_row: Dict[int, List[AlignedSentencePair]] = {}
+    for r_idx, stages in staged_by_row.items():
+        pairs_out: List[AlignedSentencePair] = []
+        for st in stages:
+            if st[0] == "eq":
+                _, osl, nsl = st
+                osurf = _tokens_slice_surface(osl)
+                nsurf = _tokens_slice_surface(nsl)
+                pairs_out.append(AlignedSentencePair(
+                    old_toks=list(osl),
+                    new_toks=list(nsl),
+                    old_surface=osurf,
+                    new_surface=nsurf,
+                    old_sent_count=1,
+                    new_sent_count=1,
+                    changed=False,
+                ))
+            else:
+                _, bid, a_sub, b_sub, dp_grps = st
+                chosen_grps = ai_results.get(bid, dp_grps)
+                for o_idxs, n_idxs in chosen_grps:
+                    osl_j = _join_sent_token_slices([a_sub[i] for i in o_idxs])
+                    nsl_j = _join_sent_token_slices([b_sub[j] for j in n_idxs])
+                    osurf = _tokens_slice_surface(osl_j)
+                    nsurf = _tokens_slice_surface(nsl_j)
+                    is_chg = ([t.core for t in osl_j] != [t.core for t in nsl_j])
+                    pairs_out.append(AlignedSentencePair(
+                        old_toks=osl_j,
+                        new_toks=nsl_j,
+                        old_surface=osurf,
+                        new_surface=nsurf,
+                        old_sent_count=len(o_idxs),
+                        new_sent_count=len(n_idxs),
+                        changed=is_chg,
+                    ))
+        aligned_by_row[r_idx] = pairs_out
+
+    return aligned_by_row
+
+
+def _format_align_mode_label(old_cnt: int, new_cnt: int) -> str:
+    if old_cnt == 1 and new_cnt == 1:
+        return "1句→1句"
+    if old_cnt == 1 and new_cnt > 1:
+        return f"1句拆为{new_cnt}句（合并防错位）"
+    if old_cnt > 1 and new_cnt == 1:
+        return f"{old_cnt}句合为1句（合并防错位）"
+    return f"{old_cnt}句→{new_cnt}句"
+
+
+def _transfer_footnotes_and_diff_highlight(
+    b_span: Sequence[MergeToken],
+    old_span: Sequence[MergeToken],
+    new_span: Sequence[MergeToken],
+    fallback_rpr: Optional[ET.Element],
+) -> List[Tuple[MergeToken, bool]]:
+    """
+    Build emitted `(MergeToken, is_yellow_highlight)` items for replacing verbatim-matched `b_span`
+    with `new_span`, transferring all `FootnoteAtom`s (`[1]`, `[а]`) from `b_span` and highlighting
+    ONLY the changed tokens relative to `old_span` for `更新黄底审阅稿/`.
+    """
+    ref_rpr = b_span[0].rpr if (b_span and b_span[0].rpr is not None) else fallback_rpr
+    b_fns = [fa for bt in b_span for fa in bt.book_footnotes]
+
+    o_cores = [t.core for t in old_span]
+    n_cores = [t.core for t in new_span]
+    sm = difflib.SequenceMatcher(None, o_cores, n_cores, autojunk=False)
+    changed_n_idxs: Set[int] = set()
+    o_to_n_eq: Dict[int, int] = {}
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            for off in range(i2 - i1):
+                o_to_n_eq[i1 + off] = j1 + off
+        else:
+            for nj in range(j1, j2):
+                changed_n_idxs.add(nj)
+
+    out_toks: List[MergeToken] = []
+    for nj, nt in enumerate(new_span):
+        out_toks.append(MergeToken(
+            core=nt.core,
+            ws=nt.ws,
+            low=nt.low,
+            char_start=nt.char_start,
+            char_end=nt.char_end,
+            rpr=ref_rpr,
+            book_footnotes=[],
+        ))
+
+    if b_fns and out_toks:
+        # 1. If footnote sat on an unchanged token at index `bi` in `b_span` (where `len(b_span) == len(old_span)`), anchor directly!
+        remaining: List[FootnoteAtom] = []
+        for bi, bt in enumerate(b_span):
+            if not bt.book_footnotes:
+                continue
+            if bi in o_to_n_eq and o_to_n_eq[bi] < len(out_toks):
+                out_toks[o_to_n_eq[bi]].book_footnotes.extend(bt.book_footnotes)
+            else:
+                remaining.extend(bt.book_footnotes)
+        if remaining:
+            corp_slots = [idx for idx, nt in enumerate(new_span) if nt.corpus_footnotes]
+            for sl_i in corp_slots:
+                if not remaining:
+                    break
+                out_toks[sl_i].book_footnotes.append(remaining.pop(0))
+        if remaining:
+            word_idxs = [idx for idx, t in enumerate(out_toks) if any(ch.isalnum() for ch in t.core)]
+            tgt_i = word_idxs[-1] if word_idxs else (len(out_toks) - 1)
+            out_toks[tgt_i].book_footnotes.extend(remaining)
+
+    return [(tok, (idx in changed_n_idxs)) for idx, tok in enumerate(out_toks)]
+
+
+def _exact_replace_locked_segment(
+    seg: RichSegment,
+    base_rpr: Optional[ET.Element],
+    aligned_pairs: Sequence[AlignedSentencePair],
+) -> Tuple[RenderedSegmentPlan, List[Tuple[str, str, str]]]:
+    """
+    Paragraph-locked deterministic verbatim sentence replacer:
+      - Only replaces complete sentences in `seg` that match `pair.old_toks` 100% verbatim!
+      - Any sentence with editorial subject rewrite, deleted connector, or sub-clause cut is left 100% untouched
+        (zero risk of boundary corruption, and automatically surfaced in Step 3's verification report!).
+      - Returns `(RenderedSegmentPlan, [(before_sent_vis, after_sent_vis, align_mode_label), ...])`.
+    """
+    lead_m = re.match(r"^(\s*)", seg.clean_text)
+    trail_m = re.search(r"(\s*)$", seg.clean_text)
+    leading_ws = lead_m.group(1) if lead_m else ""
+    trailing_ws = trail_m.group(1) if trail_m and seg.clean_text.strip() else ""
+
+    b_tokens = _tokenize_rich_segment(seg, fallback_rpr=base_rpr)
+    changed_pairs = [p for p in aligned_pairs if p.changed and p.old_toks]
+    if not b_tokens or not changed_pairs:
+        return RenderedSegmentPlan(updated=False, merged_clean_text=seg.clean_text), []
+
+    b_sents = _split_tokens_into_sentences(b_tokens)
+    if not b_sents:
+        return RenderedSegmentPlan(updated=False, merged_clean_text=seg.clean_text), []
+
+    # Sort candidate pairs by descending `old_sent_count` (and token length) so `N:1` merged pairs match first
+    sorted_cands = sorted(changed_pairs, key=lambda p: (p.old_sent_count, len(p.old_toks)), reverse=True)
+    cands_by_first_core: Dict[str, List[AlignedSentencePair]] = defaultdict(list)
+    for cp in sorted_cands:
+        cands_by_first_core[cp.old_toks[0].core].append(cp)
+
+    emit_items: List[Tuple[MergeToken, bool]] = []
+    replaced_records: List[Tuple[str, str, str]] = []
+    preserved_unmatched_sents = 0
+
+    u = 0
+    num_bs = len(b_sents)
+    while u < num_bs:
+        bs0 = b_sents[u][0]
+        first_core = b_tokens[bs0].core
+        matched_pair: Optional[AlignedSentencePair] = None
+        matched_span_c = 0
+        matched_closing_q: Tuple[str, bool] = ("", False)
+
+        for cand_p in cands_by_first_core.get(first_core, ()):
+            span_c = cand_p.old_sent_count
+            if u + span_c > num_bs:
+                continue
+            bs1 = b_sents[u + span_c - 1][1]
+            b_cand = b_tokens[bs0:bs1]
+            b_cores = [t.core for t in b_cand]
+            o_cores = [t.core for t in cand_p.old_toks]
+
+            if b_cores == o_cores:
+                matched_pair = cand_p
+                matched_span_c = span_c
+                break
+
+            # Allow single editorial balancing closing quote (`”`, `»`, `"`) at the very end of the excerpt segment
+            if u + span_c == num_bs and len(b_cores) == len(o_cores) + 1:
+                q_ch, before_p = _needs_closing_quote_preserved(seg.clean_text, cand_p.old_toks)
+                if q_ch:
+                    if not before_p and b_cores[-1] == q_ch and b_cores[:-1] == o_cores:
+                        matched_pair = cand_p
+                        matched_span_c = span_c
+                        matched_closing_q = (q_ch, False)
+                        break
+                    if before_p and len(b_cores) >= 2 and b_cores[-2] == q_ch and (b_cores[:-2] + [b_cores[-1]]) == o_cores:
+                        matched_pair = cand_p
+                        matched_span_c = span_c
+                        matched_closing_q = (q_ch, True)
+                        break
+
+        if matched_pair is not None:
+            bs1 = b_sents[u + matched_span_c - 1][1]
+            b_cand = b_tokens[bs0:bs1]
+            inter_ws = b_tokens[bs1 - 1].ws if bs1 < len(b_tokens) else ""
+
+            eff_new_toks = [copy.copy(t) for t in matched_pair.new_toks]
+            q_ch, before_p = matched_closing_q
+            if q_ch and eff_new_toks:
+                if before_p and eff_new_toks[-1].core in (".", "!", "?", "。", "！", "？"):
+                    term_t = eff_new_toks[-1]
+                    if len(eff_new_toks) >= 2:
+                        eff_new_toks[-2].ws = ""
+                    q_tok = MergeToken(
+                        core=q_ch, ws="", low=q_ch,
+                        char_start=term_t.char_start, char_end=term_t.char_start,
+                        rpr=b_cand[-2].rpr if len(b_cand) >= 2 else base_rpr,
+                    )
+                    eff_new_toks.insert(len(eff_new_toks) - 1, q_tok)
+                else:
+                    eff_new_toks[-1].ws = ""
+                    eff_new_toks.append(MergeToken(
+                        core=q_ch, ws="", low=q_ch,
+                        char_start=eff_new_toks[-1].char_end, char_end=eff_new_toks[-1].char_end,
+                        rpr=b_cand[-1].rpr or base_rpr,
+                    ))
+
+            rep_emits = _transfer_footnotes_and_diff_highlight(
+                b_span=b_cand,
+                old_span=matched_pair.old_toks,
+                new_span=eff_new_toks,
+                fallback_rpr=base_rpr,
+            )
+            if rep_emits:
+                rep_emits[-1][0].ws = inter_ws
+            emit_items.extend(rep_emits)
+
+            # Build visible before/after sentence strings (including any preserved local footnote markers)
+            before_vis, _ = _assemble_pieces_from_emit_items([(t, False) for t in b_cand], default_rpr=base_rpr)
+            # Re-insert visible footnote markers on before/after strings for Excel audit clarity
+            if any(t.book_footnotes for t in b_cand):
+                b_parts: List[str] = []
+                for idx_t, bt in enumerate(b_cand):
+                    b_parts.append(bt.core)
+                    for fa in bt.book_footnotes:
+                        b_parts.append(fa.marker_text)
+                    if idx_t < len(b_cand) - 1 and bt.ws:
+                        b_parts.append(bt.ws)
+                before_vis = "".join(b_parts)
+                a_parts: List[str] = []
+                for idx_t, (nt, _) in enumerate(rep_emits):
+                    a_parts.append(nt.core)
+                    for fa in nt.book_footnotes:
+                        a_parts.append(fa.marker_text)
+                    if idx_t < len(rep_emits) - 1 and nt.ws:
+                        a_parts.append(nt.ws)
+                after_vis = "".join(a_parts)
+            else:
+                after_vis = _tokens_slice_surface(eff_new_toks)
+
+            replaced_records.append((
+                before_vis.strip(),
+                after_vis.strip(),
+                _format_align_mode_label(matched_pair.old_sent_count, matched_pair.new_sent_count),
+            ))
+            u += matched_span_c
+        else:
+            bs1 = b_sents[u][1]
+            for k_tok in range(bs0, bs1):
+                emit_items.append((copy.copy(b_tokens[k_tok]), False))
+            # Count if this sentence differed from every old sentence in `aligned_pairs` (i.e. editorial adaptation preserved)
+            b_u_cores = [t.core for t in b_tokens[bs0:bs1]]
+            if not any(b_u_cores == [t.core for t in ap.old_toks] for ap in aligned_pairs):
+                preserved_unmatched_sents += 1
+            u += 1
+
+    if not replaced_records:
+        return RenderedSegmentPlan(
+            updated=False,
+            merged_clean_text=seg.clean_text,
+            preserved_edits_count=preserved_unmatched_sents,
+            outside_excerpt_skipped=(preserved_unmatched_sents == 0),
+        ), []
+
+    merged_clean, pieces = _assemble_pieces_from_emit_items(
+        emit_items,
+        leading_ws=leading_ws,
+        trailing_ws=trailing_ws,
+        default_rpr=base_rpr,
+    )
+    actually_changed = (_norm_ws_only(merged_clean) != _norm_ws_only(seg.clean_text))
+    return RenderedSegmentPlan(
+        updated=actually_changed,
+        merged_clean_text=merged_clean if actually_changed else seg.clean_text,
+        pieces=pieces if actually_changed else [],
+        preserved_edits_count=preserved_unmatched_sents,
+        in_excerpt_changed=actually_changed,
+    ), replaced_records
+
+
 def _extract_sentence_diff_pairs(before_seg: str, after_seg: str) -> List[Tuple[str, str]]:
-    sb = _split_sentences_multilingual(before_seg)
-    sa = _split_sentences_multilingual(after_seg)
-    if not sb and not sa:
+    o_toks = _tokenize_plain_with_footnotes(before_seg)
+    n_toks = _tokenize_plain_with_footnotes(after_seg)
+    o_spans = _split_tokens_into_sentences(o_toks)
+    n_spans = _split_tokens_into_sentences(n_toks)
+    o_slices = [o_toks[s0:s1] for s0, s1 in o_spans]
+    n_slices = [n_toks[s0:s1] for s0, s1 in n_spans]
+    if not o_slices and not n_slices:
         return []
-    sm = difflib.SequenceMatcher(None, sb, sa, autojunk=False)
+    o_keys = [tuple(t.core for t in sl) for sl in o_slices]
+    n_keys = [tuple(t.core for t in sl) for sl in n_slices]
+    sm = difflib.SequenceMatcher(None, o_keys, n_keys, autojunk=False)
     pairs: List[Tuple[str, str]] = []
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
         if tag == "equal":
             continue
-        if tag == "replace" and (i2 - i1) == (j2 - j1):
-            for off in range(i2 - i1):
-                if sb[i1 + off] != sa[j1 + off]:
-                    pairs.append((sb[i1 + off], sa[j1 + off]))
-        else:
-            b_join = " ".join(sb[i1:i2]).strip()
-            a_join = " ".join(sa[j1:j2]).strip()
-            if b_join != a_join:
-                pairs.append((b_join, a_join))
+        a_sub = o_slices[i1:i2]
+        b_sub = n_slices[j1:j2]
+        dp_grps, _ = _dp_align_sentence_slices(a_sub, b_sub)
+        for o_idxs, n_idxs in dp_grps:
+            bs = _tokens_slice_surface(_join_sent_token_slices([a_sub[i] for i in o_idxs])).strip()
+            as_ = _tokens_slice_surface(_join_sent_token_slices([b_sub[j] for j in n_idxs])).strip()
+            if bs != as_:
+                pairs.append((bs, as_))
     return pairs
 
 
@@ -3871,16 +4852,101 @@ def _col_letter_1based(col_idx_1based: int) -> str:
     return res
 
 
+def _build_word_diff_rich_pair(
+    text_a: str,
+    text_b: str,
+    color_a: str = "FFDC2626",
+    color_b: str = "FF1D4ED8",
+) -> Tuple[RichExcelText, RichExcelText]:
+    """
+    Build inline word-diff `RichExcelText` cells for `(text_a, text_b)`:
+      - Unchanged words/punctuation render in standard black.
+      - Differing words render in bold `color_a` (crimson red) in `text_a` and bold `color_b` (royal blue) in `text_b`.
+    """
+    if not text_a or not text_b or text_a == text_b:
+        return RichExcelText([(text_a or "", "")]), RichExcelText([(text_b or "", "")])
+
+    scan_re = re.compile(
+        r"([\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]|[^\W\d_]+(?:[-'’][^\W\d_]+)*|\d+(?:[.,]\d+)*|[^\w\s])(\s*)",
+        re.UNICODE,
+    )
+    toks_a = [(m.group(1), m.group(2)) for m in scan_re.finditer(text_a)]
+    toks_b = [(m.group(1), m.group(2)) for m in scan_re.finditer(text_b)]
+    if not toks_a or not toks_b:
+        return RichExcelText([(text_a, color_a)]), RichExcelText([(text_b, color_b)])
+
+    sm = difflib.SequenceMatcher(None, [c for c, _ in toks_a], [c for c, _ in toks_b], autojunk=False)
+
+    def _coalesce_runs(raw_runs: Sequence[Tuple[str, str]]) -> RichExcelText:
+        merged: List[Tuple[str, str]] = []
+        for chunk, col in raw_runs:
+            if not chunk:
+                continue
+            if merged and merged[-1][1] == col:
+                merged[-1] = (merged[-1][0] + chunk, col)
+            else:
+                merged.append((chunk, col))
+        return RichExcelText(merged)
+
+    runs_a: List[Tuple[str, str]] = []
+    runs_b: List[Tuple[str, str]] = []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        col_a = "" if tag == "equal" else color_a
+        col_b = "" if tag == "equal" else color_b
+        for k_a in range(i1, i2):
+            c_s, w_s = toks_a[k_a]
+            runs_a.append((c_s, col_a))
+            if w_s:
+                runs_a.append((w_s, col_a if (k_a + 1 < i2 and col_a) else ""))
+        for k_b in range(j1, j2):
+            c_s, w_s = toks_b[k_b]
+            runs_b.append((c_s, col_b))
+            if w_s:
+                runs_b.append((w_s, col_b if (k_b + 1 < j2 and col_b) else ""))
+
+    return _coalesce_runs(runs_a), _coalesce_runs(runs_b)
+
+
+def _render_cell_inline_str_xml(c_ref: str, st_id: int, val: Union[str, RichExcelText]) -> str:
+    if isinstance(val, RichExcelText):
+        if not val.runs:
+            return f'<c r="{c_ref}" s="{st_id}" t="inlineStr"><is><t xml:space="preserve"></t></is></c>'
+        if len(val.runs) == 1 and not val.runs[0][1]:
+            esc0 = _xml_escape_cell(val.runs[0][0])
+            return f'<c r="{c_ref}" s="{st_id}" t="inlineStr"><is><t xml:space="preserve">{esc0}</t></is></c>'
+        r_xml: List[str] = []
+        for txt_chunk, rgb_hex in val.runs:
+            if not txt_chunk:
+                continue
+            esc_c = _xml_escape_cell(txt_chunk)
+            if rgb_hex:
+                r_xml.append(
+                    f'<r><rPr><b/><sz val="10.5"/><color rgb="{rgb_hex}"/><rFont val="Microsoft YaHei"/></rPr>'
+                    f'<t xml:space="preserve">{esc_c}</t></r>'
+                )
+            else:
+                r_xml.append(
+                    f'<r><rPr><sz val="10.5"/><color rgb="FF0F172A"/><rFont val="Microsoft YaHei"/></rPr>'
+                    f'<t xml:space="preserve">{esc_c}</t></r>'
+                )
+        return f'<c r="{c_ref}" s="{st_id}" t="inlineStr"><is>{"".join(r_xml)}</is></c>'
+
+    esc = _xml_escape_cell(val)
+    return f'<c r="{c_ref}" s="{st_id}" t="inlineStr"><is><t xml:space="preserve">{esc}</t></is></c>'
+
+
 def _build_sheet_xml_bytes(
-    rows_with_style: Sequence[Tuple[Sequence[str], int]],
+    rows_with_style: Sequence[Tuple[Sequence[Union[str, RichExcelText]], int]],
     col_widths: Sequence[float],
     freeze_top_row: bool = True,
 ) -> bytes:
     """
     `style_id`:
+      - `0`: body data row (top-aligned, wrapText=1, thin borders)
       - `1`: styled header row (bold, `#E2E8F0` slate fill, centered vertically, wrapText)
       - `2`: highlight/section banner row (bold, `#DBEAFE` soft blue fill, wrapText)
-      - `0`: body data row (top-aligned, wrapText=1, thin borders)
+      - `3`: focus attention row (`#FEF9C3` soft warm amber fill, wrapText)
+      - `4`: verified pass banner row (bold, `#DCFCE7` soft emerald fill, wrapText)
     """
     parts: List[str] = [
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
@@ -3903,10 +4969,7 @@ def _build_sheet_xml_bytes(
         parts.append(f'<row r="{r_i}">')
         for c_i, val in enumerate(cells, start=1):
             c_ref = f"{_col_letter_1based(c_i)}{r_i}"
-            esc = _xml_escape_cell(val)
-            parts.append(
-                f'<c r="{c_ref}" s="{st_id}" t="inlineStr"><is><t xml:space="preserve">{esc}</t></is></c>'
-            )
+            parts.append(_render_cell_inline_str_xml(c_ref, st_id, val))
         parts.append("</row>")
 
     parts.append("</sheetData></worksheet>")
@@ -3993,11 +5056,13 @@ def _write_multi_sheet_xlsx(
         '<font><sz val="10.5"/><name val="Microsoft YaHei"/></font>'
         '<font><b/><sz val="10.5"/><name val="Microsoft YaHei"/></font>'
         "</fonts>"
-        '<fills count="4">'
+        '<fills count="6">'
         '<fill><patternFill patternType="none"/></fill>'
         '<fill><patternFill patternType="gray125"/></fill>'
         '<fill><patternFill patternType="solid"><fgColor rgb="FFE2E8F0"/><bgColor indexed="64"/></patternFill></fill>'
         '<fill><patternFill patternType="solid"><fgColor rgb="FFDBEAFE"/><bgColor indexed="64"/></patternFill></fill>'
+        '<fill><patternFill patternType="solid"><fgColor rgb="FFFEF9C3"/><bgColor indexed="64"/></patternFill></fill>'
+        '<fill><patternFill patternType="solid"><fgColor rgb="FFDCFCE7"/><bgColor indexed="64"/></patternFill></fill>'
         "</fills>"
         '<borders count="2">'
         "<border><left/><right/><top/><bottom/><diagonal/></border>"
@@ -4009,10 +5074,12 @@ def _write_multi_sheet_xlsx(
         "<diagonal/></border>"
         "</borders>"
         '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
-        '<cellXfs count="3">'
+        '<cellXfs count="5">'
         '<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyAlignment="1" applyBorder="1"><alignment vertical="top" wrapText="1"/></xf>'
         '<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyAlignment="1" applyBorder="1"><alignment vertical="center" wrapText="1"/></xf>'
         '<xf numFmtId="0" fontId="1" fillId="3" borderId="1" xfId="0" applyFont="1" applyFill="1" applyAlignment="1" applyBorder="1"><alignment vertical="center" wrapText="1"/></xf>'
+        '<xf numFmtId="0" fontId="0" fillId="4" borderId="1" xfId="0" applyFill="1" applyAlignment="1" applyBorder="1"><alignment vertical="top" wrapText="1"/></xf>'
+        '<xf numFmtId="0" fontId="1" fillId="5" borderId="1" xfId="0" applyFont="1" applyFill="1" applyAlignment="1" applyBorder="1"><alignment vertical="center" wrapText="1"/></xf>'
         "</cellXfs>"
         "</styleSheet>"
     ).encode("utf-8")
@@ -4051,6 +5118,403 @@ def _write_csv_utf8_bom(csv_path: Path, rows: Sequence[Sequence[str]]) -> Path:
 # ---------------------------------------------------------------------------
 # Closed-Loop Self-Check (`_run_closed_loop_self_check`)
 # ---------------------------------------------------------------------------
+
+def _strip_terminal_balancing_quote_norm(ns_txt: str) -> str:
+    if not ns_txt:
+        return ""
+    if len(ns_txt) >= 2 and ns_txt[-2] in ('”', '»', '"') and ns_txt[-1] in (".", "!", "?", "。", "！", "？"):
+        return ns_txt[:-2] + ns_txt[-1]
+    return ns_txt.rstrip('”»"')
+
+
+def _normalize_dashes_for_probe(ns_txt: str) -> str:
+    return ns_txt.replace("–", "—")
+
+
+def _check_segment_against_latest_norm(ns_seg: str, latest_norm: str) -> str:
+    """
+    Classify `ns_seg` against `latest_norm`:
+      - `'EXACT'`: 100% verbatim case-sensitive substring in `latest_norm`
+      - `'INIT_CASE'`: matches `latest_norm` except first character uppercase->lowercase
+      - `'QUOTE_OR_DASH'`: matches `latest_norm` after normalizing balancing closing quote or en/em dash
+      - `''`: differs in words/punctuation
+    """
+    if not ns_seg or not latest_norm:
+        return ""
+    if ns_seg in latest_norm:
+        return "EXACT"
+    ns_low = ns_seg[:1].lower() + ns_seg[1:]
+    if ns_low in latest_norm:
+        return "INIT_CASE"
+    stripped = _strip_terminal_balancing_quote_norm(ns_seg)
+    stripped_low = stripped[:1].lower() + stripped[1:] if stripped else ""
+    if stripped and (stripped in latest_norm or stripped_low in latest_norm):
+        return "QUOTE_OR_DASH"
+    ln_dash = _normalize_dashes_for_probe(latest_norm)
+    ns_dash = _normalize_dashes_for_probe(stripped)
+    ns_dash_low = ns_dash[:1].lower() + ns_dash[1:] if ns_dash else ""
+    if ns_dash and (ns_dash in ln_dash or ns_dash_low in ln_dash):
+        return "QUOTE_OR_DASH"
+    return ""
+
+
+_BARE_ELLIPSIS_SUBSPLIT_RE = re.compile(r"(?:\s*……+\s*|\s*\.\.\.+\s*|\s+…\s+|(?<=[.!?。！？])\s*…\s*)")
+
+
+def _export_post_update_verification_xlsx(
+    out_xlsx_path: Path,
+    book_files: Sequence[Path],
+    per_book_plans: Sequence[Tuple[List[BookParagraphQuote], List[List[RenderedSegmentPlan]], Dict[int, str]]],
+    mode_name: str,
+    baseline_entries: Sequence[BaselineEntry],
+    aligned_by_row: Dict[int, List[AlignedSentencePair]],
+    corpus_rows: Sequence[CorpusRow],
+    corpus_index: _FastParagraphIndex,
+) -> Tuple[Path, Dict[str, int]]:
+    """
+    Step 3: Search EVERY God's-words quote segment (splitting inline `[…]` and bare `…`/`……` ellipsis omissions)
+    from the updated Five Major Items books back against the Latest Trilingual Corpus, and export a 3-sheet
+    rich-text Excel verification report (`五大项引文回搜最新总库_人工复查核对表_{eff_date}.xlsx`):
+      - Sheet 1 `需重点核对(有新改点未替)`: Sentences that had editorial adaptation/sub-clause cut AND whose
+        corresponding corpus sentence ALSO changed between Old and New (or unmatched quotes), with red/blue inline word diffs.
+      - Sheet 2 `原书微调(本句本次无改点)`: Quotes with subject adaptations, deleted connectors, or post-colon
+        capitalization / closing quotes where that specific sentence had NO translation update in this release.
+      - Sheet 3 `全书神话引文回搜总表`: Complete 100% audit log of all quote sub-segments across all books.
+    """
+    corp_vols = [cr.vol_num for cr in corpus_rows]
+    corp_srcs = [cr.src_file for cr in corpus_rows]
+    corp_sent_cache: Dict[int, List[Tuple[List[MergeToken], str]]] = {}
+
+    def _get_corpus_sents(cid: int) -> List[Tuple[List[MergeToken], str]]:
+        if cid not in corp_sent_cache:
+            ctoks = _tokenize_plain_with_footnotes(corpus_rows[cid].tgt)
+            cspans = _split_tokens_into_sentences(ctoks)
+            corp_sent_cache[cid] = [(ctoks[a:b], _tokens_slice_surface(ctoks[a:b])) for a, b in cspans]
+        return corp_sent_cache[cid]
+
+    focus_rows: List[Tuple[Sequence[Union[str, RichExcelText]], int]] = [(
+        (
+            "序号", "所属分册", "段落序号", "摘自出处", "核查分类",
+            "更新后单语稿当前句（红字为与最新总库差异）",
+            "旧版底稿对应原句（红字为改前旧词）",
+            "最新三语总库对应原句（蓝字为最新译文）",
+            "中文原文参考", "来源总库文件 / 底表位置",
+        ),
+        1,
+    )]
+    benign_rows: List[Tuple[Sequence[Union[str, RichExcelText]], int]] = [(
+        (
+            "序号", "所属分册", "段落序号", "摘自出处", "匹配状态", "本句新旧总库是否有改点",
+            "更新后单语稿当前句/片段（红字为原书微调处）",
+            "最新三语总库对应句/片段（蓝字为总库原词）",
+            "来源总库文件 / 底表位置",
+        ),
+        1,
+    )]
+    all_audit_rows: List[Tuple[Sequence[Union[str, RichExcelText]], int]] = [(
+        (
+            "序号", "所属分册", "段落序号", "子段号", "摘自出处",
+            "回搜最新总库结果", "本次是否自动替换", "更新后单语稿引文片段", "匹配总库来源文件",
+        ),
+        1,
+    )]
+
+    cnt_exact = 0
+    cnt_case_or_quote = 0
+    cnt_benign_edit = 0
+    cnt_focus_human = 0
+    focus_seq = 0
+    benign_seq = 0
+    audit_seq = 0
+
+    is_baseline_mode = mode_name in ("baseline_exact_sentence", "baseline_three_way")
+
+    for b_idx, orig_bf in enumerate(book_files):
+        q_paras, plans_2d, _ = per_book_plans[b_idx]
+        for q_i, qp in enumerate(q_paras):
+            cite_vol = _extract_vol_num_hint(qp.citation_text)
+            non_empty_pairs = [
+                (s_i, qp.segments[s_i], plans_2d[q_i][s_i])
+                for s_i in range(len(qp.segments))
+                if qp.segments[s_i].clean_text.strip()
+            ]
+            # Expand any segment that has bare `…`/`……` ellipsis omission ONLY if whole segment is not exact/case match
+            sub_units: List[Tuple[str, RenderedSegmentPlan, RichSegment]] = []
+            for _si, seg_obj, pl_obj in non_empty_pairs:
+                cur_clean = _norm_ws_only(pl_obj.merged_clean_text if pl_obj.updated else seg_obj.clean_text)
+                ns_probe = _norm_compare_text(cur_clean)
+                be_probe: Optional[BaselineEntry] = (
+                    baseline_entries[pl_obj.matched_ref_id]
+                    if (is_baseline_mode and 0 <= pl_obj.matched_ref_id < len(baseline_entries))
+                    else None
+                )
+                lat_probe = be_probe.latest_tgt_norm if (be_probe and be_probe.matched_corpus) else ""
+                whole_hit = bool(
+                    (lat_probe and _check_segment_against_latest_norm(ns_probe, lat_probe))
+                    or corpus_index.find_exact_substring_hits(ns_probe)
+                )
+                if not whole_hit and ("…" in cur_clean or "..." in cur_clean):
+                    parts_e = [x.strip() for x in _BARE_ELLIPSIS_SUBSPLIT_RE.split(cur_clean) if x.strip()]
+                    if len(parts_e) >= 2 and all(len(x) >= 10 for x in parts_e):
+                        for pe in parts_e:
+                            sub_units.append((pe, pl_obj, seg_obj))
+                        continue
+                sub_units.append((cur_clean, pl_obj, seg_obj))
+
+            total_sub = max(1, len(sub_units))
+            for sub_idx, (cur_text, pl, orig_seg) in enumerate(sub_units, start=1):
+                audit_seq += 1
+                sub_lbl = f"{sub_idx}/{total_sub}"
+                rep_lbl = "是（已自动替换改点句）" if pl.updated else "否（保持原貌）"
+                ns_after = _norm_compare_text(cur_text)
+
+                be: Optional[BaselineEntry] = (
+                    baseline_entries[pl.matched_ref_id]
+                    if (is_baseline_mode and 0 <= pl.matched_ref_id < len(baseline_entries))
+                    else None
+                )
+                cr: Optional[CorpusRow] = (
+                    corpus_rows[pl.matched_ref_id]
+                    if (not is_baseline_mode and 0 <= pl.matched_ref_id < len(corpus_rows))
+                    else None
+                )
+
+                # Resolve latest target paragraph & source label
+                latest_norm = ""
+                src_label = ""
+                zh_ref_txt = ""
+                if be is not None and be.matched_corpus:
+                    latest_norm = be.latest_tgt_norm
+                    src_label = f"{be.src_file}（底表第{be.sheet_row_num}行）" if be.src_file else f"底表第{be.sheet_row_num}行"
+                    zh_ref_txt = be.latest_zh or be.old_zh
+                elif cr is not None:
+                    latest_norm = cr.tgt_norm
+                    src_label = cr.src_file
+                    zh_ref_txt = cr.zh
+
+                # Also fallback search `corpus_index` directly if `latest_norm` wasn't matched or didn't contain `ns_after`
+                exact_cids = corpus_index.find_exact_substring_hits(ns_after)
+                if exact_cids:
+                    cnt_exact += 1
+                    best_c_src = src_label or corpus_rows[exact_cids[0]].src_file
+                    all_audit_rows.append(((
+                        str(audit_seq), orig_bf.name, f"P{qp.para_idx}", sub_lbl, qp.citation_text,
+                        "Match (完全匹配)", rep_lbl, cur_text, best_c_src,
+                    ), 0))
+                    continue
+
+                if not latest_norm:
+                    c_best_i, c_best_sc = corpus_index.find_best_with_context(
+                        ns_after, corp_vols, corp_srcs, cite_vol=cite_vol
+                    )
+                    if c_best_i >= 0 and c_best_sc >= 0.58:
+                        cr = corpus_rows[c_best_i]
+                        latest_norm = cr.tgt_norm
+                        src_label = cr.src_file
+                        zh_ref_txt = cr.zh
+
+                seg_tier = _check_segment_against_latest_norm(ns_after, latest_norm)
+                if seg_tier == "EXACT":
+                    cnt_exact += 1
+                    all_audit_rows.append(((
+                        str(audit_seq), orig_bf.name, f"P{qp.para_idx}", sub_lbl, qp.citation_text,
+                        "Match (完全匹配)", rep_lbl, cur_text, src_label,
+                    ), 0))
+                    continue
+
+                if seg_tier in ("INIT_CASE", "QUOTE_OR_DASH"):
+                    cnt_case_or_quote += 1
+                    st_desc = "仅首字母大小写差异（无需修改）" if seg_tier == "INIT_CASE" else "仅末尾闭合引号/破折号微调（无需修改）"
+                    all_audit_rows.append(((
+                        str(audit_seq), orig_bf.name, f"P{qp.para_idx}", sub_lbl, qp.citation_text,
+                        st_desc, rep_lbl, cur_text, src_label,
+                    ), 0))
+                    continue
+
+                # Unmatched in corpus at all?
+                if not latest_norm:
+                    cnt_focus_human += 1
+                    focus_seq += 1
+                    focus_rows.append(((
+                        str(focus_seq), orig_bf.name, f"P{qp.para_idx}", qp.citation_text,
+                        "⚠️ 未在最新总库检索到匹配段落",
+                        cur_text, "（未匹配到底表段落）", "（请人工在总库核查该段出处）",
+                        orig_seg.tmpl_hint.zh_seg if orig_seg.tmpl_hint else "",
+                        src_label or "未匹配",
+                    ), 3))
+                    all_audit_rows.append(((
+                        str(audit_seq), orig_bf.name, f"P{qp.para_idx}", sub_lbl, qp.citation_text,
+                        "⚠️ 未匹配总库（需人工核查）", rep_lbl, cur_text, "未匹配",
+                    ), 3))
+                    continue
+
+                # Tier 3: Inspect non-verbatim sentence(s) inside `cur_text` individually!
+                cur_toks = _tokenize_plain_with_footnotes(cur_text)
+                cur_sents = [
+                    (cur_toks[a:b], _tokens_slice_surface(cur_toks[a:b]))
+                    for a, b in _split_tokens_into_sentences(cur_toks)
+                ]
+                if not cur_sents:
+                    cur_sents = [(cur_toks, cur_text)]
+
+                has_unreplaced_changed_sent = False
+                if be is not None and be.matched_corpus:
+                    if not be.changed:
+                        # Entire paragraph is 100% unchanged between Old Baseline and Latest Corpus!
+                        o_toks_all = _tokenize_plain_with_footnotes(be.latest_tgt)
+                        c_sents_all = [
+                            (o_toks_all[a:b], _tokens_slice_surface(o_toks_all[a:b]))
+                            for a, b in _split_tokens_into_sentences(o_toks_all)
+                        ]
+                        for bs_toks, bs_surf in cur_sents:
+                            bs_n = _norm_compare_text(bs_surf)
+                            if _check_segment_against_latest_norm(bs_n, latest_norm):
+                                continue
+                            best_cs_surf = bs_surf
+                            if c_sents_all:
+                                best_cs_surf = max(
+                                    c_sents_all,
+                                    key=lambda cs_it: _token_slices_similarity(bs_toks, cs_it[0]),
+                                )[1]
+                            rich_bk, rich_cp = _build_word_diff_rich_pair(bs_surf, best_cs_surf)
+                            benign_seq += 1
+                            benign_rows.append(((
+                                str(benign_seq), orig_bf.name, f"P{qp.para_idx}", qp.citation_text,
+                                "近似匹配（原书改主语/删连词/局部微调）",
+                                "本段无改点（无需修改）",
+                                rich_bk, rich_cp, src_label,
+                            ), 0))
+                        cnt_benign_edit += 1
+                        all_audit_rows.append(((
+                            str(audit_seq), orig_bf.name, f"P{qp.para_idx}", sub_lbl, qp.citation_text,
+                            "近似匹配（原书微调 · 本段无改点）", rep_lbl, cur_text, src_label,
+                        ), 0))
+                        continue
+
+                    # `be.changed` is True! Check each differing sentence against `aligned_by_row[be.row_idx]`
+                    ap_list = aligned_by_row.get(be.row_idx, [])
+                    for bs_toks, bs_surf in cur_sents:
+                        bs_n = _norm_compare_text(bs_surf)
+                        if _check_segment_against_latest_norm(bs_n, latest_norm):
+                            continue
+                        bs_strip = _strip_terminal_balancing_quote_norm(bs_n)
+                        bs_low = bs_strip[:1].lower() + bs_strip[1:] if bs_strip else ""
+
+                        best_ap: Optional[AlignedSentencePair] = None
+                        # 1. Substring containment check (e.g. post-colon cut or connector deletion)
+                        for ap in ap_list:
+                            ap_on = _norm_compare_text(ap.old_surface)
+                            if bs_strip and (bs_strip in ap_on or bs_low in ap_on):
+                                best_ap = ap
+                                break
+                        # 2. Token similarity fallback
+                        if best_ap is None and ap_list:
+                            best_ap = max(
+                                ap_list,
+                                key=lambda ap: max(
+                                    _token_slices_similarity(bs_toks, ap.old_toks),
+                                    _token_slices_similarity(bs_toks, ap.new_toks),
+                                ),
+                            )
+
+                        if best_ap is not None and best_ap.changed:
+                            has_unreplaced_changed_sent = True
+                            focus_seq += 1
+                            rich_bk_vs_new, rich_new_vs_bk = _build_word_diff_rich_pair(bs_surf, best_ap.new_surface)
+                            rich_old_vs_new, _ = _build_word_diff_rich_pair(best_ap.old_surface, best_ap.new_surface)
+                            focus_rows.append(((
+                                str(focus_seq), orig_bf.name, f"P{qp.para_idx}", qp.citation_text,
+                                "⚠️ 本句有截取/改主语微调，且总库本句有新改点",
+                                rich_bk_vs_new,
+                                rich_old_vs_new,
+                                rich_new_vs_bk,
+                                (orig_seg.tmpl_hint.zh_seg if (orig_seg.tmpl_hint and orig_seg.tmpl_hint.zh_seg) else zh_ref_txt)[:600],
+                                src_label,
+                            ), 3))
+                        elif best_ap is not None:
+                            benign_seq += 1
+                            rich_bk, rich_cp = _build_word_diff_rich_pair(bs_surf, best_ap.new_surface)
+                            benign_rows.append(((
+                                str(benign_seq), orig_bf.name, f"P{qp.para_idx}", qp.citation_text,
+                                "近似匹配（原书改主语/删连词 · 同段他句有改）",
+                                "本句无改点（无需修改）",
+                                rich_bk, rich_cp, src_label,
+                            ), 0))
+
+                    if has_unreplaced_changed_sent:
+                        cnt_focus_human += 1
+                        all_audit_rows.append(((
+                            str(audit_seq), orig_bf.name, f"P{qp.para_idx}", sub_lbl, qp.citation_text,
+                            "⚠️ 近似匹配（本句有新改点未硬替 · 需核对）", rep_lbl, cur_text, src_label,
+                        ), 3))
+                    else:
+                        cnt_benign_edit += 1
+                        all_audit_rows.append(((
+                            str(audit_seq), orig_bf.name, f"P{qp.para_idx}", sub_lbl, qp.citation_text,
+                            "近似匹配（原书微调 · 本句无改点）", rep_lbl, cur_text, src_label,
+                        ), 0))
+                else:
+                    # Mode B fallback (no old baseline provided): show diff against closest sentence in `cr`
+                    c_sents_b = _get_corpus_sents(cr.row_id) if cr is not None else []
+                    for bs_toks, bs_surf in cur_sents:
+                        bs_n = _norm_compare_text(bs_surf)
+                        if _check_segment_against_latest_norm(bs_n, latest_norm):
+                            continue
+                        best_cs_surf = (
+                            max(c_sents_b, key=lambda cs_it: _token_slices_similarity(bs_toks, cs_it[0]))[1]
+                            if c_sents_b else ""
+                        )
+                        rich_bk, rich_cp = _build_word_diff_rich_pair(bs_surf, best_cs_surf)
+                        focus_seq += 1
+                        focus_rows.append(((
+                            str(focus_seq), orig_bf.name, f"P{qp.para_idx}", qp.citation_text,
+                            "近似匹配（无旧版底表模式 · 请核对主语/截取）",
+                            rich_bk, "（无历史底表）", rich_cp,
+                            zh_ref_txt[:600], src_label,
+                        ), 3))
+                    cnt_focus_human += 1
+                    all_audit_rows.append(((
+                        str(audit_seq), orig_bf.name, f"P{qp.para_idx}", sub_lbl, qp.citation_text,
+                        "近似匹配（请核对）", rep_lbl, cur_text, src_label,
+                    ), 3))
+
+    if focus_seq == 0:
+        focus_rows.append(((
+            "—", "全部单语书", "—", "—", "✅ 全部通过",
+            "全书所有神话引文均已 100% 匹配最新总库，或已确认局部改主语/删连词句在本次总库中无改点，无需人工补改！",
+            "", "", "", "",
+        ), 4))
+
+    saved_ver_xlsx = _write_multi_sheet_xlsx(
+        out_xlsx_path,
+        sheets=[
+            (
+                "需重点核对(有新改点未替)",
+                focus_rows,
+                (7.0, 26.0, 10.0, 32.0, 28.0, 48.0, 48.0, 48.0, 38.0, 28.0),
+            ),
+            (
+                "原书微调(本句本次无改点)",
+                benign_rows,
+                (7.0, 26.0, 10.0, 32.0, 28.0, 20.0, 50.0, 50.0, 28.0),
+            ),
+            (
+                "全书神话引文回搜总表",
+                all_audit_rows,
+                (8.0, 26.0, 10.0, 9.0, 32.0, 30.0, 18.0, 58.0, 30.0),
+            ),
+        ],
+    )
+    stats = {
+        "total_verified_subsegments": audit_seq,
+        "exact_match_count": cnt_exact,
+        "case_or_quote_only_count": cnt_case_or_quote,
+        "benign_book_edit_no_change_count": cnt_benign_edit,
+        "focus_need_human_check_count": focus_seq,
+        "focus_need_human_segments_count": cnt_focus_human,
+    }
+    return saved_ver_xlsx, stats
+
 
 def _run_closed_loop_self_check(
     book_files: Sequence[Path],
@@ -4232,7 +5696,7 @@ def run_book_update_pipeline(
     date_suffix: str = "",
     export_highlight_copy: bool = True,
     export_baseline_snapshot: bool = True,
-    insert_word_comments: bool = True,
+    insert_word_comments: bool = False,
     enable_ai_conflict_assist: bool = True,
     api_key_pool: Any = None,
     model_name: str = "gemini-2.5-flash",
@@ -4362,8 +5826,10 @@ def run_book_update_pipeline(
         except Exception as ex:
             _log(f"⚠️ 读取中英摘编模板失败（将继续使用纯总库检索）：{ex}")
 
-    has_baseline = bool(eff_baseline_path is not None and eff_baseline_path.is_file())
-    mode_name = "baseline_three_way" if has_baseline else "direct_corpus"
+    has_baseline_table = bool(eff_baseline_path is not None and eff_baseline_path.is_file())
+    has_baseline_dir = bool(eff_baseline_path is not None and eff_baseline_path.is_dir())
+    has_baseline = has_baseline_table or has_baseline_dir
+    mode_name = "baseline_exact_sentence" if has_baseline else "direct_corpus"
     selected_baseline_label = ""
 
     exact_unchanged_count = 0
@@ -4373,6 +5839,8 @@ def run_book_update_pipeline(
     preserved_book_edits_count = 0
     manual_review_items: List[Dict[str, Any]] = []
     raw_sentence_diffs: List[Dict[str, Any]] = []
+    all_corpus_changed_sent_records: List[Dict[str, Any]] = []
+    aligned_by_row: Dict[int, List[AlignedSentencePair]] = {}
 
     # Track per-book plans for surgical DOCX writing & closed-loop self-check
     per_book_plans: List[Tuple[List[BookParagraphQuote], List[List[RenderedSegmentPlan]], Dict[int, str]]] = []
@@ -4383,145 +5851,175 @@ def run_book_update_pipeline(
     baseline_entries: List[BaselineEntry] = []
     baseline_groups: List[Dict[str, Any]] = []
 
-    if mode_name == "baseline_three_way":
+    if mode_name == "baseline_exact_sentence":
         base_p = eff_baseline_path  # type: ignore[assignment]
         assert base_p is not None
-        _prog(35.0, f"正在读取《神话段落检查底表》：{base_p.name}...")
-        baseline_raw_rows = _read_table_rows_any(base_p)
-        baseline_groups = _detect_groups_from_rows(baseline_raw_rows)
-        if not baseline_groups:
-            raise ValueError(f"无法在检查底表第 1 行识别到有效的三语版本列组：{base_p.name}")
-
-        want_lbl = (baseline_group_label or "auto").strip()
-        chosen_grp: Optional[Dict[str, Any]] = None
-        if want_lbl.lower() != "auto":
-            chosen_grp = next((g for g in baseline_groups if str(g["label"]).strip() == want_lbl), None)
-        if chosen_grp is None:
-            chosen_grp = _auto_select_baseline_group(
-                baseline_groups,
-                baseline_raw_rows,
-                sample_seg_norms,
-                book_files,
+        if has_baseline_dir:
+            _prog(35.0, f"正在读取旧版 Word 神话库目录：{base_p.name}...")
+            selected_baseline_label = f"旧版Word库({base_p.name})"
+            baseline_entries = _load_old_docx_corpus_as_baseline(
+                old_dir=base_p,
+                corpus_rows=corpus_rows,
+                zh_map=zh_map,
+                en_map=en_map,
+                zh_index=zh_index,
+                corpus_index=corpus_index,
+                log_fn=_log,
             )
-        selected_baseline_label = str(chosen_grp["label"])
-        zc, ec, tc = int(chosen_grp["zh_col"]), int(chosen_grp["en_col"]), int(chosen_grp["tgt_col"])
-        _log(f"🎯 底表基准版本列已选定：【{selected_baseline_label}】（第 {zc + 1}-{tc + 1} 列）")
+        else:
+            _prog(35.0, f"正在读取《旧版神话段落底表》：{base_p.name}...")
+            baseline_raw_rows = _read_table_rows_any(base_p)
+            baseline_groups = _detect_groups_from_rows(baseline_raw_rows)
+            if not baseline_groups:
+                raise ValueError(f"无法在旧版底表第 1 行识别到有效的版本列组：{base_p.name}")
 
-        # Match every baseline row to latest trilingual corpus
-        _prog(44.0, "正在将检查底表全部段落与最新三语总库对齐比对...")
-        header_has_cjk_data = (
-            len(baseline_groups) == 1
-            and baseline_groups[0]["label"] == "默认列(1-3)"
-            and _CJK_RE.search(str(baseline_raw_rows[0][0] if baseline_raw_rows and baseline_raw_rows[0] else ""))
-        )
-        data_start_r = 0 if header_has_cjk_data else 1
+            want_lbl = (baseline_group_label or "auto").strip()
+            chosen_grp: Optional[Dict[str, Any]] = None
+            if want_lbl.lower() != "auto":
+                chosen_grp = next((g for g in baseline_groups if str(g["label"]).strip() == want_lbl), None)
+            if chosen_grp is None:
+                chosen_grp = _auto_select_baseline_group(
+                    baseline_groups,
+                    baseline_raw_rows,
+                    sample_seg_norms,
+                    book_files,
+                )
+            selected_baseline_label = str(chosen_grp["label"])
+            zc, ec, tc = int(chosen_grp["zh_col"]), int(chosen_grp["en_col"]), int(chosen_grp["tgt_col"])
+            _log(f"🎯 旧版底表基准列已选定：【{selected_baseline_label}】（外文位于第 {tc + 1} 列）")
 
-        for r_idx, row in enumerate(baseline_raw_rows[data_start_r:]):
-            oz = str(row[zc] if zc < len(row) else "")
-            oe = str(row[ec] if ec < len(row) else "")
-            ot = str(row[tc] if tc < len(row) else "")
-            ozn = _norm_compare_text(oz)
-            oen = _norm_compare_text(oe)
-            otn = _norm_compare_text(ot)
-            w_low = _extract_words_lower(otn)
-
-            hit = zh_map.get(ozn) if ozn else None
-            if hit is None and oen:
-                hit = en_map.get(oen)
-            if hit is None and ozn:
-                z_best_i, z_sc = zh_index.find_best(ozn)
-                if z_best_i >= 0 and z_sc >= 0.90:
-                    hit = corpus_rows[z_best_i]
-
-            be = BaselineEntry(
-                row_idx=r_idx,
-                sheet_row_num=r_idx + data_start_r + 1,
-                old_zh=oz,
-                old_en=oe,
-                old_tgt=ot,
-                old_zh_norm=ozn,
-                old_en_norm=oen,
-                old_tgt_norm=otn,
-                words_low=w_low,
-                word_set=set(w_low),
+            # Match every baseline row to latest trilingual corpus
+            _prog(42.0, "正在将旧版底表全部段落与最新三语总库逐段精准配对...")
+            header_has_cjk_data = (
+                len(baseline_groups) == 1
+                and baseline_groups[0]["label"] == "默认列(1-3)"
+                and _CJK_RE.search(str(baseline_raw_rows[0][0] if baseline_raw_rows and baseline_raw_rows[0] else ""))
             )
-            if hit is not None:
-                be.matched_corpus = True
-                be.latest_zh = hit.zh
-                be.latest_en = hit.en
-                be.latest_tgt = hit.tgt
-                be.latest_tgt_norm = hit.tgt_norm
-                be.src_file = hit.src_file
-                be.changed = bool(otn and hit.tgt_norm and otn != hit.tgt_norm)
-            else:
-                be.latest_zh = oz
-                be.latest_en = oe
-                be.latest_tgt = ot
-                be.latest_tgt_norm = otn
-                be.changed = False
-            baseline_entries.append(be)
+            data_start_r = 0 if header_has_cjk_data else 1
+
+            for r_idx, row in enumerate(baseline_raw_rows[data_start_r:]):
+                oz = str(row[zc] if zc < len(row) else "")
+                oe = str(row[ec] if ec < len(row) else "")
+                ot = str(row[tc] if tc < len(row) else "")
+                ozn = _norm_compare_text(oz)
+                oen = _norm_compare_text(oe)
+                otn = _norm_compare_text(ot)
+                w_low = _extract_words_lower(otn)
+
+                hit: Optional[CorpusRow] = None
+                if not _is_non_god_footnote_row(ozn, ot, otn):
+                    hit = zh_map.get(ozn) if ozn else None
+                    if hit is None and oen and len(oen) >= 20:
+                        hit = en_map.get(oen)
+                    if hit is None and ozn:
+                        z_best_i, z_sc = zh_index.find_best(ozn)
+                        if z_best_i >= 0 and z_sc >= 0.90:
+                            hit = corpus_rows[z_best_i]
+
+                be = BaselineEntry(
+                    row_idx=r_idx,
+                    sheet_row_num=r_idx + data_start_r + 1,
+                    old_zh=oz,
+                    old_en=oe,
+                    old_tgt=ot,
+                    old_zh_norm=ozn,
+                    old_en_norm=oen,
+                    old_tgt_norm=otn,
+                    words_low=w_low,
+                    word_set=set(w_low),
+                )
+                if hit is not None:
+                    be.matched_corpus = True
+                    be.latest_zh = hit.zh
+                    be.latest_en = hit.en
+                    be.latest_tgt = hit.tgt
+                    be.latest_tgt_norm = hit.tgt_norm
+                    be.src_file = hit.src_file
+                    be.rel_path = hit.rel_path
+                    be.vol_num = hit.vol_num
+                    be.changed = bool(otn and hit.tgt_norm and otn != hit.tgt_norm)
+                else:
+                    be.latest_zh = oz
+                    be.latest_en = oe
+                    be.latest_tgt = ot
+                    be.latest_tgt_norm = otn
+                    be.changed = False
+                baseline_entries.append(be)
 
         changed_corpus_paras_count = sum(1 for be in baseline_entries if be.changed)
         _log(
-            f"🔍 底表共 {len(baseline_entries)} 段：总库完全未改 {len(baseline_entries) - changed_corpus_paras_count} 段"
-            f"（将 100% 原样保留），总库外文实质改动 {changed_corpus_paras_count} 段。"
+            f"🔍 旧版共 {len(baseline_entries)} 段：新旧完全一致 {len(baseline_entries) - changed_corpus_paras_count} 段"
+            f"（100% 跳过不触碰），存在译文改点 {changed_corpus_paras_count} 段。"
+        )
+
+        # Step 1: Extract complete, non-misaligned sentence-level pairs (`1:1`, `1:N` split, `N:1` merge)
+        _prog(46.0, "正在提取新旧改动段落的完整句级对照（含 1拆N / N合1 防错位对齐）...")
+        aligned_by_row = _align_all_changed_baseline_paragraphs(
+            baseline_entries=baseline_entries,
+            eff_pool=eff_pool,
+            model_name=model_name,
+            api_mode=api_mode,
+            log_fn=_log,
+            prog_fn=_prog,
         )
 
         base_index = _FastParagraphIndex(
             [be.old_tgt_norm for be in baseline_entries],
             [be.words_low for be in baseline_entries],
         )
-        changed_tok_cache: Dict[int, Tuple[List[MergeToken], List[MergeToken]]] = {}
-        for be in baseline_entries:
-            if be.changed:
-                changed_tok_cache[be.row_idx] = (
-                    _tokenize_plain_with_footnotes(be.old_tgt),
-                    _tokenize_plain_with_footnotes(be.latest_tgt),
-                )
+        base_vols = [be.vol_num for be in baseline_entries]
+        base_srcs = [be.src_file for be in baseline_entries]
 
         ref_books_by_row: Dict[int, Counter[str]] = defaultdict(Counter)
         row_in_slice_updated: Set[int] = set()
-        row_in_slice_conflict: Set[int] = set()
+        sent_hit_counter: Counter[Tuple[int, str, str]] = Counter()
 
-        # 3A. Merge every book segment in Mode A
+        # Step 2: Lock each book quote paragraph (with volume + citation-block disambiguation) & replace verbatim sentences ONLY!
         for b_idx, (bf, _members, _root, q_paras, fn_notes) in enumerate(parsed_books):
-            pct = 52.0 + (b_idx / max(1, len(parsed_books))) * 22.0
-            _prog(pct, f"正在三路合并第 {b_idx + 1}/{len(parsed_books)} 册：{bf.name}...")
+            pct = 54.0 + (b_idx / max(1, len(parsed_books))) * 22.0
+            _prog(pct, f"正在锁定段落并精准替换第 {b_idx + 1}/{len(parsed_books)} 册：{bf.name}...")
             book_short = bf.stem
-            book_plans_2d: List[List[RenderedSegmentPlan]] = []
 
+            # Pre-group by `citation_para_idx` so unambiguous longer paragraphs in a citation block disambiguate short sibling quotes!
+            block_sib_srcs: Dict[int, Set[str]] = defaultdict(set)
+            block_sib_rows: Dict[int, List[int]] = defaultdict(list)
+            for qp_pre in q_paras:
+                for seg_pre in qp_pre.segments:
+                    ns_pre = _norm_compare_text(seg_pre.clean_text)
+                    if len(ns_pre) >= 40:
+                        ex_h = base_index.find_exact_substring_hits(ns_pre)
+                        if len(ex_h) == 1:
+                            r0_i = ex_h[0]
+                            if baseline_entries[r0_i].src_file:
+                                block_sib_srcs[qp_pre.citation_para_idx].add(baseline_entries[r0_i].src_file)
+                            block_sib_rows[qp_pre.citation_para_idx].append(r0_i)
+
+            book_plans_2d: List[List[RenderedSegmentPlan]] = []
             for qp in q_paras:
+                cite_vol = _extract_vol_num_hint(qp.citation_text)
+                sib_srcs = block_sib_srcs.get(qp.citation_para_idx)
+                sib_rows = block_sib_rows.get(qp.citation_para_idx)
                 seg_plans_for_p: List[RenderedSegmentPlan] = []
+
                 for seg in qp.segments:
                     if not seg.clean_text.strip():
                         seg_plans_for_p.append(RenderedSegmentPlan(updated=False, merged_clean_text=seg.clean_text))
                         continue
 
                     ns = _norm_compare_text(seg.clean_text)
-                    best_ri, conf = base_index.find_best(ns)
-                    if best_ri < 0 or conf < 0.60:
+                    best_ri, conf = base_index.find_best_with_context(
+                        ns,
+                        doc_vols=base_vols,
+                        doc_src_files=base_srcs,
+                        cite_vol=cite_vol,
+                        sibling_src_files=sib_srcs,
+                        sibling_row_idxs=sib_rows,
+                    )
+                    if best_ri < 0 or conf < 0.58:
                         c_ri, c_conf = corpus_index.find_best(ns)
                         if c_ri >= 0 and c_conf == 1.0:
                             exact_unchanged_count += 1
-                            seg_plans_for_p.append(RenderedSegmentPlan(updated=False, merged_clean_text=seg.clean_text))
-                            continue
-                        m_item = {
-                            "book_name": bf.name,
-                            "para_idx": qp.para_idx,
-                            "citation": qp.citation_text,
-                            "book_snippet": _norm_ws_only(_format_segment_with_footnotes_visible(seg)),
-                            "old_snippet": "（未在检查底表中匹配到高置信度段落）",
-                            "new_snippet": "",
-                            "suggested_text": _norm_ws_only(_format_segment_with_footnotes_visible(seg)),
-                            "reason": "未在《神话段落检查底表》中匹配到对应段落，已原样保留并请人工核查",
-                            "zh_ref": seg.tmpl_hint.zh_seg if seg.tmpl_hint else "",
-                        }
-                        manual_review_items.append(m_item)
-                        seg_plans_for_p.append(RenderedSegmentPlan(
-                            updated=False,
-                            merged_clean_text=seg.clean_text,
-                            manual_review_item=m_item,
-                        ))
+                        seg_plans_for_p.append(RenderedSegmentPlan(updated=False, merged_clean_text=seg.clean_text))
                         continue
 
                     be = baseline_entries[best_ri]
@@ -4535,87 +6033,79 @@ def run_book_update_pipeline(
                         continue
 
                     ref_books_by_row[best_ri][book_short] += 1
-                    old_toks, new_toks = changed_tok_cache[best_ri]
-                    bk_toks = _tokenize_rich_segment(seg, fallback_rpr=qp.base_rpr)
-                    s0, s1 = _locate_excerpt_slice_in_tokens(old_toks, bk_toks, tmpl_hint=seg.tmpl_hint)
-                    n0, n1 = _project_slice_to_new_tokens(old_toks, new_toks, s0, s1)
-                    old_slice = old_toks[s0:s1]
-                    new_slice = new_toks[n0:n1]
-
-                    if [t.core for t in old_slice] == [t.core for t in new_slice]:
-                        outside_excerpt_skipped_count += 1
-                        seg_plans_for_p.append(RenderedSegmentPlan(
-                            updated=False,
-                            merged_clean_text=seg.clean_text,
-                            matched_ref_id=best_ri,
-                            outside_excerpt_skipped=True,
-                        ))
-                        continue
-
-                    plan = _three_way_merge_segment(
+                    ap_for_row = aligned_by_row.get(best_ri, [])
+                    plan, rep_sents = _exact_replace_locked_segment(
                         seg=seg,
                         base_rpr=qp.base_rpr,
-                        old_slice=old_slice,
-                        new_slice=new_slice,
-                        book_meta=(bf.name, qp.para_idx, qp.citation_text),
-                        enable_ai_conflict_assist=bool(eff_pool is not None),
-                        api_key_pool=eff_pool,
-                        model_name=model_name,
-                        log_fn=_log,
+                        aligned_pairs=ap_for_row,
                     )
                     plan.matched_ref_id = best_ri
-                    plan = _sanity_validate_segment_plan(seg, plan, (bf.name, qp.para_idx, qp.citation_text))
                     preserved_book_edits_count += plan.preserved_edits_count
-
-                    if plan.manual_review_item is not None:
-                        manual_review_items.append(plan.manual_review_item)
-                        row_in_slice_conflict.add(best_ri)
 
                     if plan.updated:
                         updated_quotes_count += 1
                         row_in_slice_updated.add(best_ri)
-                        vis_before = _format_segment_with_footnotes_visible(seg)
-                        vis_after = _format_pieces_with_footnotes_visible(plan.pieces)
-                        sent_pairs = _extract_sentence_diff_pairs(vis_before, vis_after)
-                        status_lbl = "AI融合(待复核)" if plan.manual_review_item else "已自动同步"
-                        rem_parts: List[str] = [f"底表第{be.sheet_row_num}行"]
-                        if plan.preserved_edits_count > 0:
-                            rem_parts.append(f"已保留原书局部微调 {plan.preserved_edits_count} 处")
-                        if seg.footnotes:
-                            rem_parts.append("已保留原书上标页下注")
-                        for sb_s, sa_s in sent_pairs:
+                        loc_tag = f"旧库:{Path(be.rel_path).name}" if has_baseline_dir else f"底表第{be.sheet_row_num}行"
+                        for sb_s, sa_s, align_lbl in rep_sents:
+                            sent_hit_counter[(best_ri, sb_s, sa_s)] += 1
+                            rem_parts = [loc_tag]
+                            if plan.preserved_edits_count > 0:
+                                rem_parts.append("同段改主语/删词句已原样保护")
+                            if seg.footnotes:
+                                rem_parts.append("已保留原书上标页下注")
                             raw_sentence_diffs.append({
                                 "book_name": bf.name,
                                 "para_label": f"P{qp.para_idx}",
                                 "citation": qp.citation_text,
                                 "before_sent": sb_s,
                                 "after_sent": sa_s,
-                                "status": status_lbl,
+                                "align_mode": align_lbl,
+                                "status": "原句精准替换",
                                 "remark": "；".join(rem_parts),
                             })
                     else:
-                        if plan.manual_review_item is None:
+                        if plan.outside_excerpt_skipped:
+                            outside_excerpt_skipped_count += 1
+                        else:
                             exact_unchanged_count += 1
 
                     seg_plans_for_p.append(plan)
                 book_plans_2d.append(seg_plans_for_p)
             per_book_plans.append((q_paras, book_plans_2d, fn_notes))
 
+        # Populate `all_corpus_changed_sent_records` (Sheet 2 of `改前改后句子对照表`) & `para_summary_records` (`涉及改点段落汇总表`)
         for be in baseline_entries:
             if not be.changed:
                 continue
+            loc_str = f"旧库:{Path(be.rel_path).name}" if has_baseline_dir else f"第 {be.sheet_row_num} 行"
+            for ap in aligned_by_row.get(be.row_idx, []):
+                if not ap.changed:
+                    continue
+                hit_c = sent_hit_counter.get((be.row_idx, ap.old_surface.strip(), ap.new_surface.strip()), 0)
+                all_corpus_changed_sent_records.append({
+                    "sheet_row": loc_str,
+                    "src_file": be.src_file or "最新总库",
+                    "align_mode": _format_align_mode_label(ap.old_sent_count, ap.new_sent_count),
+                    "hit_count": str(hit_c),
+                    "old_sent": ap.old_surface.strip(),
+                    "new_sent": ap.new_surface.strip(),
+                })
+
             ref_counter = ref_books_by_row.get(be.row_idx)
-            if not ref_counter:
+            if not ref_counter and len(baseline_entries) > 2500:
                 continue
-            ref_desc = "；".join(f"{bk} ({cnt}次)" for bk, cnt in ref_counter.items())
+            ref_desc = (
+                "；".join(f"{bk} ({cnt}次)" for bk, cnt in ref_counter.items())
+                if ref_counter else "当前单语书未检出引用"
+            )
             if be.row_idx in row_in_slice_updated:
-                scope_desc = "是（已同步更新单语稿截取片段）"
-            elif be.row_idx in row_in_slice_conflict:
-                scope_desc = "是（涉及重叠冲突，已列入人工复核清单）"
+                scope_desc = "是（已锁定段落执行原句精准替换）"
+            elif ref_counter:
+                scope_desc = "总库他句有改（本处未摘取，或涉局部改主语详见复查核对表）"
             else:
-                scope_desc = "总库他处有改，本处截取范围未涉及（无需修改）"
+                scope_desc = "未在当前单语书引用"
             para_summary_records.append({
-                "sheet_row": f"第 {be.sheet_row_num} 行",
+                "sheet_row": loc_str,
                 "src_file": be.src_file or "总库匹配",
                 "ref_desc": ref_desc,
                 "scope_desc": scope_desc,
@@ -4991,74 +6481,128 @@ def run_book_update_pipeline(
     for det in self_check_details:
         _log(f"  🔍 [{det['book_name']}] {det['message']}")
 
+    # 5.5 Step 3: Post-Update Full Quote Search Back Against Latest Trilingual Corpus (`五大项引文回搜最新总库_人工复查核对表`)
+    _prog(91.0, "正在将更新后五大项全部神话引文回搜最新总库，生成《人工复查核对表》...")
+    verification_report_xlsx, ver_stats = _export_post_update_verification_xlsx(
+        out_xlsx_path=out_p / f"五大项引文回搜最新总库_人工复查核对表_{eff_date}.xlsx",
+        book_files=book_files,
+        per_book_plans=per_book_plans,
+        mode_name=mode_name,
+        baseline_entries=baseline_entries,
+        aligned_by_row=aligned_by_row,
+        corpus_rows=corpus_rows,
+        corpus_index=corpus_index,
+    )
+    _log(
+        f"🔎 引文回搜最新总库核对完成（共 {ver_stats['total_verified_subsegments']} 处引文子段）："
+        f"完全匹配(Match) {ver_stats['exact_match_count']} 处 ｜ "
+        f"仅大小写/闭合引号微调 {ver_stats['case_or_quote_only_count']} 处 ｜ "
+        f"原书改主语/删词(本句无改点) {ver_stats['benign_book_edit_no_change_count']} 处 ｜ "
+        f"需重点核对(有新改点未硬替) {ver_stats['focus_need_human_check_count']} 条 -> {verification_report_xlsx.name}"
+    )
+
     # 6. Export Excel & CSV Reports
-    _prog(94.0, "正在导出《改前改后句子对照表》《涉及改点段落汇总表》与最新《神话段落检查底表》快照...")
+    _prog(95.0, "正在导出《改前改后句子对照表》《涉及改点段落汇总表》与最新《神话段落检查底表》快照...")
 
     # Count cross-book occurrences of each changed sentence pair
     sent_pair_freq: Counter[Tuple[str, str]] = Counter(
         (item["before_sent"], item["after_sent"]) for item in raw_sentence_diffs
     )
     updated_sentences_count = len(raw_sentence_diffs)
-    manual_review_count = len(manual_review_items)
+    manual_review_count = (
+        int(ver_stats["focus_need_human_check_count"])
+        if mode_name == "baseline_exact_sentence"
+        else len(manual_review_items)
+    )
 
-    # Workbook 1: `改前改后句子对照表_{eff_date}.xlsx` (3 sheets)
-    s1_rows: List[Tuple[Sequence[str], int]] = [(
-        ("序号", "所属分册", "段落序号", "摘自出处", "改前句子（单语稿原句）", "改后句子（更新后句）", "同句全书引用次数", "状态", "备注"),
+    # Workbook 1: `改前改后句子对照表_{eff_date}.xlsx` (3 sheets with inline red/blue word diff)
+    s1_rows: List[Tuple[Sequence[Union[str, RichExcelText]], int]] = [(
+        (
+            "序号", "所属分册", "段落序号", "摘自出处",
+            "改前句子（旧稿完整句 · 红字为改前）",
+            "改后句子（最新完整句 · 蓝字为改后）",
+            "句子对齐方式", "同句全书替换次数", "状态", "备注",
+        ),
         1,
     )]
     for idx_s, item in enumerate(raw_sentence_diffs, start=1):
         freq = sent_pair_freq[(item["before_sent"], item["after_sent"])]
+        rich_b, rich_a = _build_word_diff_rich_pair(item["before_sent"], item["after_sent"])
         s1_rows.append(((
             str(idx_s),
             item["book_name"],
             item["para_label"],
             item["citation"],
-            item["before_sent"],
-            item["after_sent"],
+            rich_b,
+            rich_a,
+            str(item.get("align_mode") or "1句→1句"),
             str(freq),
             item["status"],
             item["remark"],
         ), 0))
 
-    s2_rows: List[Tuple[Sequence[str], int]] = [(
-        ("序号", "所属分册", "段落序号", "摘自出处", "单语稿当前片段", "旧版总库对应句", "最新总库对应句", "建议处理后文本", "复核原因"),
-        1,
-    )]
-    for idx_m, m_it in enumerate(manual_review_items, start=1):
-        s2_rows.append(((
-            str(idx_m),
-            str(m_it.get("book_name") or ""),
-            f"P{m_it.get('para_idx', '')}",
-            str(m_it.get("citation") or ""),
-            str(m_it.get("book_snippet") or ""),
-            str(m_it.get("old_snippet") or ""),
-            str(m_it.get("new_snippet") or ""),
-            str(m_it.get("suggested_text") or ""),
-            str(m_it.get("reason") or ""),
-        ), 0))
+    if mode_name == "baseline_exact_sentence":
+        s2_title = "底表新旧全量改点句子库"
+        s2_widths: Tuple[float, ...] = (8.0, 16.0, 30.0, 22.0, 16.0, 56.0, 56.0)
+        s2_rows: List[Tuple[Sequence[Union[str, RichExcelText]], int]] = [(
+            ("序号", "底表/旧库位置", "最新总库文件", "句子对齐方式", "单语书命中替换次数", "旧版完整句（红字改前）", "最新完整句（蓝字改后）"),
+            1,
+        )]
+        for idx_c, crec in enumerate(all_corpus_changed_sent_records, start=1):
+            rb_c, ra_c = _build_word_diff_rich_pair(crec["old_sent"], crec["new_sent"])
+            s2_rows.append(((
+                str(idx_c),
+                crec["sheet_row"],
+                crec["src_file"],
+                crec["align_mode"],
+                crec["hit_count"],
+                rb_c,
+                ra_c,
+            ), 0))
+    else:
+        s2_title = "需人工复核清单"
+        s2_widths = (8.0, 26.0, 11.0, 32.0, 46.0, 46.0, 46.0, 46.0, 34.0)
+        s2_rows = [(
+            ("序号", "所属分册", "段落序号", "摘自出处", "单语稿当前片段", "旧版总库对应句", "最新总库对应句", "建议处理后文本", "复核原因"),
+            1,
+        )]
+        for idx_m, m_it in enumerate(manual_review_items, start=1):
+            s2_rows.append(((
+                str(idx_m),
+                str(m_it.get("book_name") or ""),
+                f"P{m_it.get('para_idx', '')}",
+                str(m_it.get("citation") or ""),
+                str(m_it.get("book_snippet") or ""),
+                str(m_it.get("old_snippet") or ""),
+                str(m_it.get("new_snippet") or ""),
+                str(m_it.get("suggested_text") or ""),
+                str(m_it.get("reason") or ""),
+            ), 0))
 
     mode_human = (
-        f"Mode A — 底表精准三路合并模式（基准版本列：{selected_baseline_label}）"
-        if mode_name == "baseline_three_way"
-        else "Mode B — 无底表总库直连倒排检索模式"
+        f"锁定段落·原句一模一样精准替换模式（旧版基准：{selected_baseline_label}）"
+        if mode_name == "baseline_exact_sentence"
+        else "无底表总库直连倒排检索模式"
     )
     sc_banner = (
-        "✅ 闭环自检 100% 通过（全部更新引文、局部微调、上标页下注与段内 […] 均核验无误）"
+        "✅ 闭环自检 100% 通过（全部更新引文、局部微调保护、上标页下注与段内 […] 均核验无误）"
         if self_check_passed
         else "⚠️ 闭环自检发现需关注项，请核对下方各册明细"
     )
-    s3_rows: List[Tuple[Sequence[str], int]] = [
+    s3_rows: List[Tuple[Sequence[Union[str, RichExcelText]], int]] = [
         (("统计 / 自检项目", "结果与说明"), 1),
-        (("运行合并模式", mode_human), 0),
+        (("运行更新模式", mode_human), 0),
         (("处理单语书册数", f"{len(book_files)} 册"), 0),
         (("扫描神话引文片段总数", f"{total_quotes_scanned} 处"), 0),
-        (("总库未改动直接原样保留", f"{exact_unchanged_count} 处（0 误伤保护原书一切微调）"), 0),
+        (("新旧总库一致直接跳过", f"{exact_unchanged_count} 处（0 误伤保护原书一切截取/改主语/删词）"), 0),
         (("涉及总库改动段落数", f"{changed_corpus_paras_count} 段"), 0),
-        (("总库改动落在截取范围外自动跳过", f"{outside_excerpt_skipped_count} 处"), 0),
-        (("实际同步更新引文片段数", f"{updated_quotes_count} 处"), 0),
-        (("实际更新句子总条数", f"{updated_sentences_count} 句"), 0),
-        (("合并中自动保留原书微调（删连词大写/标点/改主语）", f"{preserved_book_edits_count} 处"), 0),
-        (("需人工复核清单条数", f"{manual_review_count} 条"), 0),
+        (("总库他句有改但本处未摘取跳过", f"{outside_excerpt_skipped_count} 处"), 0),
+        (("实际精准替换引文片段数", f"{updated_quotes_count} 处"), 0),
+        (("实际精准替换完整句条数", f"{updated_sentences_count} 句"), 0),
+        (("回搜最新总库 · 完全匹配 (Match)", f"{ver_stats['exact_match_count']} 处"), 0),
+        (("回搜最新总库 · 仅首字母大小写/闭合引号微调", f"{ver_stats['case_or_quote_only_count']} 处（无需修改）"), 0),
+        (("回搜最新总库 · 原书改主语/删连词（本句本次无改点）", f"{ver_stats['benign_book_edit_no_change_count']} 处（无需修改）"), 0),
+        (("回搜最新总库 · 需重点人工核对（本句有新改点未硬替）", f"{ver_stats['focus_need_human_check_count']} 条（详见《人工复查核对表》第1页）"), 3 if ver_stats["focus_need_human_check_count"] > 0 else 4),
         (("导出文档重读闭环自检总结果", sc_banner), 2),
     ]
     for det in self_check_details:
@@ -5067,15 +6611,15 @@ def run_book_update_pipeline(
     sentence_diff_xlsx = _write_multi_sheet_xlsx(
         out_p / f"改前改后句子对照表_{eff_date}.xlsx",
         sheets=[
-            ("改前改后句子对照", s1_rows, (8.0, 28.0, 11.0, 36.0, 56.0, 56.0, 14.0, 14.0, 26.0)),
-            ("需人工复核清单", s2_rows, (8.0, 26.0, 11.0, 32.0, 46.0, 46.0, 46.0, 46.0, 34.0)),
-            ("闭环自检与统计汇总", s3_rows, (42.0, 74.0)),
+            ("单语书已替换句子对照", s1_rows, (8.0, 28.0, 10.0, 34.0, 56.0, 56.0, 20.0, 14.0, 14.0, 26.0)),
+            (s2_title, s2_rows, s2_widths),
+            ("闭环自检与统计汇总", s3_rows, (44.0, 74.0)),
         ],
     )
 
     # Workbook 2: `涉及改点段落汇总表_{eff_date}.xlsx`
-    p_rows: List[Tuple[Sequence[str], int]] = [(
-        ("序号", "底表行号", "来源总库文件", "引用分册及次数", "是否落在截取范围内", "中文原文(整段)", "最新英文(整段)", "旧版外文(整段)", "最新外文(整段)"),
+    p_rows: List[Tuple[Sequence[Union[str, RichExcelText]], int]] = [(
+        ("序号", "底表/旧库位置", "来源总库文件", "引用分册及次数", "单语稿命中与处理情况", "中文原文(整段)", "最新英文(整段)", "旧版外文(整段)", "最新外文(整段)"),
         1,
     )]
     for idx_p, rec in enumerate(para_summary_records, start=1):
@@ -5094,7 +6638,7 @@ def run_book_update_pipeline(
     para_summary_xlsx = _write_multi_sheet_xlsx(
         out_p / f"涉及改点段落汇总表_{eff_date}.xlsx",
         sheets=[
-            ("涉及改点段落汇总", p_rows, (8.0, 12.0, 30.0, 28.0, 32.0, 46.0, 46.0, 52.0, 52.0)),
+            ("涉及改点段落汇总", p_rows, (8.0, 14.0, 30.0, 28.0, 34.0, 46.0, 46.0, 54.0, 54.0)),
         ],
     )
 
@@ -5103,9 +6647,9 @@ def run_book_update_pipeline(
     updated_baseline_xlsx_str = ""
     if export_baseline_snapshot:
         snap_rows: List[List[str]] = []
-        if mode_name == "baseline_three_way" and baseline_raw_rows:
+        if has_baseline_table and baseline_raw_rows:
             existing_same = next(
-                (g for g in baseline_groups if str(g.get("label") or "").strip() == snap_mmdd),
+                (g for g in baseline_groups if not g.get("single_col") and str(g.get("label") or "").strip() == snap_mmdd),
                 None,
             )
             r0_orig = list(baseline_raw_rows[0])
@@ -5129,12 +6673,19 @@ def run_book_update_pipeline(
                     orig_r = list(baseline_raw_rows[idx_e + 1]) if idx_e + 1 < len(baseline_raw_rows) else []
                     snap_rows.append([be.latest_zh, be.latest_en, be.latest_tgt] + orig_r)
         else:
+            # If old baseline was a full 9000-row Word corpus folder, snapshot only the cited/changed rows or all matched rows cleanly
+            cited_rows_set = set(ref_books_by_row.keys()) if has_baseline_dir else set()
+            snap_source = (
+                [be for be in baseline_entries if be.row_idx in cited_rows_set or be.changed]
+                if (has_baseline_dir and len(baseline_entries) > 2500 and cited_rows_set)
+                else list(baseline_entries)
+            )
             snap_rows.append([snap_mmdd, snap_mmdd, snap_mmdd])
-            for be in baseline_entries:
+            for be in snap_source:
                 snap_rows.append([be.latest_zh, be.latest_en, be.latest_tgt])
 
         saved_csv = _write_csv_utf8_bom(out_p / f"神话段落检查底表_最新快照_{eff_date}.csv", snap_rows)
-        snap_xlsx_rows: List[Tuple[Sequence[str], int]] = []
+        snap_xlsx_rows: List[Tuple[Sequence[Union[str, RichExcelText]], int]] = []
         max_snap_cols = max((len(r) for r in snap_rows), default=3)
         for r_i, sr in enumerate(snap_rows):
             snap_xlsx_rows.append((sr, 1 if r_i == 0 else 0))
@@ -5150,12 +6701,10 @@ def run_book_update_pipeline(
     elapsed = time.perf_counter() - t0
     _log(
         f"📊 统计完成（耗时 {elapsed:.2f}s）：扫描引文 {total_quotes_scanned} 处 ｜ 未改动原样跳过 {exact_unchanged_count} 处 ｜ "
-        f"截取外改动跳过 {outside_excerpt_skipped_count} 处 ｜ 实际更新 {updated_quotes_count} 处（{updated_sentences_count} 句） ｜ "
-        f"保留原书微调 {preserved_book_edits_count} 处 ｜ 人工复核 {manual_review_count} 处"
-        + (f"（已插入 Word 批注 {total_comments_injected} 处）" if total_comments_injected else "")
-        + "。"
+        f"截取外改动跳过 {outside_excerpt_skipped_count} 处 ｜ 精准替换 {updated_quotes_count} 处（{updated_sentences_count} 句） ｜ "
+        f"回搜总库完全匹配 {ver_stats['exact_match_count']} 处 ｜ 需重点人工核对 {manual_review_count} 条。"
     )
-    _prog(100.0, "✅ 书籍同步更新与闭环校验全部完成！")
+    _prog(100.0, "✅ 书籍精准替换更新与回搜总库核对全部完成！")
 
     return {
         "mode": mode_name,
@@ -5171,11 +6720,13 @@ def run_book_update_pipeline(
         "preserved_book_edits_count": preserved_book_edits_count,
         "manual_review_count": manual_review_count,
         "injected_comments_count": total_comments_injected,
+        "verification_stats": ver_stats,
         "self_check_passed": self_check_passed,
         "self_check_details": self_check_details,
         "output_dir": str(out_p),
         "updated_books_dir": str(updated_books_dir),
         "highlight_books_dir": str(highlight_books_dir) if export_highlight_copy else "",
+        "verification_report_xlsx": str(verification_report_xlsx),
         "sentence_diff_xlsx": str(sentence_diff_xlsx),
         "para_summary_xlsx": str(para_summary_xlsx),
         "updated_baseline_csv": updated_baseline_csv_str,

@@ -229,7 +229,7 @@ try:
 except ImportError:
     _updater_mod = None
 
-RAW_APP_VERSION = "2.1.0"
+RAW_APP_VERSION = "2.1.1"
 APP_VERSION = f"v{RAW_APP_VERSION}"
 check_for_updates = getattr(_updater_mod, "check_for_updates", None)
 download_and_apply_update = getattr(_updater_mod, "download_and_apply_update", None)
@@ -2140,7 +2140,7 @@ class ScatteredRevisionApp:
         "fel": "分part稿整理/合并",
         "sermon": "讲道稿排查神话",
         "typeset": "排版组登记改点（改前/改后对比 · 五号字与九类栏目分类 · 双方案登记表 · 黄底对比稿 · 闭环自检）",
-        "book_update": "书籍改点更新（单语书/五大项同步三语总库 · 三路合并保留改主语/截取微调 · 改前改后句表 · 闭环自检）",
+        "book_update": "书籍改点更新（旧版表格/旧版Word库兼容 · 1拆N防错位完整句提取 · 锁定段落原句替换 · 回搜最新总库复查表）",
         "hymn_rev": "诗歌改点（歌名检索 · 汇总稿定稿寻址 · 最新中英标蓝 · 一键零散改点）",
         "hymn_ingest": "诗歌改底稿（汇总表/Google表格批量拉取 · 忽略隐藏列 · 双列回写 · 改前不一致预警）",
         "movie_suite": "电影排查与改编稿（大电影排查神话 · 圣经库匹配 · 改编稿行级差异 · 音频稿改点对比）",
@@ -9936,8 +9936,8 @@ def _run_frozen_self_test() -> int:
     from ai_client import format_friendly_api_error as _ai_friendly_err
     from ai_client import local_align_col3_spans
 
-    if RAW_APP_VERSION != "2.1.0":
-        raise RuntimeError(f"RAW_APP_VERSION expected '2.1.0', got {RAW_APP_VERSION!r}")
+    if RAW_APP_VERSION != "2.1.1":
+        raise RuntimeError(f"RAW_APP_VERSION expected '2.1.1', got {RAW_APP_VERSION!r}")
 
     is_frozen = bool(getattr(sys, "frozen", False))
     if is_frozen and hasattr(sys, "_MEIPASS"):
@@ -10106,7 +10106,7 @@ def _run_frozen_self_test() -> int:
             raise RuntimeError("pipeline.resolve_sc1_input_docx_list missing in self-test")
 
         upd_ver = str(getattr(_upd_test, "APP_VERSION", "")).lstrip("vV")
-        expected_vers = ("2.1.0",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0", "2.0.1", "2.0.2", "2.0.3", "2.0.4", "2.0.5", "2.0.6", "2.0.7", "2.0.8", "2.0.9", "2.1.0")
+        expected_vers = ("2.1.1",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0", "2.0.1", "2.0.2", "2.0.3", "2.0.4", "2.0.5", "2.0.6", "2.0.7", "2.0.8", "2.0.9", "2.1.0", "2.1.1")
         if upd_ver not in expected_vers:
             raise RuntimeError(f"updater.APP_VERSION mismatch: {getattr(_upd_test, 'APP_VERSION', None)!r}")
         if is_frozen or (base_d / "typeset_registrar.py").is_file():

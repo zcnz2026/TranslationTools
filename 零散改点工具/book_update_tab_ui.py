@@ -205,16 +205,16 @@ class BookUpdateTabPanel:
         self.export_highlight_var = tk.BooleanVar(value=bool(cfg.get("book_upd_export_highlight", True)))
         self.export_baseline_snap_var = tk.BooleanVar(value=bool(cfg.get("book_upd_export_baseline_snapshot", True)))
         self.enable_ai_conflict_var = tk.BooleanVar(value=bool(cfg.get("book_upd_enable_ai_v2", True)))
-        self.insert_comments_var = tk.BooleanVar(value=bool(cfg.get("book_upd_insert_word_comments", True)))
+        self.insert_comments_var = tk.BooleanVar(value=False)
 
         # Live summary, progress, timer & stage vars
         self.summary_var = tk.StringVar(
-            value="当前尚未选入单语书与总库  ｜  支持拖入「书籍更新」上级总目录一键自动识别全部路径"
+            value="当前尚未选入单语书、总库与旧版底稿  ｜  支持拖入上级总目录一键自动识别全部路径"
         )
         self.progress_var = tk.DoubleVar(value=0.0)
         self.pct_timer_var = tk.StringVar(value="0%")
         self.stage_var = tk.StringVar(
-            value="状态：就绪（支持直接拖入「书籍更新」总目录，或分别选择单语书、三语总库与段落检查底表）"
+            value="状态：就绪（支持选入待更新单语书、最新三语总库与旧版神话底表 .csv/.xlsx 或旧版 Word 库文件夹）"
         )
 
         self._build_ui()
@@ -366,14 +366,14 @@ class BookUpdateTabPanel:
         # 1. Input & Output Paths Frame + Drop Banner
         dir_frame = ttk.LabelFrame(
             upper,
-            text=" 1. 待更新单语书、最新三语总库、神话段落检查底表与输出目录（支持直接拖入上级总目录一键填入） ",
+            text=" 1. 待更新单语书、最新三语总库、旧版神话底稿（表格 .csv/.xlsx 或旧版 Word 库文件夹）与输出目录 ",
             padding=8,
         )
         dir_frame.pack(side=tk.TOP, fill=tk.X, pady=(0, 6))
 
         self.drop_banner = _make_drop_banner(
             dir_frame,
-            "直接拖入「书籍更新」总目录，或分别拖入「单语书文件夹/.docx」「最新三语总库」「神话段落检查底表(.csv/.xlsx)」（点击可浏览选择）",
+            "直接拖入「书籍更新」上级总目录，或分别拖入「待更新单语书」「最新三语总库」「旧版神话底表(.csv/.xlsx) / 旧版Word库文件夹」（点击可浏览）",
             self._browse_smart_folder,
         )
         self.drop_banner.pack(fill=tk.X, pady=(0, 6))
@@ -416,8 +416,8 @@ class BookUpdateTabPanel:
             command=self._browse_corpus_dir,
         ).pack(side=tk.LEFT)
 
-        # Row 2: 段落检查底表（可选） + 基准版本列
-        self.lbl_baseline_file = ttk.Label(paths_grid, text="段落检查底表（可选）：")
+        # Row 2: 旧版神话底表/旧库 + 基准版本列
+        self.lbl_baseline_file = ttk.Label(paths_grid, text="旧版神话底表/旧库：")
         self.lbl_baseline_file.grid(row=2, column=0, sticky=tk.W, pady=2)
 
         base_mid = ttk.Frame(paths_grid)
@@ -425,7 +425,7 @@ class BookUpdateTabPanel:
         base_mid.columnconfigure(0, weight=1)
         self.ent_baseline_file = ttk.Entry(base_mid, textvariable=self.baseline_file_var)
         self.ent_baseline_file.grid(row=0, column=0, sticky=tk.EW, padx=(0, 8))
-        ttk.Label(base_mid, text="基准版本列：").grid(row=0, column=1, sticky=tk.W)
+        ttk.Label(base_mid, text="旧版基准列：").grid(row=0, column=1, sticky=tk.W)
         self.baseline_group_cb = ttk.Combobox(
             base_mid,
             textvariable=self.baseline_group_var,
@@ -439,13 +439,19 @@ class BookUpdateTabPanel:
         base_btns.grid(row=2, column=2, sticky=tk.W, pady=2)
         ttk.Button(
             base_btns,
-            text="选择.csv/.xlsx",
+            text="选底表(.csv/.xlsx)",
             style="Compact.TButton",
             command=self._browse_baseline_file,
         ).pack(side=tk.LEFT, padx=(0, 4))
         ttk.Button(
             base_btns,
-            text="清空(无底表直连)",
+            text="选旧库文件夹",
+            style="Compact.TButton",
+            command=self._browse_baseline_dir,
+        ).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(
+            base_btns,
+            text="清空",
             style="Compact.TButton",
             command=self._clear_baseline_file,
         ).pack(side=tk.LEFT)
@@ -504,7 +510,7 @@ class BookUpdateTabPanel:
         # 2. Update & Archive Options Frame
         opt_frame = ttk.LabelFrame(
             upper,
-            text=" 2. 更新合并策略、审阅稿与留底快照选项（未改段 0 误伤 · 自动保留改主语/删连词大写/上标页下注） ",
+            text=" 2. 精准原句替换与复查报告选项（锁定段落号 · 旧稿原句一模一样才替换 · 不插正文批注 · 自动回搜总库出复查表） ",
             padding=8,
         )
         opt_frame.pack(side=tk.TOP, fill=tk.X, pady=(0, 6))
@@ -560,7 +566,7 @@ class BookUpdateTabPanel:
         opt_row3.pack(fill=tk.X, pady=(2, 0))
         ttk.Checkbutton(
             opt_row3,
-            text="启用 AI 智能识别截取边界、句中连词与改主语（并发调用密钥池内全部 API Key，不限个数，强烈推荐开启）",
+            text="启用 AI 智能对齐复杂断句边界（自动处理 1句拆2句 / 多句合并防错位，并发调用密钥池内全部 API Key，推荐开启）",
             variable=self.enable_ai_conflict_var,
             command=self._save_app_settings,
         ).pack(side=tk.LEFT, padx=(0, 8))
@@ -572,15 +578,6 @@ class BookUpdateTabPanel:
                 style="Compact.TButton",
                 command=open_api_dlg,
             ).pack(side=tk.LEFT)
-
-        opt_row4 = ttk.Frame(opt_frame)
-        opt_row4.pack(fill=tk.X, pady=(2, 0))
-        ttk.Checkbutton(
-            opt_row4,
-            text="疑难/改主语冲突段直接在《更新后单语稿》插入 Word 原生批注（保留安全文本并方便在 Word 中逐个点击定位）",
-            variable=self.insert_comments_var,
-            command=self._save_app_settings,
-        ).pack(side=tk.LEFT)
 
         # 3. Primary Run Button + Progress Bar + Elapsed Timer + Stage Label
         run_frame = ttk.Frame(upper)
@@ -623,7 +620,7 @@ class BookUpdateTabPanel:
         # 4. Real-Time Log Pane (Lower Resizable Pane)
         log_frame = ttk.LabelFrame(
             lower,
-            text=" 3. 书籍三路合并、保留本处改主语/页下注与闭环自检实时日志（可拖动上方分隔条调节高度） ",
+            text=" 3. 完整句级防错位提取、锁定段落原句替换与回搜最新总库复查核对实时日志（可拖动分隔条调节高度） ",
             padding=6,
         )
         log_frame.pack(fill=tk.BOTH, expand=True, pady=(2, 0))
@@ -638,7 +635,7 @@ class BookUpdateTabPanel:
         ).pack(side=tk.RIGHT)
         ttk.Label(
             log_top,
-            text="底表版本列识别、总库段落匹配、截取范围核对、局部三路合并与输出文档闭环自检详情：",
+            text="旧版底表/旧库对齐、1拆N防错位句子提取、锁定段落原句精准替换与《引文回搜最新总库·人工复查核对表》生成详情：",
             foreground="#475569",
         ).pack(side=tk.LEFT)
 
@@ -653,8 +650,8 @@ class BookUpdateTabPanel:
         )
         self.log_box.pack(fill=tk.BOTH, expand=True)
         self._append_log_sync(
-            "提示：直接将包含「单语稿/」「语种总库/」「神话段落检查底表(.csv/.xlsx)」的上级总文件夹拖入上方浅蓝横幅，"
-            "即可一键自动填入全部路径；若没有历史检查底表，留空底表栏位即可自动切换「无底表总库直连检索模式」并生成最新快照底表。"
+            "提示：支持选入「待更新五大项单语书」+「最新三语总库」+「旧版神话底表(.csv/.xlsx) 或 旧版Word神话库文件夹」；"
+            "程序锁定所属分册与段落序号执行 100% 原句一模一样精准替换（自动保护改主语/删连词句不误动、不插批注），并在替换后回搜最新总库输出红蓝标词《人工复查核对表》。"
         )
 
     # ---------------- Drag & Drop Registration & Smart Routing ----------------
@@ -753,10 +750,10 @@ class BookUpdateTabPanel:
             if ref_parent is None:
                 ref_parent = cp.parent
 
-        if baseline_file and Path(baseline_file).is_file():
+        if baseline_file and Path(baseline_file).exists():
             bfp = Path(baseline_file).resolve()
             self.baseline_file_var.set(str(bfp))
-            applied_parts.append(f"检查底表={bfp.name}")
+            applied_parts.append(f"旧版基准={bfp.name}")
             if ref_parent is None:
                 ref_parent = bfp.parent
 
@@ -864,6 +861,14 @@ class BookUpdateTabPanel:
         _ensure_book_updater_loaded()
         for p in paths:
             rp = p.resolve()
+            if rp.is_dir():
+                self.baseline_file_var.set(str(rp))
+                self._apply_lang_hint(rp.name)
+                self._auto_default_output_dir(rp.parent)
+                self._refresh_baseline_groups_now()
+                self._refresh_summary_now()
+                self._append_log(f"📥 已填入【旧版 Word 神话库目录】：{rp.name}")
+                return
             if rp.is_file() and rp.suffix.lower() in (".csv", ".xlsx"):
                 if callable(is_bilingual_template_table):
                     try:
@@ -880,9 +885,9 @@ class BookUpdateTabPanel:
                 self._auto_default_output_dir(rp.parent)
                 self._refresh_baseline_groups_now()
                 self._refresh_summary_now()
-                self._append_log(f"📥 已填入【段落检查底表】：{rp.name}")
+                self._append_log(f"📥 已填入【旧版神话底表】：{rp.name}")
                 return
-        messagebox.showwarning("提示", "请拖入 .csv 或 .xlsx 格式的《神话段落检查底表》。")
+        messagebox.showwarning("提示", "请拖入 .csv / .xlsx 格式的《旧版神话段落底表》，或包含旧版 .docx 的旧版神话库文件夹。")
 
     def _on_drop_template_file(self, paths: Sequence[Path]) -> None:
         if not paths:
@@ -964,7 +969,7 @@ class BookUpdateTabPanel:
 
     def _browse_baseline_file(self) -> None:
         f = filedialog.askopenfilename(
-            title="选择《神话段落检查底表》(.csv / .xlsx)",
+            title="选择《旧版神话段落底表》(.csv / .xlsx)",
             filetypes=[("表格文件 (.csv / .xlsx)", "*.csv *.xlsx"), ("CSV 表格", "*.csv"), ("Excel 表格", "*.xlsx")],
         )
         if f:
@@ -986,7 +991,19 @@ class BookUpdateTabPanel:
             self._auto_default_output_dir(fp.parent)
             self._refresh_baseline_groups_now()
             self._refresh_summary_now()
-            self._append_log(f"📊 已载入【段落检查底表】：{fp.name}")
+            self._append_log(f"📊 已载入【旧版神话底表】：{fp.name}")
+
+    def _browse_baseline_dir(self) -> None:
+        d = filedialog.askdirectory(title="选择「旧版 Word 神话库」文件夹（含旧版三语或单语 .docx）")
+        if d:
+            self._consume_autoclear()
+            dp = Path(d).resolve()
+            self.baseline_file_var.set(str(dp))
+            self._apply_lang_hint(dp.name)
+            self._auto_default_output_dir(dp.parent)
+            self._refresh_baseline_groups_now()
+            self._refresh_summary_now()
+            self._append_log(f"📂 已载入【旧版 Word 神话库目录】：{dp}")
 
     def _browse_template_file(self) -> None:
         f = filedialog.askopenfilename(
@@ -1061,6 +1078,8 @@ class BookUpdateTabPanel:
             fp = Path(raw).resolve()
         except Exception:
             return []
+        if fp.is_dir():
+            return [{"label": f"旧版Word库({fp.name})", "zh_col": 0, "en_col": 1, "tgt_col": 2, "is_docx_dir": True}]
         if not fp.is_file() or fp.suffix.lower() not in (".csv", ".xlsx"):
             self._baseline_groups_cache = ("", [])
             return []
@@ -1095,7 +1114,11 @@ class BookUpdateTabPanel:
                 continue
             zh_c = g.get("zh_col")
             tgt_c = g.get("tgt_col")
-            if isinstance(zh_c, int) and isinstance(tgt_c, int):
+            if g.get("is_docx_dir"):
+                disp = lbl
+            elif g.get("single_col") and isinstance(tgt_c, int):
+                disp = f"{lbl} (第{tgt_c + 1}列)"
+            elif isinstance(zh_c, int) and isinstance(tgt_c, int):
                 disp = f"{lbl} (第{zh_c + 1}-{tgt_c + 1}列)"
             else:
                 disp = lbl
@@ -1203,7 +1226,9 @@ class BookUpdateTabPanel:
         else:
             corpus_part = "最新三语总库：未选择"
 
-        if base_raw and Path(base_raw).is_file():
+        if base_raw and Path(base_raw).is_dir():
+            mode_part = f"锁定段落·原句精准替换 [旧版Word库: {Path(base_raw).name}]"
+        elif base_raw and Path(base_raw).is_file():
             groups = self._get_baseline_groups(base_raw)
             chosen_lbl = self._resolve_baseline_group_arg()
             if chosen_lbl != "auto":
@@ -1219,11 +1244,11 @@ class BookUpdateTabPanel:
                     col_tag = f"基准列: 自动识别 ({cand})"
                 else:
                     col_tag = "基准列: 自动识别"
-            mode_part = f"精准三路合并模式 [{col_tag}]"
+            mode_part = f"锁定段落·原句精准替换 [{col_tag}]"
         elif base_raw:
-            mode_part = "底表路径无效（请重选或清空切换无底表直连）"
+            mode_part = "旧版底表/旧库路径无效（请重选或清空）"
         else:
-            mode_part = "无底表总库直连检索模式"
+            mode_part = "无旧版底表·总库直连检索模式"
 
         if tpl_raw and Path(tpl_raw).is_file():
             mode_part += f" + 中英模板定位 ({Path(tpl_raw).name})"
@@ -1366,10 +1391,10 @@ class BookUpdateTabPanel:
         if not corpus_raw or not Path(corpus_raw).is_dir():
             messagebox.showwarning("提示", "请先选择或拖入有效的【最新三语总库】文件夹。")
             return
-        if base_raw and not Path(base_raw).is_file():
+        if base_raw and not Path(base_raw).exists():
             messagebox.showwarning(
                 "提示",
-                "所填写的【段落检查底表】文件不存在！请重新选择有效的 .csv / .xlsx 文件，或点击「清空(无底表直连)」。",
+                "所填写的【旧版神话底表/旧库】不存在！请重新选择有效的 .csv / .xlsx 文件或旧版 Word 库文件夹，或点击「清空」。",
             )
             return
         if tpl_raw and not Path(tpl_raw).is_file():
@@ -1380,6 +1405,10 @@ class BookUpdateTabPanel:
             return
 
         corpus_p = Path(corpus_raw).resolve()
+        if base_raw and Path(base_raw).is_dir():
+            if os.path.normcase(str(Path(base_raw).resolve())) == os.path.normcase(str(corpus_p)):
+                messagebox.showwarning("提示", "【旧版 Word 神话库目录】与【最新三语总库目录】不能是同一个文件夹！")
+                return
         for bi in book_inputs:
             if bi.is_dir() and os.path.normcase(str(bi.resolve())) == os.path.normcase(str(corpus_p)):
                 messagebox.showwarning("提示", "【待更新单语书目录】与【最新三语总库目录】不能是同一个文件夹！")
@@ -1403,7 +1432,7 @@ class BookUpdateTabPanel:
         date_s = self.date_var.get().strip() or datetime.now().strftime("%Y%m%d")
         export_hl = bool(self.export_highlight_var.get())
         export_snap = bool(self.export_baseline_snap_var.get())
-        insert_comments = bool(self.insert_comments_var.get())
+        insert_comments = False
         want_ai = bool(self.enable_ai_conflict_var.get())
         pool, model_name, api_mode = self._get_ai_pool_and_model()
         use_ai = bool(want_ai and pool is not None)
@@ -1414,18 +1443,18 @@ class BookUpdateTabPanel:
         self._set_busy(True)
 
         mode_banner = (
-            f"精准三路合并模式（底表：{baseline_p.name}，基准列：{baseline_label}）"
+            f"锁定段落·原句精准替换模式（旧版基准：{baseline_p.name}，列/库：{baseline_label}）"
             if baseline_p is not None
-            else "无底表总库直连检索模式（自动导出最新快照底表）"
+            else "无旧版底表·总库直连检索模式（自动导出最新快照底表与复查表）"
         )
         if template_p is not None:
-            mode_banner += f" + 中英模板定位（{template_p.name}）"
+            mode_banner += f" + 中英模板参考（{template_p.name}）"
         self._append_log("=" * 70)
         self._append_log(f"🚀 启动【书籍改点更新】 ｜ 单语书 {len(docx_files)} 篇 ｜ {mode_banner}")
         if use_ai and pool is not None:
-            self._append_log(f"🤖 AI 智能边界与改主语裁决已开启：共接入 {len(pool)} 个 API Key（模型：{model_name}）")
+            self._append_log(f"🤖 AI 复杂断句边界对齐（1拆N / N合1 防错位）已开启：共接入 {len(pool)} 个 API Key（模型：{model_name}）")
         elif want_ai and pool is None:
-            self._append_log("ℹ️ 已勾选 AI 智能识别，但当前未配置 API Key，疑难改主语段将保留原书安全文本并插入 Word 批注供人工复核。")
+            self._append_log("ℹ️ 当前未配置 API Key，将使用本地动态规划（DP）完整句级防错位对齐引擎。")
 
         def _worker() -> None:
             t0 = time.perf_counter()
@@ -1478,29 +1507,37 @@ class BookUpdateTabPanel:
         sc_passed = bool(res.get("self_check_passed", True))
         out_dir_str = str(res.get("output_dir") or self._last_out_dir)
 
+        ver_xlsx = str(res.get("verification_report_xlsx") or "")
         sent_xlsx = str(res.get("sentence_diff_xlsx") or "")
         para_xlsx = str(res.get("para_summary_xlsx") or "")
         snap_xlsx = str(res.get("updated_baseline_xlsx") or res.get("updated_baseline_csv") or "")
+        vstats = res.get("verification_stats") or {}
+        v_exact = int(vstats.get("exact_match_count") or 0)
+        v_case = int(vstats.get("case_or_quote_only_count") or 0)
+        v_benign = int(vstats.get("benign_book_edit_no_change_count") or 0)
+        v_focus = int(vstats.get("focus_need_human_check_count") or manual_rev)
 
-        if mode_code == "baseline_three_way" or sel_lbl:
-            mode_disp = f"精准三路合并模式 [基准列: {sel_lbl or '自动'}]"
+        if mode_code in ("baseline_exact_sentence", "baseline_three_way") or sel_lbl:
+            mode_disp = f"锁定段落·原句精准替换模式 [旧版基准: {sel_lbl or '自动'}]"
         else:
-            mode_disp = "无底表总库直连检索模式"
+            mode_disp = "无旧版底表·总库直连检索模式"
 
         sc_text = (
-            "✅ 闭环自检 100% 通过（导出后重读校验全部非冲突更新引文与预期一致）"
+            "✅ 闭环自检 100% 通过（导出后重读校验全部更新引文、页下注与 […] 完好一致）"
             if sc_passed
-            else "⚠️ 闭环自检存在需关注项（请查看报告第 3 页《闭环自检与统计汇总》与《需人工复核清单》）"
+            else "⚠️ 闭环自检存在需关注项（请查看《改前改后句子对照表》第 3 页统计详情）"
         )
         stage_done = (
-            f"✅ 更新完成！共 {book_cnt} 册（扫描 {total_scanned} 处引文，更新 {upd_quotes} 处 / {upd_sents} 句，"
-            f"保留本处微调 {preserved_edits} 处，人工复核 {manual_rev} 处）"
+            f"✅ 更新完成！共 {book_cnt} 册（扫描 {total_scanned} 处引文，精准替换 {upd_quotes} 处 / {upd_sents} 句，"
+            f"回搜完全匹配 {v_exact} 处，需重点人工核对 {v_focus} 条）"
         )
         self._set_progress(100.0, stage_done)
         self._append_log(f"🎉 {stage_done}（耗时 {elapsed_s:.1f}s）")
         self._append_log(sc_text)
 
         files_lines: List[str] = []
+        if ver_xlsx:
+            files_lines.append(f"• 人工复查核对表：{Path(ver_xlsx).name}")
         if sent_xlsx:
             files_lines.append(f"• 改前改后句表：{Path(sent_xlsx).name}")
         if para_xlsx:
@@ -1509,16 +1546,19 @@ class BookUpdateTabPanel:
             files_lines.append(f"• 最新底表快照：{Path(snap_xlsx).name}")
         files_block = "\n".join(files_lines) if files_lines else f"• 输出目录：{out_dir_str}"
 
-        cmt_note = f"（已直接在《更新后单语稿》插入 Word 批注 {injected_cmts} 处）" if injected_cmts else ""
         popup_msg = (
             f"运行模式：{mode_disp}\n"
             f"处理分册：{book_cnt} 册  ｜  扫描神话引文片段：{total_scanned} 处\n"
             f"────────────────────────────────────\n"
-            f"• 总库未改动直接跳过：{unchanged_cnt} 处（100% 保护原书微调）\n"
-            f"• 总库有改但落在本处截取范围外跳过：{outside_skip} 处（涉及总库改动段 {changed_paras} 段）\n"
-            f"• 实际同步更新引文：{upd_quotes} 处（共更新 {upd_sents} 个句子）\n"
-            f"• 自动保留本处改主语/删连词大写/页下注：{preserved_edits} 处\n"
-            f"• 列入《需人工复核清单》：{manual_rev} 处 {cmt_note}\n"
+            f"• 新旧总库一致直接跳过：{unchanged_cnt} 处（100% 保护原书一切微调）\n"
+            f"• 总库他句有改但本处未摘取跳过：{outside_skip} 处（涉及总库改动段 {changed_paras} 段）\n"
+            f"• 锁定段落原句精准替换：{upd_quotes} 处（共替换 {upd_sents} 句）\n"
+            f"────────────────────────────────────\n"
+            f"🔎 更新后五大项全引文回搜最新总库核对：\n"
+            f"• 完全匹配 (Match)：{v_exact} 处\n"
+            f"• 仅首字母大小写 / 闭合引号微调：{v_case} 处（无需修改）\n"
+            f"• 原书改主语 / 删连词（本句本次无改点）：{v_benign} 处（无需修改）\n"
+            f"• ⚠️ 需重点人工核对（本句有微调且总库有新改点）：{v_focus} 条（详见复查表第1页）\n"
             f"────────────────────────────────────\n"
             f"{sc_text}\n\n"
             f"📂 输出目录：{out_dir_str}\n"
