@@ -2100,6 +2100,7 @@ def run_full_article_pipeline(
                     target_lang_hint=lang_hint,
                     enable_ai=effective_ai,
                     stats_out=s2_stats,
+                    strict_ai=True,
                 )
                 if effective_ai and s2_stats.get("used_local_fallback") and s2_stats.get("fallback_reason"):
                     effective_ai = False

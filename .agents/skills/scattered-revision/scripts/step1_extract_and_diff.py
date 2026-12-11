@@ -1460,9 +1460,10 @@ def main():
                     init_acts = [si["suggested_action"] for si in sent_items]
                     prom_acts = promote_dense_cn_sentence_runs_to_cyan(sent_items, init_acts)
                     if should_promote_cn_region_to_cyan(sent_items, prom_acts):
-                        prom_acts = ["cyan" if si["has_edit"] or len(sent_items) >= 2 else si["suggested_action"] for si in sent_items]
-                        if all(a in ("cyan", "none") for a in prom_acts) and any(a == "cyan" for a in prom_acts):
-                            prom_acts = ["cyan"] * len(sent_items)
+                        prom_acts = [
+                            "cyan" if (si.get("has_edit") or si.get("force_rv_missing_target")) else "none"
+                            for si in sent_items
+                        ]
                     for si, pa in zip(sent_items, prom_acts):
                         si["suggested_action"] = pa
 
@@ -1537,12 +1538,14 @@ def main():
                                 sent_items.append(s_entry)
 
                             # Promote contiguous dense multi-sentence blocks & heavily rewritten whole paragraphs
+                            # NEVER promote unedited sentences (`not has_edit`) to cyan!
                             init_acts = [si["suggested_action"] for si in sent_items]
                             prom_acts = promote_dense_sentence_runs_to_cyan(sent_items, init_acts)
                             if should_promote_region_to_cyan(sent_items, prom_acts):
-                                prom_acts = ["cyan" if si["has_edit"] or len(sent_items) >= 2 else si["suggested_action"] for si in sent_items]
-                                if all(a in ("cyan", "none") for a in prom_acts) and any(a == "cyan" for a in prom_acts):
-                                    prom_acts = ["cyan"] * len(sent_items)
+                                prom_acts = [
+                                    "cyan" if (si.get("has_edit") or si.get("force_rv_missing_target")) else "none"
+                                    for si in sent_items
+                                ]
                             for si, pa in zip(sent_items, prom_acts):
                                 si["suggested_action"] = pa
 

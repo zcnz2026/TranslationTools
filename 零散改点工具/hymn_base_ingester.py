@@ -89,11 +89,12 @@ _FORMULA_ERROR_SET = {"#ref!", "#n/a", "#value!", "#name?", "#div/0!", "#null!",
 _EN_HDR_RE = re.compile(r"(英文|英语|english|^en$|en(?=[改原新前后]))", re.IGNORECASE)
 _CN_HDR_RE = re.compile(r"(中文|汉文|chinese|^cn$)", re.IGNORECASE)
 _BEFORE_HDR_RE = re.compile(r"(改前|修改前|原译文|原文稿|原句|底稿原|before|old|original)", re.IGNORECASE)
-_AFTER_HDR_RE = re.compile(r"(改后|修改后|改动后|新译文|定稿|after|new|revised|final)", re.IGNORECASE)
+_AFTER_HDR_RE = re.compile(r"(改后|修改后|改动后|新译文|定稿|改动列|改动行|after|new|revised|final)", re.IGNORECASE)
 _NON_EDIT_HDR_RE = re.compile(
-    r"^(序号|行号|行数|row|no|id|备注|说明|批注|状态|检查|检查人|修改人|登记人|审核人|确认|复查|时间|日期|问题|原因|改点数|诗歌题目|神话题目|《话》涉及.*)$",
+    r"^(序号|行号|行数|字数|英文字数|词数|200倍数|倍数|对比|row|no|id|备注|说明|批注|状态|检查|检查人|修改人|登记人|审核人|确认|复查|时间|日期|问题|原因|改点数|诗歌题目|神话题目|《话》涉及.*)$",
     re.IGNORECASE,
 )
+_METRIC_CELL_HDR_RE = re.compile(r"(字数|词数|倍数|行数|序号|行号|改点数|对比|word\s*count)", re.IGNORECASE)
 
 
 def _build_foreign_hdr_regex() -> re.Pattern:
@@ -126,6 +127,49 @@ _FOREIGN_HDR_RE = _build_foreign_hdr_regex()
 # ---------------------------------------------------------------------------
 # Data Models
 # ---------------------------------------------------------------------------
+
+@dataclass
+class HymnColumnMappingConfig:
+    """User-customizable column header aliases for Hymn Base Ingestion (`诗歌改底稿入库`), supporting Row 1 or Row 2 headers."""
+    cn: str = "中文原文, Chinese, 中文, 汉文, 原文"
+    en_before: str = "英文改前, 英文原句, 英文修改前, English Before, 英文, English"
+    en_after: str = "英文改后, 英文定稿, 英文修改后, English After, English Final"
+    foreign_before: str = "外文改前, 目标语言, 目标语改前, 改前, 原译文, Target language, 外文"
+    foreign_after: str = "外文改后, 定稿列, 改动列, 改后, 新译文, 定稿, Final Version"
+
+    def aliases_for(self, key: str) -> List[str]:
+        raw = str(getattr(self, key, "") or "").strip()
+        parts = [p.strip() for p in re.split(r"[,，;；/\n]+", raw) if p.strip()]
+        out: List[str] = []
+        seen: Set[str] = set()
+        for item in parts:
+            low = _norm_header(item)
+            if low and low not in seen:
+                seen.add(low)
+                out.append(item)
+        return out
+
+    def to_dict(self) -> Dict[str, str]:
+        return {
+            "cn": self.cn,
+            "en_before": self.en_before,
+            "en_after": self.en_after,
+            "foreign_before": self.foreign_before,
+            "foreign_after": self.foreign_after,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Optional[dict]) -> "HymnColumnMappingConfig":
+        if not isinstance(data, dict):
+            return cls()
+        return cls(
+            cn=str(data.get("cn") or cls.cn),
+            en_before=str(data.get("en_before") or cls.en_before),
+            en_after=str(data.get("en_after") or cls.en_after),
+            foreign_before=str(data.get("foreign_before") or cls.foreign_before),
+            foreign_after=str(data.get("foreign_after") or cls.foreign_after),
+        )
+
 
 @dataclass
 class HymnSummaryEntry:
@@ -928,13 +972,20 @@ def _looks_like_pure_ascii_english(samples: Sequence[str]) -> bool:
 def detect_hymn_sheet_columns(
     rows: Sequence[Sequence[str]],
     hidden_cols: Optional[Set[int]] = None,
+    col_config: Optional[HymnColumnMappingConfig] = None,
 ) -> Tuple[int, Dict[str, int]]:
     """
     Dynamically detect column mapping (`cn`, `en_before`, `en_after`, `foreign_before`, `foreign_after`, `en_ref`)
-    across top 15 rows while strictly ignoring hidden columns (`<col hidden="1">`) and non-edit metadata columns.
-    Supports both 4-column foreign-only sheets and extended sheets with English `改前`/`改后` columns.
+    across top 15 rows (explicitly supporting header on Row 1 or Row 2, or merged Row 1 super-header + Row 2 sub-header)
+    while strictly ignoring hidden columns (`<col hidden="1">`), word-count/metric columns (`英文字数`, `200倍数`),
+    and honoring user custom column aliases (`col_config`).
     """
     hidden = set(hidden_cols or set())
+    cfg = col_config or HymnColumnMappingConfig()
+    custom_exact: Dict[str, Set[str]] = {
+        k: {_norm_header(a) for a in cfg.aliases_for(k) if _norm_header(a)}
+        for k in ("cn", "en_before", "en_after", "foreign_before", "foreign_after")
+    }
     best_row = -1
     best_map: Dict[str, int] = {}
     best_score = -1
@@ -950,23 +1001,49 @@ def detect_hymn_sheet_columns(
         gen_before: List[int] = []
         gen_after: List[int] = []
 
+        # Pass 1: Exact user-configured alias match (preferring more specific before/after keys first)
         for c_i, raw_cell in enumerate(row):
             if c_i in hidden:
                 continue
             cell_txt = (raw_cell or "").strip()
             nh = _norm_header(cell_txt)
+            if not nh or (_NON_EDIT_HDR_RE.match(nh) and not _BEFORE_HDR_RE.search(nh) and not _AFTER_HDR_RE.search(nh)):
+                continue
+            if _METRIC_CELL_HDR_RE.search(nh) and nh not in custom_exact["foreign_after"] and nh not in custom_exact["en_after"]:
+                continue
+            sup_nh = _norm_header(super_hdrs[c_i]) if c_i < len(super_hdrs) else ""
+            # Avoid letting generic `英文` / `外文` in `en_before`/`foreign_before` steal super-header subcolumns
+            for k_exact in ("en_after", "foreign_after", "cn"):
+                if k_exact not in cur and nh in custom_exact[k_exact]:
+                    cur[k_exact] = c_i
+                    break
+            else:
+                if "en_before" not in cur and nh in custom_exact["en_before"] and nh not in ("英文", "english", "英语", "en"):
+                    cur["en_before"] = c_i
+                elif "foreign_before" not in cur and nh in custom_exact["foreign_before"] and not (
+                    nh in ("改前", "before") and sup_nh and _EN_HDR_RE.search(sup_nh)
+                ) and nh not in ("外文", "目标语", "目标语言", "targetlanguage", "译文"):
+                    cur["foreign_before"] = c_i
+
+        # Pass 2: Pattern & super-header detection (Row 1 or Row 2 headers)
+        used_cols = set(cur.values())
+        for c_i, raw_cell in enumerate(row):
+            if c_i in hidden or c_i in used_cols:
+                continue
+            cell_txt = (raw_cell or "").strip()
+            nh = _norm_header(cell_txt)
             if not nh:
                 continue
-            if _NON_EDIT_HDR_RE.match(nh) and not _BEFORE_HDR_RE.search(nh) and not _AFTER_HDR_RE.search(nh):
+            if (_NON_EDIT_HDR_RE.match(nh) or _METRIC_CELL_HDR_RE.search(nh)) and not _BEFORE_HDR_RE.search(nh) and not _AFTER_HDR_RE.search(nh):
                 continue
 
             sup_nh = _norm_header(super_hdrs[c_i]) if c_i < len(super_hdrs) else ""
 
-            is_cn = bool(_CN_HDR_RE.search(nh))
+            is_cn = bool(_CN_HDR_RE.search(nh)) or nh in custom_exact["cn"]
             is_en = bool(_EN_HDR_RE.search(nh))
-            is_for = bool(_FOREIGN_HDR_RE.search(nh))
+            is_for = bool(_FOREIGN_HDR_RE.search(nh)) or nh in custom_exact["foreign_before"]
             is_bef = bool(_BEFORE_HDR_RE.search(nh))
-            is_aft = bool(_AFTER_HDR_RE.search(nh))
+            is_aft = bool(_AFTER_HDR_RE.search(nh)) or nh in custom_exact["foreign_after"]
 
             if is_cn and not is_bef and not is_aft:
                 cur.setdefault("cn", c_i)
@@ -1056,7 +1133,8 @@ def detect_hymn_sheet_columns(
 
     if best_row < 0:
         raise ValueError(
-            "未能在表格前 15 行识别出诗歌改底稿列名（如 中文 / 外文改前 / 外文改后 / 英文改前 / 英文改后）。"
+            "未能在表格前 15 行（含第 1 行 / 第 2 行表头）识别出诗歌改底稿列名（如 中文 / 外文改前 / 外文改后 / 英文改前 / 英文改后）。"
+            "可点击界面「⚙️ 自定义列名」配置对应表头。"
         )
     return best_row, best_map
 
@@ -1066,10 +1144,11 @@ def parse_hymn_revision_sheet(
     oauth: Optional[GoogleOAuthManager] = None,
     sheet_name: Optional[str] = None,
     lang_code: str = "",
+    col_config: Optional[HymnColumnMappingConfig] = None,
 ) -> HymnSheetParseResult:
     """Fetch & parse one hymn revision sheet into structured `HymnEditRow` items (ignoring hidden columns)."""
     sh_name, raw_rows, hidden_cols = fetch_hymn_revision_sheet(source, oauth=oauth, sheet_name=sheet_name)
-    hdr_idx, col_map = detect_hymn_sheet_columns(raw_rows, hidden_cols=hidden_cols)
+    hdr_idx, col_map = detect_hymn_sheet_columns(raw_rows, hidden_cols=hidden_cols, col_config=col_config)
 
     is_thai = is_thai_target(lang_code, source, sh_name)
     if not is_thai:
@@ -1605,6 +1684,7 @@ def run_hymn_base_ingestion_pipeline(
     library_dir: Union[str, Path],
     output_dir: Union[str, Path],
     oauth: Optional[GoogleOAuthManager] = None,
+    col_config: Optional[HymnColumnMappingConfig] = None,
     lang_code: str = "",
     date_str: str = "",
     log_fn: Optional[Callable[[str], None]] = None,
@@ -1670,13 +1750,13 @@ def run_hymn_base_ingestion_pipeline(
             log_fn(f"\n🎵 [{idx_e + 1}/{len(entries)}] 《{ent.hymn_title}》{hint_disp}{note_disp}")
 
         try:
-            parsed_sheet = parse_hymn_revision_sheet(ent.source, oauth=oauth, lang_code=lang_code)
+            parsed_sheet = parse_hymn_revision_sheet(ent.source, oauth=oauth, lang_code=lang_code, col_config=col_config)
             fetched_sheets_count += 1
             if log_fn:
                 hid_msg = f"（已自动忽略隐藏列：{parsed_sheet.ignored_hidden_cols}）" if parsed_sheet.ignored_hidden_cols else ""
                 log_fn(
-                    f"  📄 已读取工作表「{parsed_sheet.sheet_name}」：识别列={parsed_sheet.column_indices} "
-                    f"{hid_msg}，有效改点 {len(parsed_sheet.edit_rows)} 行"
+                    f"  📄 已读取工作表「{parsed_sheet.sheet_name}」（表头第 {parsed_sheet.header_row_idx + 1} 行）："
+                    f"识别列={parsed_sheet.column_indices} {hid_msg}，有效改点 {len(parsed_sheet.edit_rows)} 行"
                 )
         except Exception as ex:
             msg = f"读取改底稿表格失败：{ex}"

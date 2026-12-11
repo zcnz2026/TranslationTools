@@ -36,13 +36,14 @@ Capabilities:
 
 import copy
 from datetime import datetime
+import difflib
 import json
 import os
 from pathlib import Path
 import re
 import sys
 import tempfile
-from typing import Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 import unicodedata
 import xml.etree.ElementTree as ET
 import zipfile
@@ -435,10 +436,20 @@ def _split_stem_section_and_part(filename_or_stem: str) -> Tuple[str, Optional[i
     s = _strip_filename_trailing_noise(raw_stem)
     s = _LEADING_BATCH_NOISE_RE.sub("", s).strip()
 
-    m = _FILE_PART_WORD_RE.search(s)
-    if m:
-        pnum = int(next(g for g in m.groups() if g is not None))
-        sec = s[: m.start()].strip(" _-—–")
+    # Match trailing/true split-part markers (skip parenthetical volume/item qualifiers like `Item Ten (Part One)_I. A...`)
+    best_m = None
+    for cand_m in _FILE_PART_WORD_RE.finditer(s):
+        before_c = s[: cand_m.start()]
+        after_c = s[cand_m.end() :]
+        # If enclosed in `(...)` right before an `_I.` / `_A.` subsection or long title tail, it's part of the item title!
+        if before_c.endswith("(") and after_c.startswith(")") and len(after_c.strip(") _-—–")) >= 4:
+            continue
+        if len(after_c.strip(" _-—–")) >= 16 and re.search(r"[A-Za-z\u4e00-\u9fff]{4,}", after_c):
+            continue
+        best_m = cand_m
+    if best_m:
+        pnum = int(next(g for g in best_m.groups() if g is not None))
+        sec = (s[: best_m.start()].rstrip(" _-—–(") + " " + s[best_m.end() :].lstrip(") _-—–")).strip(" _-—–")
         return sec, pnum
 
     m_date_part = re.search(r"^(.*?日)[\s\-—–_]*0*(\d{1,2})\s*$", s)
@@ -516,17 +527,23 @@ def _tokenize_section_for_natural_sort(section_str: str) -> List[Tuple[int, obje
             continue
 
         # Check standalone uppercase Roman numeral (`I.`, `II.`, `III.`, `IV.`, `V.`...)
+        # Note: Single letters C/D/L/M (100/500/50/1000) or A./B./C. immediately after a Roman section `I.` are outline letters, NOT Roman numerals!
         has_dot = tok.endswith(".")
         bare = tok[:-1] if has_dot else tok
-        if bare.isupper() and (has_dot or len(bare) >= 2):
-            # Single-letter 'I', 'V', 'X' without dot could be English pronoun/letter unless followed by dot or outline context
-            prev_word = str(tokens[-1][1]) if (tokens and tokens[-1][0] == 1) else ""
-            if has_dot or bare in ("II", "III", "IV", "VI", "VII", "VIII", "IX", "XI", "XII", "XIII", "XIV", "XV", "XVI", "XVII", "XVIII", "XIX", "XX") or prev_word in ("part", "section", "item", "chapter", "vol", "volume"):
-                r_val = _roman_to_int(bare)
-                if r_val is not None:
-                    tokens.append((0, r_val))
-                    i += 1
-                    continue
+        prev_is_num = bool(tokens and tokens[-1][0] == 0)
+        if bare.isupper() and (has_dot or len(bare) >= 2) and bare not in ("C", "D", "L", "M"):
+            if not (len(bare) == 1 and prev_is_num):
+                prev_word = str(tokens[-1][1]) if (tokens and tokens[-1][0] == 1) else ""
+                if (
+                    has_dot
+                    or bare in ("II", "III", "IV", "VI", "VII", "VIII", "IX", "XI", "XII", "XIII", "XIV", "XV", "XVI", "XVII", "XVIII", "XIX", "XX")
+                    or prev_word in ("part", "section", "item", "chapter", "vol", "volume")
+                ):
+                    r_val = _roman_to_int(bare)
+                    if r_val is not None and r_val <= 50:
+                        tokens.append((0, r_val))
+                        i += 1
+                        continue
 
         low = bare.lower()
         if low in _EN_NUMBER_WORDS:
@@ -1751,11 +1768,11 @@ def _upsert_rpr_child(rpr: ET.Element, local_name: str) -> ET.Element:
 
 
 def set_rpr_font_family(rpr: ET.Element, font_name: str, col_idx: int) -> None:
-    """Apply standard font family onto `<w:rPr>/<w:rFonts>`, stripping theme font overrides."""
+    """Apply standard font family onto `<w:rPr>/<w:rFonts>`, stripping theme font overrides (including camelCase `csTheme`)."""
     if not font_name:
         return
     rf = _upsert_rpr_child(rpr, "rFonts")
-    for theme_attr in ("asciiTheme", "hAnsiTheme", "eastAsiaTheme", "cstheme"):
+    for theme_attr in ("asciiTheme", "hAnsiTheme", "eastAsiaTheme", "csTheme", "cstheme"):
         rf.attrib.pop(f"{W}{theme_attr}", None)
     if col_idx == 0:
         rf.attrib[f"{W}ascii"] = font_name
@@ -1885,9 +1902,12 @@ def is_run_bold(r: ET.Element) -> bool:
     if rpr is None:
         return False
     b_el = rpr.find(f"{W}b")
-    if b_el is None:
-        return False
-    return b_el.attrib.get(f"{W}val", "true").lower() not in ("0", "false", "off")
+    if b_el is not None:
+        return b_el.attrib.get(f"{W}val", "true").lower() not in ("0", "false", "off")
+    bcs_el = rpr.find(f"{W}bCs")
+    if bcs_el is not None:
+        return bcs_el.attrib.get(f"{W}val", "true").lower() not in ("0", "false", "off")
+    return False
 
 
 def get_run_sz_val(r: ET.Element) -> Optional[str]:
@@ -1953,7 +1973,10 @@ _SHORT_RESPONSE_EXCLUSION_RE = re.compile(
 
 def _is_valid_citation_inner(inner_text: str) -> bool:
     s = inner_text.strip()
-    if len(s) < 2:
+    if len(s) < 2 or len(s) > 220:
+        return False
+    # A multi-quote block containing speech + nested source brackets `(Almighty God says: “...” (The Word, ...))` is NEVER a single citation!
+    if any(ch in s for ch in ("(", ")", "（", "）")) and sum(1 for ch in s if ch in ALL_OUTER_QUOTE_CHARS) >= 2:
         return False
     if _SHORT_RESPONSE_EXCLUSION_RE.match(s):
         return False
@@ -2046,7 +2069,8 @@ def find_post_quote_citation_spans(full_text: str) -> List[Tuple[int, int]]:
                         inner = full_text[cand_j + 1 : k - 1]
                         if _is_valid_citation_inner(inner):
                             raw_spans.append((cand_j, k))
-                            i = k
+                            # Do NOT jump `i = k` if `inner` itself contains quotes, otherwise nested citations get skipped!
+                            i = (cand_j + 1) if any(q in inner for q in CLOSING_QUOTE_CHARS) else k
                             break
             else:
                 if j_after_dot < n and full_text[j_after_dot] == "《":
@@ -2289,7 +2313,9 @@ def find_col3_citation_spans_with_hints(
                         k = _find_balanced_bracket_end(fl_txt, j)
                         if k != -1:
                             inner = fl_txt[j + 1 : k - 1].strip()
-                            if len(inner) >= 5 and not _SHORT_RESPONSE_EXCLUSION_RE.match(inner):
+                            if 5 <= len(inner) <= 220 and not _SHORT_RESPONSE_EXCLUSION_RE.match(inner) and not (
+                                any(ch in inner for ch in ("(", ")", "（", "）")) and sum(1 for ch in inner if ch in ALL_OUTER_QUOTE_CHARS) >= 2
+                            ):
                                 cand_pq_brackets.append((j, k))
                                 idx = k
                                 continue
@@ -2359,9 +2385,23 @@ def _compress_style_segments(text: str, colors: List[str], bolds: List[bool], st
     return segs
 
 
+def _is_followed_by_post_quote_citation(text: str, after_idx: int) -> bool:
+    """Detect if `text[after_idx:]` immediately begins a post-quote citation like `(الكلمة، ج. 1...)`, `(The Word...)`, `——《话...`."""
+    tail = text[after_idx : after_idx + 90].lstrip()
+    if not tail:
+        return False
+    if tail[0] in "([（【—–-《":
+        cits = find_post_quote_citation_spans(text[max(0, after_idx - 2) : min(len(text), after_idx + 220)])
+        if cits and cits[0][0] <= 8:
+            return True
+        if re.match(r"^[\(\[（【]\s*(?:الكلمة|The\s+Word|话[・·]|Vol\.|ج\.)", tail, re.IGNORECASE):
+            return True
+    return False
+
+
 def find_top_level_quotes(text: str, start: int = 0) -> List[Tuple[int, int, int, int]]:
     """Find top-level quotation spans in `text[start:]` -> `[(open_idx, inner_start, inner_end, close_end), ...]`.
-    Supports “...”, «...», „...“ / „...”, 「...」, and straight "...".
+    Supports “...”, «...», „...“ / „...”, 「...」, and nested straight "..." (including Arabic merged end-quotes before citations).
     """
     QUOTE_OPEN_TO_CLOSERS = {
         "“": ("”",),
@@ -2378,6 +2418,31 @@ def find_top_level_quotes(text: str, start: int = 0) -> List[Tuple[int, int, int
         if ch in QUOTE_OPEN_TO_CLOSERS:
             closers = QUOTE_OPEN_TO_CLOSERS[ch]
             if ch == '"':
+                prev_c = text[i - 1] if i > 0 else ""
+                next_c = text[i + 1] if i + 1 < n else ""
+                if i > 0 and prev_c not in _OPEN_CONTEXT_CHARS and next_c in " \t\n\r.,!?;:،؛؟)]}":
+                    i += 1
+                    continue
+                depth = 1
+                k = i + 1
+                while k < n and depth > 0:
+                    if text[k] == '"':
+                        pk = text[k - 1] if k > 0 else ""
+                        nk = text[k + 1] if k + 1 < n else ""
+                        is_open_k = (pk in _OPEN_CONTEXT_CHARS) and bool(nk and not nk.isspace())
+                        if is_open_k:
+                            depth += 1
+                        else:
+                            depth -= 1
+                            if depth > 0 and _is_followed_by_post_quote_citation(text, k + 1):
+                                depth = 0
+                            if depth == 0:
+                                break
+                    k += 1
+                if k < n and depth == 0:
+                    spans.append((i, i + 1, k, k + 1))
+                    i = k + 1
+                    continue
                 close_pos = text.find('"', i + 1)
                 if close_pos != -1:
                     spans.append((i, i + 1, close_pos, close_pos + 1))
@@ -2391,6 +2456,8 @@ def find_top_level_quotes(text: str, start: int = 0) -> List[Tuple[int, int, int
                         depth += 1
                     elif text[k] in closers:
                         depth -= 1
+                        if depth > 0 and _is_followed_by_post_quote_citation(text, k + 1):
+                            depth = 0
                         if depth == 0:
                             break
                     k += 1
@@ -3561,6 +3628,47 @@ def _locate_substring_fuzzy(
     return None
 
 
+def _coalesce_adjacent_identical_runs_in_paragraph(p: ET.Element) -> None:
+    """Merge adjacent simple `<w:r>` children in `p` that share identical `<w:rPr>` XML (eliminating 1000+ fragmented word runs in Arabic/Indic docs)."""
+    children = list(p)
+    if len(children) < 3:
+        return
+    new_children: List[ET.Element] = []
+    prev_r: Optional[ET.Element] = None
+    prev_key: Optional[str] = None
+    for ch in children:
+        if _local_tag(ch) != "r":
+            prev_r = None
+            prev_key = None
+            new_children.append(ch)
+            continue
+        non_rpr = [c for c in ch if _local_tag(c) != "rPr"]
+        if len(non_rpr) != 1 or _local_tag(non_rpr[0]) != "t":
+            prev_r = None
+            prev_key = None
+            new_children.append(ch)
+            continue
+        rpr = ch.find(f"{W}rPr")
+        key = ET.tostring(rpr, encoding="unicode") if rpr is not None else "__NONE__"
+        txt = non_rpr[0].text or ""
+        if prev_r is not None and key == prev_key:
+            prev_t = prev_r.find(f"{W}t")
+            if prev_t is not None:
+                merged = (prev_t.text or "") + txt
+                prev_t.text = merged
+                if merged.startswith(" ") or merged.endswith(" ") or "  " in merged:
+                    prev_t.attrib[XML_SPACE] = "preserve"
+                continue
+        prev_r = ch
+        prev_key = key
+        new_children.append(ch)
+    if len(new_children) < len(children):
+        for ch in children:
+            p.remove(ch)
+        for ch in new_children:
+            p.append(ch)
+
+
 def _write_char_styles_to_paragraph(
     p_fl: ET.Element,
     char_colors: List[str],
@@ -3571,15 +3679,36 @@ def _write_char_styles_to_paragraph(
     if n == 0 or len(char_colors) != n or len(char_bolds) != n:
         return
 
+    # Bridge short horizontal whitespace gaps between identically styled runs (prevents 200+ alternating word/space runs in Arabic!)
+    colors_norm = list(char_colors)
+    bolds_norm = list(char_bolds)
+    idx_ws = 0
+    while idx_ws < n:
+        if full_txt[idx_ws] in " \t\u00a0":
+            j_ws = idx_ws + 1
+            while j_ws < n and full_txt[j_ws] in " \t\u00a0":
+                j_ws += 1
+            if idx_ws > 0 and j_ws < n:
+                if colors_norm[idx_ws - 1] == colors_norm[j_ws]:
+                    for k_ws in range(idx_ws, j_ws):
+                        colors_norm[k_ws] = colors_norm[idx_ws - 1]
+                if bolds_norm[idx_ws - 1] == bolds_norm[j_ws]:
+                    for k_ws in range(idx_ws, j_ws):
+                        bolds_norm[k_ws] = bolds_norm[idx_ws - 1]
+            idx_ws = j_ws
+        else:
+            idx_ws += 1
+
     cuts: Set[int] = set()
     for i in range(1, n):
-        if char_colors[i] != char_colors[i - 1] or char_bolds[i] != char_bolds[i - 1]:
+        if colors_norm[i] != colors_norm[i - 1] or bolds_norm[i] != bolds_norm[i - 1]:
             cuts.add(i)
 
     sliced = split_paragraph_runs_at_offsets(p_fl, cuts)
     for r_s, _r_e, r_el in sliced:
-        set_run_color_kind(r_el, char_colors[r_s])
-        set_run_bold(r_el, char_bolds[r_s])
+        set_run_color_kind(r_el, colors_norm[r_s])
+        set_run_bold(r_el, bolds_norm[r_s])
+    _coalesce_adjacent_identical_runs_in_paragraph(p_fl)
 
 
 def _split_simple_sentence_chunks(text: str) -> List[Tuple[int, int]]:
@@ -4262,6 +4391,24 @@ def sync_table_col3_blue_and_bold(
                     tier1_synced += 1
                     continue
 
+            # 1b. Numbered hymn stanza / item (`3  As far as...` -> `3.  فيما يتعلق...`) where number is unbolded and entire body is bold!
+            m_en_stanza = re.match(r"^(\s*\d+[.．、)]?\s+)(\S.*)$", en_txt, re.DOTALL)
+            m_fl_stanza = re.match(r"^(\s*[\d\u0660-\u0669\u06f0-\u06f9]+[.．、)]?\s+)(\S.*)$", fl_txt, re.DOTALL)
+            if m_en_stanza and m_fl_stanza:
+                en_num_idxs = [i for i in range(m_en_stanza.start(1), m_en_stanza.end(1)) if not en_txt[i].isspace()]
+                en_body_idxs = [i for i in range(m_en_stanza.start(2), len(en_txt)) if not en_txt[i].isspace()]
+                if en_num_idxs and en_body_idxs and not any(en_bds[i] for i in en_num_idxs) and all(en_bds[i] for i in en_body_idxs):
+                    num_col = en_cols[en_num_idxs[0]]
+                    body_styles = {(en_cols[i], en_bds[i]) for i in en_body_idxs}
+                    if len(body_styles) == 1:
+                        b_col, b_bd = next(iter(body_styles))
+                        fl_split = m_fl_stanza.end(1)
+                        fl_cols_new = [num_col] * fl_split + [b_col] * (len(fl_txt) - fl_split)
+                        fl_bds_new = [False] * fl_split + [b_bd] * (len(fl_txt) - fl_split)
+                        _write_char_styles_to_paragraph(p_fl, fl_cols_new, fl_bds_new)
+                        tier1_synced += 1
+                        continue
+
             # Prepare working style arrays for Col 3
             n_fl = len(fl_txt)
             preserve_fl_red = [c == "red" for c in fl_orig_cols]
@@ -4820,6 +4967,7 @@ def apply_font_sizes_to_paragraph(
             if font_name:
                 set_run_font_family(r, font_name, col_idx)
             set_run_font_size(r, body_sz_s)
+        _coalesce_adjacent_identical_runs_in_paragraph(p)
         return 0
 
     cuts: Set[int] = set()
@@ -4849,6 +4997,7 @@ def apply_font_sizes_to_paragraph(
     if font_name:
         for r in p.findall(f"{W}r"):
             set_run_font_family(r, font_name, col_idx)
+    _coalesce_adjacent_identical_runs_in_paragraph(p)
 
     return len(cit_items)
 
@@ -5813,10 +5962,10 @@ def verify_and_retain_fellowship_comments(
     comment_records: List[Dict],
     prior_doc_para_pairs: List[Tuple[str, str]],
     next_cid_start: int = 1,
+    retain_all: bool = False,
 ) -> Tuple[Optional[ET.Element], int, int, List[int], List[Tuple[str, str]], int]:
     """
-    Verify all extracted comments in `tbl` after Col 3 styling/typography completes.
-    Deletes verified comments; re-anchors ONLY mismatched/uncertain comments onto `tbl` and builds `comments_root`.
+    Verify (or unconditionally retain when `retain_all=True`) extracted comments in `tbl` after Col 3 styling/typography completes.
     Returns `(comments_root_or_None, verified_deleted_cnt, retained_cnt, retained_row_1based_list, updated_para_pairs, next_cid)`.
     """
     para_history = list(prior_doc_para_pairs)
@@ -5851,14 +6000,17 @@ def verify_and_retain_fellowship_comments(
 
             p_recs = [rc for rc in row_recs if rc["p_idx"] == p_i]
             for rc in p_recs:
-                ok, _reason = verify_single_fellowship_comment(
-                    rec=rc,
-                    en_txt=en_txt,
-                    en_cols=en_cols,
-                    fl_txt=fl_txt,
-                    fl_cols=fl_cols,
-                    prior_para_pairs=para_history,
-                )
+                if retain_all:
+                    ok = False
+                else:
+                    ok, _reason = verify_single_fellowship_comment(
+                        rec=rc,
+                        en_txt=en_txt,
+                        en_cols=en_cols,
+                        fl_txt=fl_txt,
+                        fl_cols=fl_cols,
+                        prior_para_pairs=para_history,
+                    )
                 if ok:
                     verified_cnt += 1
                 else:
@@ -5887,14 +6039,17 @@ def verify_and_retain_fellowship_comments(
             if rc["p_idx"] >= max_p and ps_en:
                 en_cell_txt = "\n".join(_get_p_text(p) for p in ps_en)
                 fl_cell_txt = "\n".join(_get_p_text(p) for p in ps_fl)
-                ok, _ = verify_single_fellowship_comment(
-                    rec=rc,
-                    en_txt=en_cell_txt,
-                    en_cols=["none"] * len(en_cell_txt),
-                    fl_txt=fl_cell_txt,
-                    fl_cols=["none"] * len(fl_cell_txt),
-                    prior_para_pairs=para_history,
-                )
+                if retain_all:
+                    ok = False
+                else:
+                    ok, _ = verify_single_fellowship_comment(
+                        rec=rc,
+                        en_txt=en_cell_txt,
+                        en_cols=["none"] * len(en_cell_txt),
+                        fl_txt=fl_cell_txt,
+                        fl_cols=["none"] * len(fl_cell_txt),
+                        prior_para_pairs=para_history,
+                    )
                 if ok:
                     verified_cnt += 1
                 else:
@@ -6170,6 +6325,164 @@ def build_fellowship_output_name(
     return f"{pfx}_{clean_title}-三语稿-{dt}.docx"
 
 
+def build_monolingual_output_name(
+    lang_code: str,
+    base_title: str,
+    date_yyyymmdd: str,
+    part_num: Optional[int] = None,
+) -> str:
+    """Format target-language monolingual output filename alongside trilingual output."""
+    code = sanitize_filename_part((lang_code or "XX").strip().upper()).rstrip("_") or "XX"
+    clean_title = sanitize_filename_part(clean_title_noise(base_title, is_filename_stem=False) or base_title)
+    dt = re.sub(r"[^0-9]", "", date_yyyymmdd or "") or datetime.now().strftime("%Y%m%d")
+    if part_num is not None:
+        return f"{code}_{clean_title}-{part_num:02d}-外文单语稿-{dt}.docx"
+    return f"{code}_{clean_title}-外文单语稿-{dt}.docx"
+
+
+def export_monolingual_col3_docx(
+    src_docx: Path,
+    dst_docx: Path,
+    tri_root: ET.Element,
+    lang_code: str = "",
+) -> Path:
+    """
+    Build a clean Portrait A4 target-language-only monolingual Word `.docx` from Col 3 of `tri_root`'s table,
+    preserving all target-language fonts, font sizes, bold/blue/red styling, citations, and RTL bidi alignment.
+    """
+    mono_root = copy.deepcopy(tri_root)
+    strip_comment_markers_from_root(mono_root)
+    body = mono_root.find(f"{W}body")
+    if body is None:
+        write_cleaned_docx(src_docx, dst_docx, mono_root, comments_root=None)
+        return dst_docx
+
+    sect_pr = body.find(f"{W}sectPr")
+    tbls = body.findall(f"{W}tbl")
+    extracted_paras: List[ET.Element] = []
+    is_rtl_lang = (lang_code or "").strip().upper() in ("AR", "HE", "FA", "UR")
+
+    if tbls:
+        prev_was_spacer = True
+        for tbl in tbls:
+            for tr in tbl.findall(f"{W}tr"):
+                tcs = tr.findall(f"{W}tc")
+                if not tcs:
+                    continue
+                if _is_all_empty_row(tr):
+                    if not prev_was_spacer:
+                        sp_p = ET.Element(f"{W}p")
+                        if is_rtl_lang:
+                            sp_ppr = ET.SubElement(sp_p, f"{W}pPr")
+                            ET.SubElement(sp_ppr, f"{W}bidi")
+                        extracted_paras.append(sp_p)
+                        prev_was_spacer = True
+                    continue
+                target_tc = tcs[2] if len(tcs) >= 3 else tcs[-1]
+                cell_ps = target_tc.findall(f"{W}p")
+                non_empty_ps = [p for p in cell_ps if not _is_effectively_empty_paragraph(p)]
+                for p_el in non_empty_ps:
+                    cp = copy.deepcopy(p_el)
+                    if is_rtl_lang:
+                        ppr = cp.find(f"{W}pPr")
+                        if ppr is None:
+                            ppr = ET.Element(f"{W}pPr")
+                            cp.insert(0, ppr)
+                        _upsert_ppr_child(ppr, "bidi")
+                        _sort_ppr_children(ppr)
+                    extracted_paras.append(cp)
+                    prev_was_spacer = False
+
+    # Trim trailing blank spacer paragraphs
+    while extracted_paras and _is_effectively_empty_paragraph(extracted_paras[-1]):
+        extracted_paras.pop()
+
+    for ch in list(body):
+        if ch is not sect_pr:
+            body.remove(ch)
+
+    if not extracted_paras:
+        extracted_paras.append(ET.Element(f"{W}p"))
+
+    ins_idx = 0
+    for p_el in extracted_paras:
+        body.insert(ins_idx, p_el)
+        ins_idx += 1
+
+    # Portrait A4 page setup for comfortable monolingual fellowship reading
+    if sect_pr is None:
+        sect_pr = ET.SubElement(body, f"{W}sectPr")
+    pg_sz = sect_pr.find(f"{W}pgSz")
+    if pg_sz is None:
+        pg_sz = ET.SubElement(sect_pr, f"{W}pgSz")
+    pg_sz.attrib.pop(f"{W}orient", None)
+    pg_sz.attrib[f"{W}w"] = "11906"
+    pg_sz.attrib[f"{W}h"] = "16838"
+    pg_mar = sect_pr.find(f"{W}pgMar")
+    if pg_mar is None:
+        pg_mar = ET.SubElement(sect_pr, f"{W}pgMar")
+    for k, v in (("top", "1440"), ("right", "1440"), ("bottom", "1440"), ("left", "1440"), ("header", "720"), ("footer", "720"), ("gutter", "0")):
+        pg_mar.attrib[f"{W}{k}"] = v
+
+    write_cleaned_docx(src_docx, dst_docx, mono_root, comments_root=None)
+    return dst_docx
+
+
+def extract_fellowship_article_group_key(src_path: Path, base_title: str = "") -> Tuple[str, str]:
+    """
+    Compute `(parent_dir_norm, article_root_key)` so:
+      1. Files in different article subfolders (`合并part/篇目A/`, `合并part/篇目B/`) stay in distinct groups;
+      2. Hierarchical outline sub-parts in the same folder (`24_Item Ten (Part One)_I. 0...`, `_I. A...`, `_I. C... Part 1`)
+         share the same `article_root_key` (`24_item ten (part one)`), while unrelated files in that folder
+         (`中英阿_22_怎样追求真理（二十二）`) get their own separate group!
+    """
+    parent_norm = os.path.normcase(str(src_path.parent.resolve()))
+    sec_str, _ = _split_stem_section_and_part(src_path.name)
+    # Strip leading trilingual/language prefixes (`中英缅_`, `LT_`, `Final_`)
+    root_s = re.sub(r"^(?:中英[^\s_\-]{1,4}|[A-Za-z]{2,4})[_\-\s]+", "", sec_str).strip()
+    # Strip trailing `-三语稿` noise
+    root_s = re.sub(r"[\s\-—–_]*三语稿[\s\-—–_]*$", "", root_s).strip()
+    # Strip hierarchical outline suffix after underscore/dash, e.g. `24_Item Ten (Part One)_I. A. Despising...` -> `24_Item Ten (Part One)`
+    m_outline = re.match(r"^(.{4,}?)[_\-—–]+\s*(?:[IVX]+\.|[A-Z]\.|[（(]\d+[)）]|\d+[．.、])\s*.+$", root_s)
+    if m_outline:
+        root_s = m_outline.group(1).strip()
+    norm_root = re.sub(r"[\s_\-—–《》“”\"']+", "", root_s).lower()
+    if not norm_root and base_title:
+        norm_root = re.sub(r"[\s_\-—–《》“”\"']+", "", base_title).lower()
+    return parent_norm, (norm_root or src_path.stem.lower())
+
+
+def group_fellowship_docs_for_merge(processed_docs: List[Dict]) -> List[List[Dict]]:
+    """Group `processed_docs` into ordered article groups (preserving first-seen group order and natural part order within each group)."""
+    groups_map: Dict[Tuple[str, str], List[Dict]] = {}
+    group_order: List[Tuple[str, str]] = []
+    title_to_key: Dict[Tuple[str, str], Tuple[str, str]] = {}
+
+    for item in processed_docs:
+        sp: Path = item["src_path"]
+        bt: str = str(item.get("base_title") or "").strip()
+        p_norm, art_k = extract_fellowship_article_group_key(sp, bt)
+        bt_norm = re.sub(r"[\s_\-—–《》“”\"']+", "", bt).lower()
+        g_key = (p_norm, art_k)
+        if bt_norm and (p_norm, bt_norm) in title_to_key:
+            g_key = title_to_key[(p_norm, bt_norm)]
+        if g_key not in groups_map:
+            groups_map[g_key] = []
+            group_order.append(g_key)
+        groups_map[g_key].append(item)
+        if bt_norm:
+            title_to_key.setdefault((p_norm, bt_norm), g_key)
+
+    out_groups: List[List[Dict]] = []
+    for gk in group_order:
+        grp = groups_map[gk]
+        sorted_src = natural_sort_docx_paths([it["src_path"] for it in grp])
+        rank = {p: idx for idx, p in enumerate(sorted_src)}
+        grp_sorted = sorted(grp, key=lambda it: rank.get(it["src_path"], 0))
+        out_groups.append(grp_sorted)
+    return out_groups
+
+
 def run_fellowship_pipeline(
     input_files: List[str],
     output_dir: str,
@@ -6180,6 +6493,8 @@ def run_fellowship_pipeline(
     date_yyyymmdd: str = "",
     enable_ai_col3: bool = True,
     sync_red: bool = True,
+    delete_comments: bool = False,
+    export_monolingual: bool = False,
     api_key=None,
     model: str = "gemini-3.5-flash-lite",
     api_mode: str = "auto",
@@ -6349,50 +6664,71 @@ def run_fellowship_pipeline(
         if sync_stats.get("failed_rows"):
             ai_failed_items.append(f"{src_p.name}（第 {sync_stats['failed_rows']} 行）")
 
+        # Resolve effective language per file when `lang_code == "AUTO"` (so mixed-language folders still get exact fonts/prefixes!)
+        doc_lang_code = (lang_code or "AUTO").strip().upper()
+        if doc_lang_code == "AUTO":
+            det_f = detect_lang_code_from_hint(f"{src_p.parent.name} {src_p.name}", langs)
+            if det_f:
+                doc_lang_code = det_f
+            elif tbl is not None:
+                c3_s = "".join(
+                    _get_tc_text(tr.findall(f"{W}tc")[2])[:400]
+                    for tr in tbl.findall(f"{W}tr")[:6]
+                    if len(tr.findall(f"{W}tc")) >= 3
+                )
+                det_sc = detect_lang_code_from_col3_script(c3_s)
+                if det_sc:
+                    doc_lang_code = det_sc
+        if doc_lang_code == "AUTO":
+            doc_lang_code = resolved_code
+        doc_lang_typo = get_lang_typography(doc_lang_code, langs)
+        doc_tri_prefix = (tri_prefix_override or "").strip().rstrip("_") or get_tri_prefix(doc_lang_code, langs)
+
         # 10. Standard fonts + Thai/default sizes + multi-script & God's Word citations + exact 20pt spacing
         cit_cnt = enforce_table_spacing_and_typography(
             tbl=tbl,
-            lang_code=resolved_code,
-            lang_typo=lang_typo,
+            lang_code=doc_lang_code,
+            lang_typo=doc_lang_typo,
             citation_hints_map=cit_hints_map,
         )
 
-        # 10.5 Verify comments against final Col 2 & Col 3 text + colors: delete consistent, retain mismatched!
-        (
-            retained_cmts_root,
-            verified_del_cnt,
-            retained_cmt_cnt,
-            retained_rows_1b,
-            prior_para_pairs,
-            global_next_cid,
-        ) = verify_and_retain_fellowship_comments(
-            tbl=tbl,
-            comment_records=extracted_cmts,
-            prior_doc_para_pairs=prior_para_pairs,
-            next_cid_start=global_next_cid,
-        )
+        # 10.5 Optional comment deletion (`delete_comments=True` strips 100%; `False` preserves all original comments intact)
+        if delete_comments:
+            retained_cmts_root = None
+            verified_del_cnt = len(extracted_cmts)
+            retained_cmt_cnt = 0
+            retained_rows_1b = []
+        else:
+            (
+                retained_cmts_root,
+                verified_del_cnt,
+                retained_cmt_cnt,
+                retained_rows_1b,
+                prior_para_pairs,
+                global_next_cid,
+            ) = verify_and_retain_fellowship_comments(
+                tbl=tbl,
+                comment_records=extracted_cmts,
+                prior_doc_para_pairs=prior_para_pairs,
+                next_cid_start=global_next_cid,
+                retain_all=True,
+            )
 
         # 11. Final cell empty-paragraph & trailing-whitespace sweep + strip staggered gridSpan props & balance 3-column widths
         clean_table_trailing_spaces_and_empty_paragraphs(tbl)
-        w_tuple = balance_three_column_widths(doc_root, tbl, lang_typo=lang_typo)
+        w_tuple = balance_three_column_widths(doc_root, tbl, lang_typo=doc_lang_typo)
 
         merge_note = f" | 文档内合并 {merged_extra_tbls + 1} 个part表" if was_internally_merged else ""
-        font_note = f" | 外文字体 {lang_typo['font']}" if lang_typo.get("font") else ""
-        cmt_note = (
-            f"核对删批注 {verified_del_cnt} 条, 保留不一致批注 {retained_cmt_cnt} 条"
-            if extracted_cmts
-            else f"清修订 {rev_n} 处"
-        )
+        font_note = f" | 外文字体 {doc_lang_typo['font']}" if doc_lang_typo.get("font") else ""
+        if extracted_cmts:
+            cmt_note = f"已删除批注 {verified_del_cnt} 条" if delete_comments else f"保留批注 {retained_cmt_cnt} 条"
+        else:
+            cmt_note = f"清修订 {rev_n} 处"
         log(
             f"   ✓ 拆控件 {sdt_n} 处 | {cmt_note}{merge_note} | "
             f"第3列样式同步(确定性 {sync_stats['tier1_synced']} 处, AI/本地 {sync_stats['ai_synced'] + sync_stats.get('local_fallback_synced', 0)} 段) | "
             f"摘自字号 {cit_cnt} 处{font_note} | 列宽 {w_tuple}"
         )
-        if retained_cmt_cnt > 0:
-            row_str = "、".join(str(r) for r in retained_rows_1b)
-            warn_line = f"{src_p.name}：第 {row_str} 行共保留 {retained_cmt_cnt} 条不一致批注待人工复核"
-            retained_comment_summary.append(warn_line)
-            log(f"   ⚠️ 批注待复核：{warn_line}")
 
         processed_docs.append(
             {
@@ -6404,6 +6740,9 @@ def run_fellowship_pipeline(
                 "title_p": title_p,
                 "tbl": tbl,
                 "was_internally_merged": was_internally_merged,
+                "doc_lang_code": doc_lang_code,
+                "doc_lang_typo": doc_lang_typo,
+                "doc_tri_prefix": doc_tri_prefix,
             }
         )
 
@@ -6424,14 +6763,17 @@ def run_fellowship_pipeline(
 
     saved_files: List[str] = []
     saved_paths_seen: Set[str] = set()
+    monolingual_files: List[str] = []
 
     if output_mode in ("single_only", "both"):
         prog(84.0, "正在导出单篇整理定稿（修订模式：关闭）...")
         for item in processed_docs:
             if output_mode == "both" and total_files == 1 and item["part_num"] is None:
                 continue
+            it_pfx = item.get("doc_tri_prefix") or tri_prefix
+            it_code = item.get("doc_lang_code") or resolved_code
             out_name = build_fellowship_output_name(
-                tri_prefix=tri_prefix,
+                tri_prefix=it_pfx,
                 base_title=item["base_title"],
                 date_yyyymmdd=dt_str,
                 part_num=item["part_num"],
@@ -6446,60 +6788,514 @@ def run_fellowship_pipeline(
             saved_paths_seen.add(str(dst_p))
             log(f"✅ 已输出单篇：{dst_p.name}")
 
+            if export_monolingual and output_mode == "single_only":
+                mono_name = build_monolingual_output_name(
+                    lang_code=it_code,
+                    base_title=item["base_title"],
+                    date_yyyymmdd=dt_str,
+                    part_num=item["part_num"],
+                )
+                mono_dst = out_dir_p / mono_name
+                export_monolingual_col3_docx(item["src_path"], mono_dst, item["root"], lang_code=it_code)
+                if str(mono_dst) not in saved_paths_seen:
+                    saved_files.append(str(mono_dst))
+                    saved_paths_seen.add(str(mono_dst))
+                monolingual_files.append(str(mono_dst))
+                log(f"📄 已同步输出外文单语稿：{mono_dst.name}")
+
     if output_mode in ("merged_only", "both"):
-        prog(92.0, "正在按顺序合并总文档并全局均衡三列宽度...")
-        first = processed_docs[0]
-        merged_root = copy.deepcopy(first["root"])
-        merged_comments_root = docx_xml_utils.new_comments_root()
-        if first["comments_root"] is not None:
-            for c_el in first["comments_root"].findall(f"{W}comment"):
-                merged_comments_root.append(copy.deepcopy(c_el))
-        enforce_landscape_page_setup(merged_root)
-        merged_body = merged_root.find(f"{W}body")
-        merged_title_p = merged_body.find(f"{W}p")
-        merged_tbl = merged_body.find(f"{W}tbl")
+        article_groups = group_fellowship_docs_for_merge(processed_docs)
+        prog(92.0, f"正在按顺序合并 {len(article_groups)} 篇总文档并全局均衡三列宽度...")
+        for g_idx, grp_docs in enumerate(article_groups, 1):
+            first = grp_docs[0]
+            grp_pfx = first.get("doc_tri_prefix") or tri_prefix
+            grp_code = first.get("doc_lang_code") or resolved_code
+            grp_typo = first.get("doc_lang_typo") or lang_typo
 
-        if merged_title_p is not None:
-            set_clean_top_title_paragraph(merged_title_p, first["base_title"])
-
-        p1_rows = merged_tbl.findall(f"{W}tr")
-        seen_headers: List[ET.Element] = list(p1_rows[:2] if len(p1_rows) >= 2 else p1_rows[:1])
-
-        for extra in processed_docs[1:]:
-            extra_rows = extra["tbl"].findall(f"{W}tr")
-            _append_part_rows_into_table(merged_tbl, extra["tbl"], seen_headers, deep_copy=True)
-            if extra_rows:
-                seen_headers.extend(extra_rows[:2] if len(extra_rows) >= 2 else extra_rows[:1])
-            if extra["comments_root"] is not None:
-                for c_el in extra["comments_root"].findall(f"{W}comment"):
+            merged_root = copy.deepcopy(first["root"])
+            merged_comments_root = None if delete_comments else docx_xml_utils.new_comments_root()
+            if merged_comments_root is not None and first["comments_root"] is not None:
+                for c_el in first["comments_root"].findall(f"{W}comment"):
                     merged_comments_root.append(copy.deepcopy(c_el))
+            enforce_landscape_page_setup(merged_root)
+            merged_body = merged_root.find(f"{W}body")
+            merged_title_p = merged_body.find(f"{W}p")
+            merged_tbl = merged_body.find(f"{W}tbl")
 
-        if len(merged_comments_root.findall(f"{W}comment")) == 0:
-            merged_comments_root = None
+            if merged_title_p is not None:
+                set_clean_top_title_paragraph(merged_title_p, first["base_title"])
 
-        clean_table_trailing_spaces_and_empty_paragraphs(merged_tbl)
-        merged_widths = balance_three_column_widths(merged_root, merged_tbl, lang_typo=lang_typo)
-        total_merged_rows = len(merged_tbl.findall(f"{W}tr"))
+            p1_rows = merged_tbl.findall(f"{W}tr")
+            seen_headers: List[ET.Element] = list(p1_rows[:2] if len(p1_rows) >= 2 else p1_rows[:1])
 
-        merged_name = build_fellowship_output_name(
-            tri_prefix=tri_prefix,
-            base_title=first["base_title"],
-            date_yyyymmdd=dt_str,
-            part_num=None,
-        )
-        merged_dst = out_dir_p / merged_name
-        write_cleaned_docx(first["src_path"], merged_dst, merged_root, comments_root=merged_comments_root)
-        if str(merged_dst) not in saved_paths_seen:
-            saved_files.append(str(merged_dst))
-            saved_paths_seen.add(str(merged_dst))
-        log(f"🎉 已输出汇总合并总文档（共 {total_merged_rows} 行 | 列宽 {merged_widths}）：{merged_dst.name}")
+            for extra in grp_docs[1:]:
+                extra_rows = extra["tbl"].findall(f"{W}tr")
+                _append_part_rows_into_table(merged_tbl, extra["tbl"], seen_headers, deep_copy=True)
+                if extra_rows:
+                    seen_headers.extend(extra_rows[:2] if len(extra_rows) >= 2 else extra_rows[:1])
+                if merged_comments_root is not None and extra["comments_root"] is not None:
+                    for c_el in extra["comments_root"].findall(f"{W}comment"):
+                        merged_comments_root.append(copy.deepcopy(c_el))
+
+            if merged_comments_root is not None and len(merged_comments_root.findall(f"{W}comment")) == 0:
+                merged_comments_root = None
+
+            clean_table_trailing_spaces_and_empty_paragraphs(merged_tbl)
+            merged_widths = balance_three_column_widths(merged_root, merged_tbl, lang_typo=grp_typo)
+            total_merged_rows = len(merged_tbl.findall(f"{W}tr"))
+
+            merged_name = build_fellowship_output_name(
+                tri_prefix=grp_pfx,
+                base_title=first["base_title"],
+                date_yyyymmdd=dt_str,
+                part_num=None,
+            )
+            merged_dst = out_dir_p / merged_name
+            write_cleaned_docx(first["src_path"], merged_dst, merged_root, comments_root=merged_comments_root)
+            if str(merged_dst) not in saved_paths_seen:
+                saved_files.append(str(merged_dst))
+                saved_paths_seen.add(str(merged_dst))
+            log(
+                f"🎉 [{g_idx}/{len(article_groups)}] 已输出汇总合并总文档（由 {len(grp_docs)} 个分篇合并，共 {total_merged_rows} 行 | 列宽 {merged_widths}）：{merged_dst.name}"
+            )
+
+            if export_monolingual:
+                mono_name = build_monolingual_output_name(
+                    lang_code=grp_code,
+                    base_title=first["base_title"],
+                    date_yyyymmdd=dt_str,
+                    part_num=None,
+                )
+                mono_dst = out_dir_p / mono_name
+                export_monolingual_col3_docx(first["src_path"], mono_dst, merged_root, lang_code=grp_code)
+                if str(mono_dst) not in saved_paths_seen:
+                    saved_files.append(str(mono_dst))
+                    saved_paths_seen.add(str(mono_dst))
+                monolingual_files.append(str(mono_dst))
+                log(f"📄 [{g_idx}/{len(article_groups)}] 已同步输出外文单语稿：{mono_dst.name}")
 
     prog(100.0, f"整理完成！共输出 {len(saved_files)} 份文档")
     return {
         "saved_files": saved_files,
+        "monolingual_files": monolingual_files,
         "tri_prefix": tri_prefix,
         "lang_code": resolved_code,
         "font": lang_typo.get("font", ""),
         "ai_failed_items": ai_failed_items,
         "retained_comments": retained_comment_summary,
+    }
+
+
+# ---------------- Step 9: Standalone Batch Split Whole Articles by Reference Parts (`拆part`) ----------------
+
+def _norm_split_match_cn(s: str) -> str:
+    return re.sub(r"[\s\u3000\W_]+", "", (s or "")).lower()
+
+
+def _norm_split_match_en(s: str) -> str:
+    s_clean = re.sub(r"\(\s*(?:s|pl)\s*\)", "", (s or ""), flags=re.IGNORECASE)
+    words = re.findall(r"[A-Za-z0-9]+", s_clean.lower())
+    return " ".join(words)
+
+
+def _extract_docx_match_units(docx_path: Path) -> Dict[str, Any]:
+    """
+    Extract ordered content units (table rows or body paragraphs) + n-gram fingerprint for matching
+    whole-article `.docx` files against reference part `.docx` files (whether 3-col, 2-col, or 1-col English/Chinese).
+    """
+    validate_docx_archive(docx_path)
+    with zipfile.ZipFile(docx_path, "r") as zf:
+        root = _parse_safe_xml_bytes(_read_zip_member_bounded(zf, "word/document.xml"))
+    unwrap_all_sdts(root)
+    accept_revisions_and_strip_comments(root, strip_comments=False)
+
+    body = root.find(f"{W}body")
+    tbl = body.find(f"{W}tbl") if body is not None else None
+    units: List[Dict[str, Any]] = []
+    cn_grams: Set[str] = set()
+    en_grams: Set[str] = set()
+
+    def _add_grams(cn_t: str, en_t: str):
+        nc = _norm_split_match_cn(cn_t)
+        if len(nc) >= 10:
+            step = max(4, len(nc) // 25)
+            for k in range(0, len(nc) - 9, step):
+                cn_grams.add(nc[k : k + 10])
+        ne = _norm_split_match_en(en_t)
+        ew = ne.split()
+        if len(ew) >= 5:
+            step_e = max(2, len(ew) // 25)
+            for k in range(0, len(ew) - 4, step_e):
+                en_grams.add(" ".join(ew[k : k + 5]))
+
+    if tbl is not None:
+        for r_i, tr in enumerate(tbl.findall(f"{W}tr")):
+            tcs = tr.findall(f"{W}tc")
+            c1 = _get_tc_text(tcs[0]).strip() if len(tcs) >= 1 else ""
+            c2 = _get_tc_text(tcs[1]).strip() if len(tcs) >= 2 else ""
+            c3 = _get_tc_text(tcs[2]).strip() if len(tcs) >= 3 else ""
+            # If 1-col table or English monolingual table, detect whether c1 is English
+            has_cjk = bool(re.search(r"[\u4e00-\u9fff]", c1))
+            cn_val = c1 if has_cjk else ""
+            en_val = c2 if has_cjk else (c1 if re.search(r"[A-Za-z]{3,}", c1) else c2)
+            is_empty = not (c1 or c2 or c3)
+            units.append({
+                "idx": r_i,
+                "cn": cn_val,
+                "en": en_val,
+                "cn_norm": _norm_split_match_cn(cn_val),
+                "en_norm": _norm_split_match_en(en_val),
+                "is_empty": is_empty,
+                "is_short_header": (not is_empty) and len(cn_val or en_val) <= 65 and r_i <= 2,
+            })
+            _add_grams(cn_val, en_val)
+    elif body is not None:
+        for p_i, p_el in enumerate(body.findall(f"{W}p")):
+            tx = _get_p_text(p_el).strip()
+            if _is_boilerplate_header_paragraph(tx):
+                continue
+            has_cjk = bool(re.search(r"[\u4e00-\u9fff]", tx))
+            cn_val = tx if has_cjk else ""
+            en_val = "" if has_cjk else tx
+            units.append({
+                "idx": p_i,
+                "cn": cn_val,
+                "en": en_val,
+                "cn_norm": _norm_split_match_cn(cn_val),
+                "en_norm": _norm_split_match_en(en_val),
+                "is_empty": not bool(tx),
+                "is_short_header": bool(tx) and len(tx) <= 65 and p_i <= 2,
+            })
+            _add_grams(cn_val, en_val)
+
+    return {
+        "path": docx_path,
+        "has_table": tbl is not None,
+        "units": units,
+        "cn_grams": cn_grams,
+        "en_grams": en_grams,
+    }
+
+
+def _collect_whole_docx_list(inputs: Sequence[Union[str, Path]]) -> List[Path]:
+    out: List[Path] = []
+    seen: Set[str] = set()
+    for item in inputs:
+        s = str(item or "").strip()
+        if not s:
+            continue
+        p = Path(s).resolve()
+        cands = (
+            [f for f in sorted(p.rglob("*.docx")) if not f.name.startswith("~$") and not f.name.startswith(".")]
+            if p.is_dir()
+            else ([p] if (p.is_file() and p.suffix.lower() == ".docx" and not p.name.startswith("~$")) else [])
+        )
+        for c in cands:
+            nk = os.path.normcase(str(c.resolve()))
+            if nk not in seen:
+                seen.add(nk)
+                out.append(c.resolve())
+    return out
+
+
+def _collect_reference_part_groups(ref_dir: Union[str, Path]) -> List[Dict[str, Any]]:
+    """
+    Scan `ref_dir` for reference part `.docx` groups:
+      - Subfolders containing `.docx` parts form distinct reference groups;
+      - `.docx` files in the same folder are sub-grouped via `extract_fellowship_article_group_key` so multiple
+        reference articles in one folder still group cleanly!
+    """
+    rp = Path(ref_dir).resolve()
+    if not rp.exists():
+        raise FileNotFoundError(f"未找到旧分part参考路径：{rp}")
+    all_files = (
+        [rp]
+        if (rp.is_file() and rp.suffix.lower() == ".docx")
+        else [f.resolve() for f in sorted(rp.rglob("*.docx")) if not f.name.startswith("~$") and not f.name.startswith(".")]
+    )
+    if not all_files:
+        raise ValueError(f"在参考路径中未找到任何 .docx 分part文档：{rp}")
+
+    grouped: Dict[Tuple[str, str], List[Path]] = {}
+    order: List[Tuple[str, str]] = []
+    for f in all_files:
+        gk = extract_fellowship_article_group_key(f)
+        if gk not in grouped:
+            grouped[gk] = []
+            order.append(gk)
+        grouped[gk].append(f)
+
+    ref_groups: List[Dict[str, Any]] = []
+    for gk in order:
+        parts_sorted = natural_sort_docx_paths(grouped[gk])
+        part_infos = [_extract_docx_match_units(pf) for pf in parts_sorted]
+        cn_all: Set[str] = set()
+        en_all: Set[str] = set()
+        for pi in part_infos:
+            cn_all |= pi["cn_grams"]
+            en_all |= pi["en_grams"]
+        label = parts_sorted[0].parent.name if parts_sorted[0].parent != rp else extract_fellowship_article_group_key(parts_sorted[0])[1]
+        ref_groups.append({
+            "group_key": gk,
+            "label": label,
+            "part_paths": parts_sorted,
+            "part_infos": part_infos,
+            "cn_grams": cn_all,
+            "en_grams": en_all,
+        })
+    return ref_groups
+
+
+def _unit_similarity(u_whole: Dict[str, Any], u_ref: Dict[str, Any]) -> float:
+    best = 0.0
+    wc, rc = u_whole["cn_norm"], u_ref["cn_norm"]
+    if wc and rc:
+        if wc == rc:
+            return 1.0
+        if len(rc) >= 10 and (rc in wc or wc in rc):
+            best = max(best, 0.93)
+        else:
+            best = max(best, difflib.SequenceMatcher(None, wc[:260], rc[:260], autojunk=False).ratio())
+    we, re_s = u_whole["en_norm"], u_ref["en_norm"]
+    if we and re_s:
+        if we == re_s:
+            return 1.0
+        if len(re_s) >= 20 and (re_s in we or we in re_s):
+            best = max(best, 0.93)
+        else:
+            best = max(best, difflib.SequenceMatcher(None, we[:350], re_s[:350], autojunk=False).ratio())
+    return best
+
+
+def _find_part_start_index_in_whole(
+    whole_units: List[Dict[str, Any]],
+    ref_units: List[Dict[str, Any]],
+    min_idx: int,
+    max_idx: int,
+    whole_header_norms: Set[str],
+) -> int:
+    """Locate the starting unit index in `whole_units[min_idx : max_idx]` corresponding to `ref_units`."""
+    # Pick first 3 substantive non-repeated-header units from `ref_units`
+    anchors: List[Dict[str, Any]] = []
+    for ru in ref_units:
+        if ru["is_empty"]:
+            continue
+        key_r = ru["cn_norm"] or ru["en_norm"]
+        if not key_r:
+            continue
+        if ru["is_short_header"] and key_r in whole_header_norms:
+            continue
+        anchors.append(ru)
+        if len(anchors) >= 3:
+            break
+    if not anchors:
+        return min_idx
+
+    first_anc = anchors[0]
+    best_i = min_idx
+    best_sc = -1.0
+    for i in range(min_idx, max(min_idx + 1, max_idx)):
+        wu = whole_units[i]
+        if wu["is_empty"]:
+            continue
+        sc = _unit_similarity(wu, first_anc)
+        if sc >= 0.45 and len(anchors) >= 2:
+            # Bonus if subsequent non-empty whole unit also matches anchors[1]
+            nxt_non_empty = next((whole_units[j] for j in range(i + 1, min(len(whole_units), i + 4)) if not whole_units[j]["is_empty"]), None)
+            if nxt_non_empty is not None:
+                sc += 0.25 * _unit_similarity(nxt_non_empty, anchors[1])
+        if sc > best_sc:
+            best_sc = sc
+            best_i = i
+
+    # Include immediately preceding section-heading row if `first_anc` matched body paragraph right below a new heading
+    if best_i > min_idx and whole_units[best_i - 1]["is_empty"]:
+        pass
+    return best_i
+
+
+def split_whole_articles_by_reference_parts(
+    whole_inputs: Sequence[Union[str, Path]],
+    reference_parts_dir: Union[str, Path],
+    output_dir: Union[str, Path],
+    date_yyyymmdd: str = "",
+    log_fn: Optional[Callable[[str], None]] = None,
+    progress_fn: Optional[Callable[[float, str], None]] = None,
+) -> Dict[str, Any]:
+    """
+    Standalone Batch Part Splitter (`整篇按旧分part参考稿批量拆分为分part稿`):
+      - Auto-matches each whole-article `.docx` to its reference part group by content overlap + title similarity;
+      - Aligns part start/end row boundaries monotonically across `Part 1 .. Part K` so 100% of rows are preserved;
+      - Outputs 1 subfolder per article inside `output_dir`, containing `K` split part `.docx` files ready for proofreading.
+    """
+    def log(msg: str):
+        if log_fn:
+            log_fn(msg)
+
+    def prog(pct: float, stage: str):
+        if progress_fn:
+            progress_fn(pct, stage)
+
+    whole_files = _collect_whole_docx_list(whole_inputs)
+    if not whole_files:
+        raise ValueError("未找到任何待拆分的整篇 .docx 文档。")
+
+    out_root = Path(output_dir).resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
+    dt_str = re.sub(r"[^0-9]", "", date_yyyymmdd or "") or datetime.now().strftime("%Y%m%d")
+
+    prog(5.0, "正在扫描并解析旧分part参考目录...")
+    ref_groups = _collect_reference_part_groups(reference_parts_dir)
+    log(f"📂 已加载待拆分整篇：{len(whole_files)} 篇 ｜ 参考分part组：{len(ref_groups)} 组")
+
+    saved_files: List[str] = []
+    article_folders: List[str] = []
+    unmatched_articles: List[str] = []
+    used_ref_idxs: Set[int] = set()
+
+    for w_idx, wf in enumerate(whole_files):
+        pct_b = 10.0 + (w_idx / max(1, len(whole_files))) * 85.0
+        prog(pct_b, f"正在匹配并拆分 [{w_idx + 1}/{len(whole_files)}]：{wf.name}")
+        w_info = _extract_docx_match_units(wf)
+        w_units = w_info["units"]
+        if not w_units:
+            unmatched_articles.append(f"{wf.name}（文档无有效内容）")
+            log(f"⚠️ 跳过空文档：{wf.name}")
+            continue
+
+        # Score against all reference groups
+        best_g_idx = -1
+        best_score = 0.0
+        _, w_art_k = extract_fellowship_article_group_key(wf)
+        for g_i, rg in enumerate(ref_groups):
+            cn_ov = (
+                len(w_info["cn_grams"] & rg["cn_grams"]) / max(1, min(len(w_info["cn_grams"]), len(rg["cn_grams"])))
+                if (w_info["cn_grams"] and rg["cn_grams"])
+                else 0.0
+            )
+            en_ov = (
+                len(w_info["en_grams"] & rg["en_grams"]) / max(1, min(len(w_info["en_grams"]), len(rg["en_grams"])))
+                if (w_info["en_grams"] and rg["en_grams"])
+                else 0.0
+            )
+            content_sc = max(cn_ov, en_ov)
+            title_sc = difflib.SequenceMatcher(None, w_art_k, rg["group_key"][1], autojunk=False).ratio()
+            sc = content_sc * 0.80 + title_sc * 0.20
+            if g_i in used_ref_idxs and len(whole_files) <= len(ref_groups):
+                sc -= 0.05
+            if sc > best_score:
+                best_score = sc
+                best_g_idx = g_i
+
+        if best_g_idx < 0 or (best_score < 0.18 and not (len(whole_files) == 1 and len(ref_groups) == 1)):
+            unmatched_articles.append(wf.name)
+            log(f"⚠️ 未在参考目录中找到与《{wf.name}》匹配的分part参考稿（最高匹配度 {best_score:.2f}），已跳过。")
+            continue
+
+        used_ref_idxs.add(best_g_idx)
+        rg = ref_groups[best_g_idx]
+        part_infos = rg["part_infos"]
+        k_parts = len(part_infos)
+        log(f"\n✂️ [{w_idx + 1}/{len(whole_files)}] 拆分《{wf.name}》 ↔ 参考组「{rg['label']}」（共 {k_parts} 个 Part）")
+
+        # Determine header norms from first 2 units of whole doc so repeated titles in Part 2..K don't false-match Row 0
+        whole_hdr_norms = {
+            (u["cn_norm"] or u["en_norm"])
+            for u in w_units[:2]
+            if not u["is_empty"] and (u["cn_norm"] or u["en_norm"])
+        }
+
+        total_u = len(w_units)
+        split_starts = [0]
+        cur_min = 1
+        for p_k in range(1, k_parts):
+            rem_parts = k_parts - p_k
+            max_allowed = max(cur_min + 1, total_u - rem_parts + 1)
+            s_idx = _find_part_start_index_in_whole(
+                whole_units=w_units,
+                ref_units=part_infos[p_k]["units"],
+                min_idx=min(cur_min, total_u - 1),
+                max_idx=min(total_u, max_allowed),
+                whole_header_norms=whole_hdr_norms,
+            )
+            split_starts.append(s_idx)
+            cur_min = min(total_u - 1, s_idx + 1)
+        split_starts.append(total_u)
+
+        # Clean base stem for article subfolder & part filenames
+        clean_stem = re.sub(r"[\s_\-—–]*20\d{6}\s*$", "", wf.stem).strip()
+        clean_stem = re.sub(r"[\s_\-—–]*三语稿\s*$", "", clean_stem).strip() or wf.stem
+        art_sub_dir = out_root / sanitize_filename_part(clean_stem)
+        art_sub_dir.mkdir(parents=True, exist_ok=True)
+        article_folders.append(str(art_sub_dir))
+
+        with zipfile.ZipFile(wf, "r") as zf_w:
+            orig_root = _parse_safe_xml_bytes(_read_zip_member_bounded(zf_w, "word/document.xml"))
+            orig_cmts = load_fellowship_comments_dict(zf_w)
+
+        for p_idx in range(k_parts):
+            u_s, u_e = split_starts[p_idx], split_starts[p_idx + 1]
+            part_root = copy.deepcopy(orig_root)
+            p_body = part_root.find(f"{W}body")
+            p_tbl = p_body.find(f"{W}tbl") if p_body is not None else None
+
+            if p_tbl is not None:
+                all_trs = list(p_tbl.findall(f"{W}tr"))
+                keep_indices = set(range(u_s, min(len(all_trs), u_e)))
+                for r_i, tr_el in enumerate(all_trs):
+                    if r_i not in keep_indices:
+                        p_tbl.remove(tr_el)
+                # Trim leading/trailing blank rows in split part (except keeping Row 1 blank spacer after Row 0 title in Part 1)
+                rem_trs = list(p_tbl.findall(f"{W}tr"))
+                while p_idx > 0 and len(rem_trs) > 1 and _is_all_empty_row(rem_trs[0]):
+                    p_tbl.remove(rem_trs[0])
+                    rem_trs.pop(0)
+                while len(rem_trs) > 1 and _is_all_empty_row(rem_trs[-1]):
+                    p_tbl.remove(rem_trs[-1])
+                    rem_trs.pop()
+            elif p_body is not None:
+                non_bp_ps = [
+                    p_el for p_el in p_body.findall(f"{W}p")
+                    if not _is_boilerplate_header_paragraph(_get_p_text(p_el).strip())
+                ]
+                keep_ps = set(non_bp_ps[u_s:u_e])
+                for p_el in list(p_body.findall(f"{W}p")):
+                    if p_el not in keep_ps:
+                        p_body.remove(p_el)
+
+            # Filter comments_root to only comments referenced in `part_root`
+            part_cmts_root = None
+            if orig_cmts:
+                referenced_cids = {
+                    el.attrib.get(f"{W}id", "").strip()
+                    for el in part_root.iter()
+                    if _local_tag(el) in ("commentRangeStart", "commentRangeEnd", "commentReference")
+                }
+                referenced_cids.discard("")
+                if referenced_cids:
+                    part_cmts_root = docx_xml_utils.new_comments_root()
+                    for cid in sorted(referenced_cids, key=lambda x: int(x) if x.isdigit() else 0):
+                        if cid in orig_cmts:
+                            part_cmts_root.append(copy.deepcopy(orig_cmts[cid]["xml_el"]))
+                    if len(part_cmts_root.findall(f"{W}comment")) == 0:
+                        part_cmts_root = None
+
+            # Update top title paragraph if present
+            top_p = next((ch for ch in (p_body or []) if _local_tag(ch) == "p" and _get_p_text(ch).strip()), None)
+            if top_p is not None and p_tbl is not None:
+                base_t, _ = parse_title_and_part(_get_p_text(top_p).strip(), wf.name)
+                if base_t:
+                    set_clean_top_title_paragraph(top_p, f"{base_t}-{p_idx + 1:02d}")
+
+            part_fname = f"{sanitize_filename_part(clean_stem)}-{p_idx + 1:02d}-三语稿-{dt_str}.docx"
+            part_dst = art_sub_dir / part_fname
+            write_cleaned_docx(wf, part_dst, part_root, comments_root=part_cmts_root)
+            saved_files.append(str(part_dst))
+            log(f"   ✅ Part {p_idx + 1:02d}/{k_parts:02d}（行 {u_s + 1}..{u_e}）-> {part_dst.name}")
+
+    prog(100.0, f"批量拆 part 完成！共拆分 {len(article_folders)} 篇（输出 {len(saved_files)} 份分part文档）")
+    return {
+        "saved_files": saved_files,
+        "article_folders": article_folders,
+        "unmatched_articles": unmatched_articles,
     }

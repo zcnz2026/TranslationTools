@@ -417,7 +417,7 @@ def detect_script_columns(
         ("orig_cn", ("原中文", "old chinese")),
         ("cn", ("chinese", "中文", "中文原文", "cn")),
         ("en", ("english", "英文", "en")),
-        ("target", ("target language", "target", "目标语言", "外文", "译文", "外语")),
+        ("target", ("target language", "target lnaguage", "target", "目标语言", "外文", "译文", "外语")),
         ("filter", ("筛选列", "筛选", "filter", "category")),
         ("adaptation", ("adaptation", "改编", "改编后", "adapted")),
         ("notes", ("church notes", "adaptor's notes", "notes", "备注")),
@@ -1184,15 +1184,37 @@ def _extract_citation_hint_from_text(cn_txt: str, en_txt: str = "", filter_val: 
     return ""
 
 
-def _build_script_crossref_indices(wb: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """Parse `Script` sheet (if present) and build lookup indices by timecode, line, and T2S Chinese."""
+def _build_script_crossref_indices(wb: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Dict[str, Any], str]:
+    """
+    Parse `Script` sheet (including variants like `Script（副本）`, `Script (Copy)`, `剧本`, or any main script worksheet)
+    and build lookup indices by timecode, line, and T2S Chinese.
+    """
     script_sh = None
+    # 1. Exact "script" match first
     for nm_low, sh in wb["sheets_by_name"].items():
         if nm_low == "script":
             script_sh = sh
             break
+    # 2. Prefix / substring match (e.g. `Script（副本）`, `Script_1`, `剧本`) excluding dedicated extract tabs (`Gods word`, `Bible`)
     if script_sh is None:
-        return [], {"by_time": {}, "by_in_time": {}, "by_line": {}, "by_cn": {}}
+        for nm_low, sh in wb["sheets_by_name"].items():
+            if any(x in nm_low for x in ("god", "神话", "bible", "经文", "hymn", "诗歌")):
+                continue
+            if "script" in nm_low or "剧本" in nm_low or "分行" in nm_low:
+                script_sh = sh
+                break
+    # 3. Structural fallback: pick any sheet whose top rows match script columns (`cn` + `in_time`/`line`/`character`)
+    if script_sh is None:
+        for sh in wb.get("sheets") or []:
+            nm_low = str(sh.get("name") or "").strip().lower()
+            if any(x in nm_low for x in ("god", "神话", "bible", "经文", "hymn", "诗歌")):
+                continue
+            h_i, c_m = detect_script_columns(sh.get("rows") or [])
+            if "cn" in c_m and any(k in c_m for k in ("in_time", "line", "character")):
+                script_sh = sh
+                break
+    if script_sh is None:
+        return [], {"by_time": {}, "by_in_time": {}, "by_line": {}, "by_cn": {}}, ""
 
     rows = script_sh["rows"]
     hdr_idx, col_map = detect_script_columns(rows)
@@ -1266,7 +1288,7 @@ def _build_script_crossref_indices(wb: Dict[str, Any]) -> Tuple[List[Dict[str, A
         "by_in_time": by_in_time,
         "by_line": by_line,
         "by_cn": by_cn,
-    }
+    }, str(script_sh.get("name") or "Script")
 
 
 def _crossref_row_with_script(
@@ -1353,13 +1375,18 @@ def extract_script_god_words_blocks(
     or directly from `Script` via `筛选列` / bold / `摘自《话在肉身显现》` when dedicated sheet is missing.
     """
     wb = read_xlsx_workbook(xlsx_path, include_hidden=False)
-    script_rows, script_indices = _build_script_crossref_indices(wb)
+    script_rows, script_indices, script_sh_name = _build_script_crossref_indices(wb)
 
     gw_sheet = None
     for cand_nm in ("gods words", "gods word", "god's words", "god's word", "神话"):
         if cand_nm in wb["sheets_by_name"]:
             gw_sheet = wb["sheets_by_name"][cand_nm]
             break
+    if gw_sheet is None:
+        for nm_low, sh in wb["sheets_by_name"].items():
+            if any(k in nm_low for k in ("gods word", "god's word", "神话选段")):
+                gw_sheet = sh
+                break
 
     raw_blocks: List[List[Dict[str, Any]]] = []
     source_sheet_name = ""
@@ -1454,16 +1481,46 @@ def extract_script_god_words_blocks(
 
     # Fallback to Script sheet scan if Gods word/words sheet missing or empty
     if not raw_blocks and script_rows:
-        source_sheet_name = "Script"
+        source_sheet_name = script_sh_name or "Script"
         cur_blk = []
-        for sr in script_rows:
+        for idx_sr, sr in enumerate(script_rows):
             flt = t2s(sr.get("filter", "")).strip()
             cn_t = sr.get("cn_t2s", "").strip()
             en_s = sr.get("en", "").strip()
+            char_low = (sr.get("character") or "").strip().lower()
+            is_cit_row = _is_citation_only_row(sr["cn"], sr["en"], sr["character"])
+
+            # Skip non-speech bold movie titles & chapter captions (`Title`, `Caption` without sentence punctuation)
+            if char_low in ("title", "caption") and not is_cit_row:
+                if cur_blk:
+                    raw_blocks.append(cur_blk)
+                    cur_blk = []
+                continue
+
+            # Skip bold Bible verses immediately followed by a Bible verse reference row like `（马太福音18:3）`
+            if not flt and not is_cit_row:
+                is_bible_quote = False
+                for look_ahead in range(idx_sr + 1, min(len(script_rows), idx_sr + 4)):
+                    nxt_sr = script_rows[look_ahead]
+                    nxt_cn = (nxt_sr.get("cn_t2s") or "").strip()
+                    nxt_en = (nxt_sr.get("en") or "").strip()
+                    nxt_ch = (nxt_sr.get("character") or "").strip().lower()
+                    if nxt_ch == "subtitle" and re.search(r"[:：]\s*\d+", nxt_cn + " " + nxt_en) and "《话" not in nxt_cn:
+                        is_bible_quote = True
+                        break
+                    if not (nxt_sr.get("cn_bold") or nxt_sr.get("en_bold")):
+                        break
+                if is_bible_quote:
+                    if cur_blk:
+                        raw_blocks.append(cur_blk)
+                        cur_blk = []
+                    continue
+
             is_non_god = any(k in flt for k in _NON_GOD_FILTER_KEYWORDS) or ("神话诗歌" in flt and "。" not in cn_t)
             is_god_row = (
                 (bool(flt) and not is_non_god)
-                or (sr.get("cn_bold") and sr.get("en_bold") and not is_non_god and bool(cn_t))
+                or (sr.get("cn_bold") and (sr.get("en_bold") or not en_s) and not is_non_god and bool(cn_t))
+                or is_cit_row
                 or ("摘自《话在肉身显现》" in cn_t)
                 or ("excerpted from the word" in en_s.lower())
             )
@@ -1484,8 +1541,26 @@ def extract_script_god_words_blocks(
                 "target": sr["target"],
                 "adaptation": sr["adaptation"],
                 "filter": sr["filter"],
-                "is_citation": _is_citation_only_row(sr["cn"], sr["en"], sr["character"]),
+                "is_citation": is_cit_row,
             }
+            if cur_blk:
+                prev = cur_blk[-1]
+                prev_cn_clean = t2s(prev["cn"]).strip()
+                cur_cn_clean = cn_t
+                prev_closed = prev["is_citation"] or (
+                    prev_cn_clean.endswith(("」", "”", "）", ")"))
+                    and ("摘自" in prev_cn_clean or "《话" in prev_cn_clean)
+                )
+                if prev_closed and not row_obj["is_citation"]:
+                    raw_blocks.append(cur_blk)
+                    cur_blk = []
+                elif (
+                    not row_obj["is_citation"]
+                    and prev_cn_clean.endswith(("」", "”"))
+                    and cur_cn_clean.startswith(("「", "“"))
+                ):
+                    raw_blocks.append(cur_blk)
+                    cur_blk = []
             cur_blk.append(row_obj)
             if row_obj["is_citation"]:
                 raw_blocks.append(cur_blk)

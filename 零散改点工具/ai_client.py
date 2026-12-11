@@ -1628,9 +1628,9 @@ def _split_cn_sentences_ranges(text: str, include_semicolon: bool = True) -> Lis
     n = len(text)
     if n == 0:
         return []
-    active_terms = {"。", "？", "！", ".", "?", "!"}
+    active_terms = {"。", "？", "！", ".", "?", "!", "।", "॥", "။", "۔", "؟", "።"}
     if include_semicolon:
-        active_terms |= {"；", ";"}
+        active_terms |= {"；", ";", "؛", "·"}
 
     ranges: List[Tuple[int, int]] = []
     seg_start = 0
@@ -2373,6 +2373,7 @@ def _resolve_side_with_fallback(
     spans: List[dict],
     local_fallback_fn: Callable[[], Dict[str, str]],
     find_fuzzy_fn: Callable,
+    allow_local_guess: bool = True,
 ) -> Dict[str, str]:
     """
     Validate `raw_map` monotonically against `text` via `find_fuzzy_fn`, recovering any residual
@@ -2444,7 +2445,7 @@ def _resolve_side_with_fallback(
                         anchored = True
                         break
 
-        if not anchored:
+        if not anchored and allow_local_guess:
             if local_backup is None:
                 local_backup = local_fallback_fn()
             fb_cand = (local_backup.get(sid) or "").strip()
@@ -2513,13 +2514,16 @@ def align_step2_spans(
     enable_ai: bool = True,
     max_workers: Optional[int] = None,
     stats_out: Optional[dict] = None,
+    strict_ai: bool = False,
 ) -> Dict[str, Union[str, Dict[str, str]]]:
     stats = {"used_local_fallback": False, "fallback_reason": ""}
-    row_tasks = tasks_data.get("row_tasks", [])
+    all_row_tasks = tasks_data.get("row_tasks", [])
+    # Whole-cell RV (`is_full_cell_rv`) highlights 100% of the cell directly in step2_render_final without substring guessing
+    row_tasks = [rt for rt in all_row_tasks if not rt.get("is_full_cell_rv")]
     alignments: Dict[str, Union[str, Dict[str, str]]] = {}
     if not row_tasks:
         if progress_fn:
-            progress_fn(1.0, "无需对齐外文（0 处高亮）")
+            progress_fn(1.0, "无需局部子串对齐（0 处局部高亮或全部为整格重翻）")
         if stats_out is not None:
             stats_out.update(stats)
         return alignments
@@ -2530,8 +2534,15 @@ def align_step2_spans(
         bool((rt.get("col1_text") or "").strip()) and not bool(rt.get("bilingual_2col"))
         for rt in row_tasks
     )
+    any_col3 = any(bool((rt.get("col3_text") or "").strip()) for rt in row_tasks)
 
     if not enable_ai or pool is None:
+        if strict_ai and any_col3:
+            reason = "未填写有效的 API Key" if enable_ai else "未启用 AI 对齐开关"
+            raise RuntimeError(
+                f"标记目标语言改点位置需要有效的 AI API Key 才能确保精准（当前：{reason}）。\n"
+                "为避免离线估算导致目标语言标错位置，已停止生成结果；请先在「系统设置」配置可用的 API Key（并启用 AI）后重试。"
+            )
         stats["used_local_fallback"] = True
         if enable_ai and pool is None:
             stats["fallback_reason"] = "未填写 API Key"
@@ -2718,8 +2729,11 @@ def align_step2_spans(
                             stats["fallback_reason"] = friendly_err
                             should_log = True
                     if should_log:
-                        col_lbl = "第 1 列与第 3 列标色" if any_col1 else "第 3 列标色"
-                        _safe_log(f"  ⚠️ {friendly_err} -> 已自动切换「本地位置估算模式」完成{col_lbl}")
+                        if strict_ai and any_col3:
+                            _safe_log(f"  ❌ {friendly_err} -> 为保证目标语标色精准，已中止离线位置估算！")
+                        else:
+                            col_lbl = "第 1 列与第 3 列标色" if any_col1 else "第 3 列标色"
+                            _safe_log(f"  ⚠️ {friendly_err} -> 已自动切换「本地位置估算模式」完成{col_lbl}")
                     switched_to_local = True
                     break
 
@@ -2795,9 +2809,12 @@ def align_step2_spans(
                     _safe_call_log(f"    ↻ 自动修正重试 {len(pending_spans)} 处子串边界（第 {attempt + 2} 次）...")
 
             if switched_to_local:
-                col3_final = local_align_col3_spans(col3_text, old_en_full, spans, find_fuzzy_fn) if has_col3 else {}
-                col1_final = local_align_col1_spans(col1_text, old_en_full, spans, find_fuzzy_fn) if has_col1 else {}
-                row_align = _pack_row_alignments(spans, has_col1, col1_final, col3_final)
+                if strict_ai and has_col3:
+                    row_align = {}
+                else:
+                    col3_final = local_align_col3_spans(col3_text, old_en_full, spans, find_fuzzy_fn) if has_col3 else {}
+                    col1_final = local_align_col1_spans(col1_text, old_en_full, spans, find_fuzzy_fn) if has_col1 else {}
+                    row_align = _pack_row_alignments(spans, has_col1, col1_final, col3_final)
             else:
                 col3_final = (
                     _resolve_side_with_fallback(
@@ -2806,6 +2823,7 @@ def align_step2_spans(
                         spans=spans,
                         local_fallback_fn=lambda: local_align_col3_spans(col3_text, old_en_full, spans, find_fuzzy_fn),
                         find_fuzzy_fn=find_fuzzy_fn,
+                        allow_local_guess=(not strict_ai),
                     )
                     if has_col3
                     else {}
@@ -2817,6 +2835,7 @@ def align_step2_spans(
                         spans=spans,
                         local_fallback_fn=lambda: local_align_col1_spans(col1_text, old_en_full, spans, find_fuzzy_fn),
                         find_fuzzy_fn=find_fuzzy_fn,
+                        allow_local_guess=True,
                     )
                     if has_col1
                     else {}
@@ -2835,6 +2854,13 @@ def align_step2_spans(
         futures = [executor.submit(_align_single_row, r_i) for r_i in range(total_rows)]
         for fut in futures:
             fut.result()
+
+    if strict_ai and any_col3 and fallback_event.is_set():
+        err_detail = stats.get("fallback_reason") or "API Key 调用失败或额度已耗尽"
+        raise RuntimeError(
+            f"{err_detail}\n\n"
+            "因目标语言改点定位必须依赖 AI 才能保证精准，软件已停止使用离线估算输出错误标色；请检查或更换可用的 API Key 后重试。"
+        )
 
     if stats_out is not None:
         stats_out.update(stats)

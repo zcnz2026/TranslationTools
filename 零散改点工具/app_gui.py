@@ -59,11 +59,14 @@ from fellowship_processor import (
     OUTPUT_MODES,
     QUOTE_MODES,
     build_fellowship_output_name,
+    extract_fellowship_article_group_key,
+    extract_part_num_from_filename,
     find_post_quote_citation_spans,
     inspect_fellowship_docx_quick,
     natural_sort_docx_paths,
     parse_title_and_part,
     run_fellowship_pipeline,
+    split_whole_articles_by_reference_parts,
 )
 import lang_registry as _lang_reg_mod
 from lang_registry import (
@@ -226,7 +229,7 @@ try:
 except ImportError:
     _updater_mod = None
 
-RAW_APP_VERSION = "2.0.9"
+RAW_APP_VERSION = "2.1.0"
 APP_VERSION = f"v{RAW_APP_VERSION}"
 check_for_updates = getattr(_updater_mod, "check_for_updates", None)
 download_and_apply_update = getattr(_updater_mod, "download_and_apply_update", None)
@@ -1237,6 +1240,7 @@ class ApiKeyPoolDialog(tk.Toplevel):
 
         threading.Thread(target=worker, daemon=True).start()
 
+
     def _on_prune_failed(self):
         if not self._failed_keys_set:
             return
@@ -2025,6 +2029,7 @@ class SoftwareUpdateDialog(tk.Toplevel):
 
         threading.Thread(target=worker, daemon=True).start()
 
+
     def _start_download_and_apply(self):
         if self._busy or not isinstance(self.update_info, dict):
             return
@@ -2058,6 +2063,7 @@ class SoftwareUpdateDialog(tk.Toplevel):
                 self._ui_queue.put(("dl_err", _clean_single_line_message(ex)))
 
         threading.Thread(target=worker, daemon=True).start()
+
 
     def _poll_queue(self):
         if not self.winfo_exists():
@@ -2393,9 +2399,19 @@ class ScatteredRevisionApp:
         self.fel_tri_prefix_var = tk.StringVar(value="")
         self.fel_date_var = tk.StringVar(value=datetime.now().strftime("%Y%m%d"))
         self.fel_quote_label_var = tk.StringVar(value=QUOTE_MODES[0][0])
-        self.fel_output_mode_var = tk.StringVar(value="single_only")
+        self.fel_output_mode_var = tk.StringVar(value="merged_only")
+        self.fel_lock_lang_var = tk.BooleanVar(value=False)
+        self.fel_delete_comments_var = tk.BooleanVar(value=False)
+        self.fel_export_monolingual_var = tk.BooleanVar(value=True)
         self.fel_enable_ai_var = tk.BooleanVar(value=True)
         self.fel_sync_red_var = tk.BooleanVar(value=True)
+        # Sub-tab 5B: 整篇按参考稿批量拆part
+        self.fel_split_whole_files: list[str] = []
+        self.fel_split_ref_dir_var = tk.StringVar(value="")
+        self.fel_split_out_dir_var = tk.StringVar(value="")
+        self.fel_split_date_var = tk.StringVar(value=datetime.now().strftime("%Y%m%d"))
+        self.fel_split_summary_var = tk.StringVar(value="当前待拆整篇：0 篇 ｜ 拖入整篇文档/文件夹与旧分part参考目录即可按原边界批量拆分")
+        self.btn_fel_split_run = None
         self.fel_summary_var = tk.StringVar(
             value="当前共 0 份文档  |  支持多篇 Part 1..N 排序合并，或单文档内多 Part 表格一键合并"
         )
@@ -2741,6 +2757,16 @@ class ScatteredRevisionApp:
                 self.wc_exclude_blue_var.set(False)
                 self.rc_exclude_blue_var.set(False)
                 self.fel_enable_ai_var.set(bool(cfg.get("fel_enable_ai", True)))
+                self.fel_lock_lang_var.set(bool(cfg.get("fel_lock_lang", False)))
+                self.fel_delete_comments_var.set(bool(cfg.get("fel_delete_comments", False)))
+                self.fel_export_monolingual_var.set(bool(cfg.get("fel_export_monolingual", True)))
+                if self.fel_lock_lang_var.get():
+                    saved_fel_lang = str(cfg.get("fel_locked_lang_label") or "").strip()
+                    saved_fel_pfx = str(cfg.get("fel_locked_tri_prefix") or "").strip()
+                    if saved_fel_lang:
+                        self.fel_lang_var.set(saved_fel_lang)
+                    if saved_fel_pfx:
+                        self.fel_tri_prefix_var.set(saved_fel_pfx)
                 self.sm_enable_ai_var.set(bool(cfg.get("sm_enable_ai", True)))
             except Exception:
                 pass
@@ -2834,6 +2860,11 @@ class ScatteredRevisionApp:
             "dd_export_deduped": self.dd_export_deduped_var.get(),
             "dd_balance_cols": self.dd_balance_cols_var.get(),
             "fel_enable_ai": self.fel_enable_ai_var.get(),
+            "fel_lock_lang": self.fel_lock_lang_var.get(),
+            "fel_locked_lang_label": self.fel_lang_var.get() if self.fel_lock_lang_var.get() else "",
+            "fel_locked_tri_prefix": self.fel_tri_prefix_var.get().strip() if self.fel_lock_lang_var.get() else "",
+            "fel_delete_comments": self.fel_delete_comments_var.get(),
+            "fel_export_monolingual": self.fel_export_monolingual_var.get(),
             "sm_enable_ai": self.sm_enable_ai_var.get(),
         }
         for keep_key in (
@@ -2986,7 +3017,7 @@ class ScatteredRevisionApp:
 
         self._create_sidebar_group_header("字数与分篇定稿", first=False)
         self.nav_btn_wc = self._create_sidebar_tab(key="wc", title="英文字数统计")
-        self.nav_btn_fel = self._create_sidebar_tab(key="fel", title="分part稿整理/合并")
+        self.nav_btn_fel = self._create_sidebar_tab(key="fel", title="分part稿合并/拆分")
         self.nav_btn_sermon = self._create_sidebar_tab(key="sermon", title="讲道稿排查神话")
         self.nav_btn_typeset = self._create_sidebar_tab(key="typeset", title="排版组登记改点")
         self.nav_btn_book_update = self._create_sidebar_tab(key="book_update", title="书籍改点更新")
@@ -3308,9 +3339,16 @@ class ScatteredRevisionApp:
             self._fel_batch_completed = False
             self._fel_output_was_auto = False
             self.fel_output_dir_var.set("")
-            self.fel_lang_var.set(AUTO_COMBO_LABEL)
-            self.fel_tri_prefix_var.set("")
+            if not self.fel_lock_lang_var.get():
+                self.fel_lang_var.set(AUTO_COMBO_LABEL)
+                self.fel_tri_prefix_var.set("")
             self.fel_date_var.set(today_str)
+            self.fel_split_whole_files.clear()
+            self.fel_split_ref_dir_var.set("")
+            self.fel_split_out_dir_var.set("")
+            self.fel_split_date_var.set(today_str)
+            if hasattr(self, "fel_split_tree"):
+                self._fel_split_refresh_list()
             if hasattr(self, "fel_tree"):
                 self._fel_refresh_previews()
             self.fel_progress_var.set(0.0)
@@ -3895,7 +3933,7 @@ class ScatteredRevisionApp:
         opt_row3.pack(fill=tk.X, pady=(1, 0))
         ttk.Checkbutton(
             opt_row3,
-            text="使用 AI 精准对齐目标语颜色（复用系统设置密钥池与模型；无 Key 自动本地估算）",
+            text="使用 AI 精准对齐目标语颜色（复用系统设置密钥池与模型；需有效 API Key）",
             variable=self.rc_enable_ai_var,
             command=self._save_settings,
         ).pack(side=tk.LEFT, padx=(0, 14))
@@ -4200,7 +4238,7 @@ class ScatteredRevisionApp:
         opt_row3.grid(row=7, column=0, columnspan=4, sticky=tk.EW, pady=(2, 0))
         ttk.Checkbutton(
             opt_row3,
-            text="使用 AI 辅助分级与精准对齐（无 Key 自动本地标色）",
+            text="使用 AI 辅助分级与精准对齐目标语（标色模式需有效 API Key）",
             variable=self.fa_enable_ai_var,
             command=self._save_settings,
         ).pack(side=tk.LEFT, padx=(0, 14))
@@ -4706,23 +4744,32 @@ class ScatteredRevisionApp:
         vsb.pack(side=tk.RIGHT, fill=tk.Y)
         self.wc_tree.bind("<Double-1>", self._wc_open_selected_folder)
 
-    # ---------------- Tab 5: 分part稿整理/合并 ----------------
+    # ---------------- Tab 5: 分part稿整理/合并 & 批量拆part ----------------
 
     def _build_tab5_part_merge(self, parent: ttk.Frame):
         _pw, upper, lower = _make_vertical_paned(
-            parent, upper_weight=1, lower_weight=1, min_top=240, min_bottom=145
+            parent, upper_weight=1, lower_weight=1, min_top=265, min_bottom=140
         )
 
+        self.fel_sub_nb = ttk.Notebook(upper)
+        self.fel_sub_nb.pack(side=tk.TOP, fill=tk.BOTH, expand=True, pady=(0, 4))
+
+        sub_merge = ttk.Frame(self.fel_sub_nb, padding=4)
+        sub_split = ttk.Frame(self.fel_sub_nb, padding=4)
+        self.fel_sub_nb.add(sub_merge, text="  5A. 分part稿整理 / 多文件夹批量合并  ")
+        self.fel_sub_nb.add(sub_split, text="  5B. 整篇按旧参考稿拆分为分part（批量拆part）  ")
+
+        # -------- Sub-tab 5A: 分part稿整理/合并 --------
         cfg_frame = ttk.LabelFrame(
-            upper,
-            text=" 1. 分part稿整理/合并设置（支持多文件 Part 1..N 合并 & 单文件多 Part 表格合并 · 蓝/红/加粗精准同步 · 语系标准字体） ",
+            sub_merge,
+            text=" 1. 分part稿整理/合并设置（支持多子文件夹批量分别合并 · 蓝/红/加粗精准同步 · 可选输出外文单语稿） ",
             padding=8,
         )
         cfg_frame.pack(side=tk.TOP, fill=tk.X, pady=(0, 6))
 
         drop_zone = self._make_interactive_drop_zone(
             cfg_frame,
-            "直接拖入分篇文件夹、多个 Part .docx，或含多段 Part 表格的单个 .docx（自动套用语系字体，如泰语 Angsana New 18/16/14pt）",
+            "直接拖入分篇文件夹（或含多个篇目子文件夹的总目录）、多个 Part .docx（自动按篇目分组排序合并）",
             self._fel_add_folder,
         )
         drop_zone.pack(fill=tk.X, pady=(0, 6))
@@ -4766,22 +4813,29 @@ class ScatteredRevisionApp:
             opt_row,
             textvariable=self.fel_lang_var,
             values=self._get_combo_values(),
-            width=20,
+            width=18,
         )
         self.fel_lang_cb.pack(side=tk.LEFT, padx=(4, 4))
         self.fel_lang_cb.bind("<<ComboboxSelected>>", self._fel_on_lang_changed)
+
+        ttk.Checkbutton(
+            opt_row,
+            text="固定语种",
+            variable=self.fel_lock_lang_var,
+            command=self._on_fel_lock_lang_toggled,
+        ).pack(side=tk.LEFT, padx=(0, 8))
 
         ttk.Button(opt_row, text="管理语种/字体...", style="Compact.TButton", command=self._open_lang_manager).pack(
             side=tk.LEFT, padx=(0, 10)
         )
 
         ttk.Label(opt_row, text="三语前缀：").pack(side=tk.LEFT)
-        fel_pfx_ent = ttk.Entry(opt_row, textvariable=self.fel_tri_prefix_var, width=10)
+        fel_pfx_ent = ttk.Entry(opt_row, textvariable=self.fel_tri_prefix_var, width=9)
         fel_pfx_ent.pack(side=tk.LEFT, padx=(3, 10))
         fel_pfx_ent.bind("<KeyRelease>", lambda _e: self._fel_refresh_previews())
 
         ttk.Label(opt_row, text="日期：").pack(side=tk.LEFT)
-        fel_dt_ent = ttk.Entry(opt_row, textvariable=self.fel_date_var, width=10)
+        fel_dt_ent = ttk.Entry(opt_row, textvariable=self.fel_date_var, width=9)
         fel_dt_ent.pack(side=tk.LEFT, padx=(3, 10))
         fel_dt_ent.bind("<KeyRelease>", lambda _e: self._fel_refresh_previews())
 
@@ -4791,7 +4845,7 @@ class ScatteredRevisionApp:
             textvariable=self.fel_quote_label_var,
             values=[q[0] for q in QUOTE_MODES],
             state="readonly",
-            width=24,
+            width=20,
         ).pack(side=tk.LEFT, padx=(3, 0), fill=tk.X, expand=True)
 
         mode_row = ttk.Frame(cfg_frame)
@@ -4806,34 +4860,46 @@ class ScatteredRevisionApp:
                 command=self._fel_refresh_previews,
             ).pack(side=tk.LEFT, padx=(6, 10))
 
+        extra_chk_row = ttk.Frame(cfg_frame)
+        extra_chk_row.pack(fill=tk.X, pady=(2, 1))
+        ttk.Checkbutton(
+            extra_chk_row,
+            text="同时输出外文单语稿（仅保留第 3 列目标语言纯文本排版，供交通使用）",
+            variable=self.fel_export_monolingual_var,
+            command=self._save_settings,
+        ).pack(side=tk.LEFT, padx=(0, 18))
+        ttk.Checkbutton(
+            extra_chk_row,
+            text="删除全部批注（不勾选则完整保留原稿批注）",
+            variable=self.fel_delete_comments_var,
+            command=self._save_settings,
+        ).pack(side=tk.LEFT)
+
         ai_opt_row = ttk.Frame(cfg_frame)
         ai_opt_row.pack(fill=tk.X, pady=(2, 1))
         ttk.Checkbutton(
             ai_opt_row,
-            text="使用 AI 自动同步第 3 列段内局部引文蓝字/加粗（严格镜像第 2 列，不误加粗普通叙述；无 Key 则本地秒出）",
+            text="使用 AI 自动同步第 3 列段内局部引文蓝字/加粗（严格镜像第 2 列，不误加粗普通叙述）",
             variable=self.fel_enable_ai_var,
             command=self._save_settings,
-        ).pack(side=tk.LEFT)
-
-        red_opt_row = ttk.Frame(cfg_frame)
-        red_opt_row.pack(fill=tk.X, pady=(1, 0))
+        ).pack(side=tk.LEFT, padx=(0, 16))
         ttk.Checkbutton(
-            red_opt_row,
-            text="同步标记红色字体到第 3 列（适用于神话定稿；若外文已有红色则自动跳过）",
+            ai_opt_row,
+            text="同步标记红色字体到第 3 列",
             variable=self.fel_sync_red_var,
             command=self._save_settings,
         ).pack(side=tk.LEFT)
 
         # 2. Sorted Part List & Output Filename Preview Treeview
         tbl_box = ttk.LabelFrame(
-            upper,
-            text=" 2. 分篇顺序与输出定稿命名预览（自动合并格线防错位 · 横向 A4 · 清理句尾空格与格底空行 · 标准语系字号） ",
+            sub_merge,
+            text=" 2. 分篇顺序与输出定稿命名预览（多子文件夹自动分别合并为各自单篇 · 横向 A4 · 标准语系字体如阿语 Simplified Arabic） ",
             padding=6,
         )
-        tbl_box.pack(side=tk.TOP, fill=tk.BOTH, expand=True, pady=(0, 4))
+        tbl_box.pack(side=tk.TOP, fill=tk.BOTH, expand=True, pady=(0, 2))
 
         cols = ("seq", "old_name", "part_tag", "rows", "preview_name")
-        self.fel_tree = ttk.Treeview(tbl_box, columns=cols, show="headings", selectmode="extended", height=5)
+        self.fel_tree = ttk.Treeview(tbl_box, columns=cols, show="headings", selectmode="extended", height=4)
         self.fel_tree.heading("seq", text="排序")
         self.fel_tree.heading("old_name", text="原文档名")
         self.fel_tree.heading("part_tag", text="分篇号")
@@ -4852,27 +4918,101 @@ class ScatteredRevisionApp:
         fel_vsb.pack(side=tk.RIGHT, fill=tk.Y)
         self.fel_tree.bind("<Double-1>", self._fel_open_selected_folder)
 
-        # 3. Execute & Progress Frame (Lower Resizable Pane)
-        act_box = ttk.LabelFrame(lower, text=" 3. 一键执行与实时日志（可拖动上方分隔条调节高度） ", padding=8)
-        act_box.pack(fill=tk.BOTH, expand=True, pady=(2, 0))
-
-        run_row = ttk.Frame(act_box)
-        run_row.pack(side=tk.TOP, fill=tk.X)
-
-        # Pack primary button FIRST so long preview filenames never squeeze the button
+        merge_run_bar = ttk.Frame(sub_merge)
+        merge_run_bar.pack(side=tk.BOTTOM, fill=tk.X, pady=(4, 0))
         self.btn_fel_run = _make_primary_btn(
-            run_row,
-            text="开始分part稿整理/合并",
+            merge_run_bar,
+            text="开始分part稿整理 / 合并",
             command=self._on_run_fellowship,
         )
         self.btn_fel_run.pack(side=tk.RIGHT, padx=(10, 0))
-
         ttk.Label(
-            run_row,
+            merge_run_bar,
             textvariable=self.fel_summary_var,
             font=(UI_FONT_FAMILY, _ui_pt(9), "bold"),
             foreground="#0f172a",
         ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        # -------- Sub-tab 5B: 整篇按旧分part参考稿批量拆分为分part稿 --------
+        sp_cfg = ttk.LabelFrame(
+            sub_split,
+            text=" 1. 批量拆part设置（输入多篇完整文档 + 旧分part参考文件夹 → 按原边界自动拆成对应分part子文件夹） ",
+            padding=8,
+        )
+        sp_cfg.pack(side=tk.TOP, fill=tk.X, pady=(0, 6))
+
+        sp_drop = self._make_interactive_drop_zone(
+            sp_cfg,
+            "直接将「待拆分整篇 .docx / 整篇文件夹」拖入此处载入（支持多篇批量同时拆分）",
+            self._fel_split_add_whole_files,
+        )
+        sp_drop.pack(fill=tk.X, pady=(0, 6))
+
+        sp_btns = ttk.Frame(sp_cfg)
+        sp_btns.pack(fill=tk.X, pady=(0, 6))
+        ttk.Button(sp_btns, text="添加整篇文档...", style="Action.TButton", command=self._fel_split_add_whole_files).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(sp_btns, text="添加整篇文件夹...", style="Action.TButton", command=self._fel_split_add_whole_folder).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(sp_btns, text="移除选中", command=self._fel_split_remove_selected).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(sp_btns, text="清空列表", command=self._fel_split_clear_all).pack(side=tk.LEFT)
+
+        sp_grid = ttk.Frame(sp_cfg)
+        sp_grid.pack(fill=tk.X)
+        sp_grid.columnconfigure(1, weight=1)
+
+        self.lbl_fel_split_ref = ttk.Label(sp_grid, text="旧分part参考目录：")
+        self.lbl_fel_split_ref.grid(row=0, column=0, sticky=tk.W, pady=2)
+        self.ent_fel_split_ref = ttk.Entry(sp_grid, textvariable=self.fel_split_ref_dir_var)
+        self.ent_fel_split_ref.grid(row=0, column=1, sticky=tk.EW, padx=4, pady=2)
+        ttk.Button(sp_grid, text="浏览...", style="Compact.TButton", command=self._fel_split_browse_ref).grid(row=0, column=2, padx=2)
+
+        self.lbl_fel_split_out = ttk.Label(sp_grid, text="拆part输出目录：")
+        self.lbl_fel_split_out.grid(row=1, column=0, sticky=tk.W, pady=2)
+        self.ent_fel_split_out = ttk.Entry(sp_grid, textvariable=self.fel_split_out_dir_var)
+        self.ent_fel_split_out.grid(row=1, column=1, sticky=tk.EW, padx=4, pady=2)
+        sp_out_b = ttk.Frame(sp_grid)
+        sp_out_b.grid(row=1, column=2, columnspan=2, sticky=tk.W)
+        ttk.Button(sp_out_b, text="浏览...", style="Compact.TButton", command=self._fel_split_browse_out).pack(side=tk.LEFT, padx=2)
+        ttk.Button(sp_out_b, text="打开目录", style="Compact.TButton", command=self._fel_split_open_out).pack(side=tk.LEFT, padx=2)
+
+        sp_opt = ttk.Frame(sp_cfg)
+        sp_opt.pack(fill=tk.X, pady=(3, 0))
+        ttk.Label(sp_opt, text="输出日期 (YYYYMMDD)：").pack(side=tk.LEFT)
+        ttk.Entry(sp_opt, textvariable=self.fel_split_date_var, width=10).pack(side=tk.LEFT, padx=(4, 14))
+        ttk.Label(sp_opt, text="说明：每篇整稿自动匹配对应参考分part组，在输出目录下生成各自独立子文件夹（内含 01..N 各 part）。", foreground="#475569").pack(side=tk.LEFT)
+
+        sp_tbl_box = ttk.LabelFrame(sub_split, text=" 2. 待拆分整篇队列 ", padding=6)
+        sp_tbl_box.pack(side=tk.TOP, fill=tk.BOTH, expand=True, pady=(0, 2))
+        sp_cols = ("seq", "filename", "folder")
+        self.fel_split_tree = ttk.Treeview(sp_tbl_box, columns=sp_cols, show="headings", selectmode="extended", height=4)
+        self.fel_split_tree.heading("seq", text="序号")
+        self.fel_split_tree.heading("filename", text="待拆分整篇文档名")
+        self.fel_split_tree.heading("folder", text="所在目录")
+        self.fel_split_tree.column("seq", width=55, anchor=tk.CENTER)
+        self.fel_split_tree.column("filename", width=360, anchor=tk.W)
+        self.fel_split_tree.column("folder", width=420, anchor=tk.W)
+        sp_vsb = ttk.Scrollbar(sp_tbl_box, orient=tk.VERTICAL, command=self.fel_split_tree.yview)
+        self.fel_split_tree.configure(yscrollcommand=sp_vsb.set)
+        self.fel_split_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sp_vsb.pack(side=tk.RIGHT, fill=tk.Y)
+
+        split_run_bar = ttk.Frame(sub_split)
+        split_run_bar.pack(side=tk.BOTTOM, fill=tk.X, pady=(4, 0))
+        self.btn_fel_split_run = _make_primary_btn(
+            split_run_bar,
+            text="开始按参考稿批量拆分为分part稿",
+            command=self._on_run_fellowship_split,
+        )
+        self.btn_fel_split_run.pack(side=tk.RIGHT, padx=(10, 0))
+        ttk.Label(
+            split_run_bar,
+            textvariable=self.fel_split_summary_var,
+            font=(UI_FONT_FAMILY, _ui_pt(9), "bold"),
+            foreground="#0f172a",
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        # 3. Shared Progress & Log Frame (Lower Resizable Pane)
+        act_box = ttk.LabelFrame(lower, text=" 3. 实时进度与执行日志（可拖动上方分隔条调节高度） ", padding=8)
+        act_box.pack(fill=tk.BOTH, expand=True, pady=(2, 0))
 
         p_info = ttk.Frame(act_box)
         p_info.pack(side=tk.TOP, fill=tk.X, pady=(6, 2))
@@ -5709,6 +5849,12 @@ class ScatteredRevisionApp:
         # Tab 5 specific output-folder target
         for w in (self.lbl_fel_output_dir, self.ent_fel_output_dir):
             self.dnd.register_target(w, self._on_drop_fel_output_dir)
+        for w in (getattr(self, "lbl_fel_split_ref", None), getattr(self, "ent_fel_split_ref", None)):
+            if w is not None:
+                self.dnd.register_target(w, self._on_drop_fel_split_ref_dir)
+        for w in (getattr(self, "lbl_fel_split_out", None), getattr(self, "ent_fel_split_out", None)):
+            if w is not None:
+                self.dnd.register_target(w, self._on_drop_fel_split_out_dir)
 
         # Tab 7 (Sermon Checker) specific targets
         if getattr(self, "sm_titles_text", None) is not None:
@@ -5751,7 +5897,10 @@ class ScatteredRevisionApp:
         elif self.active_tab_key == "wc":
             self._wc_ingest_paths(paths)
         elif self.active_tab_key == "fel":
-            self._fel_ingest_paths(paths)
+            if getattr(self, "fel_sub_nb", None) is not None and self.fel_sub_nb.index(self.fel_sub_nb.select()) == 1:
+                self._fel_split_handle_drop(paths)
+            else:
+                self._fel_ingest_paths(paths)
         elif self.active_tab_key == "sermon":
             self._handle_sermon_drop(paths)
         elif self.active_tab_key == "typeset":
@@ -6438,6 +6587,13 @@ class ScatteredRevisionApp:
         api_mode = self._get_api_mode_code()
         rot_mode = self._get_rotation_mode_code()
         lang_code = self._get_fa_lang_code()
+        if highlight_colors and (not want_ai or not keys):
+            messagebox.showwarning(
+                "需要配置 AI API Key",
+                "全篇改点「英外标色」模式需要调用 AI 才能精准对齐第 3 列目标语改点位置（软件不再使用离线位置估算以免标错）。\n\n"
+                "请先在「系统设置」配置有效的 API Key 并保持勾选 AI；若无需标记目标语颜色，可改选「仅输出对比修订」。",
+            )
+            return
         if lang_code and lang_code != "AUTO":
             self._record_recent_lang_and_refresh(lang_code, save=True)
         dt_str = self.fa_date_var.get().strip()
@@ -6625,6 +6781,7 @@ class ScatteredRevisionApp:
                 self.log_queue.put(("popup_error", ("全篇改点整理出错", err_msg)))
 
         threading.Thread(target=worker, daemon=True).start()
+
 
     # ---- Shared Report Alert Formatter + Tab Recolor (同步标记目标语颜色) Methods ----
 
@@ -6819,7 +6976,14 @@ class ScatteredRevisionApp:
         yellow_gap_words = self._get_yellow_gap_words()
         want_ai = bool(self.rc_enable_ai_var.get())
         keys = self._get_all_keys_list()
-        effective_ai = bool(want_ai and keys)
+        if not want_ai or not keys:
+            messagebox.showwarning(
+                "需要配置 AI API Key",
+                "「同步标记目标语颜色」必须调用 AI 才能精准定位第 3 列目标语言改点位置（软件不再使用离线位置估算以免标错）。\n\n"
+                "请先在「系统设置」配置有效的 API Key，并保持勾选「使用 AI 精准对齐目标语颜色」后再执行。",
+            )
+            return
+        effective_ai = True
         model = self._get_model_id()
         api_mode = self._get_api_mode_code()
         rot_mode = self._get_rotation_mode_code()
@@ -6925,6 +7089,7 @@ class ScatteredRevisionApp:
                 self.log_queue.put(("popup_error", ("同步标色出错", err_msg)))
 
         threading.Thread(target=worker, daemon=True).start()
+
 
     # ---- Tab 3 (Standalone Dedup Checker) Methods & Drop Handlers ----
 
@@ -7127,6 +7292,7 @@ class ScatteredRevisionApp:
 
         threading.Thread(target=worker, daemon=True).start()
 
+
     # ---- Tab 4 & Tab 5 Drop Helpers ----
 
     def _on_drop_wc_copy_dir(self, paths: list[Path]):
@@ -7147,17 +7313,39 @@ class ScatteredRevisionApp:
 
     # ---------------- Tab 5: Part Manuscript Formatting & Merging Methods ----------------
 
+    def _on_fel_lock_lang_toggled(self):
+        if self.fel_lock_lang_var.get():
+            self._fel_auto_sync_prefix(force=False)
+        self._save_settings()
+
+    def _fel_collect_recursive_docx(self, paths: list[Path]) -> list[Path]:
+        out: list[Path] = []
+        for p in paths:
+            try:
+                rp = p.resolve()
+                if rp.is_file() and rp.suffix.lower() == ".docx" and not rp.name.startswith("~$"):
+                    out.append(rp)
+                elif rp.is_dir():
+                    out.extend(sorted(x.resolve() for x in rp.rglob("*.docx") if not x.name.startswith("~$") and not x.name.startswith(".")))
+            except Exception:
+                continue
+        return out
+
     def _fel_ingest_paths(self, paths: list[Path]):
         has_dir = any(p.is_dir() for p in paths)
-        raw_docx = self._extract_docx_from_paths(paths)
+        raw_docx = self._fel_collect_recursive_docx(paths)
         if has_dir:
-            # When dragging/selecting a folder, exclude already-generated `*-三语稿-*.docx` merged/cleaned outputs
-            found_docx = [
-                p for p in raw_docx
-                if not re.search(r"[\s\-—–_]三语稿(?:[\s\-—–_]*20\d{6})?$", p.stem)
-            ]
+            # Exclude already-merged non-part `*-三语稿-*.docx` or `*-外文单语稿-*.docx`, while KEEPING `-01-三语稿-` part files!
+            def _is_already_merged_output(p: Path) -> bool:
+                if "外文单语稿" in p.stem:
+                    return True
+                if re.search(r"[\s\-—–_]三语稿(?:[\s\-—–_]*20\d{6})?$", p.stem):
+                    return extract_part_num_from_filename(p.name) is None
+                return False
+
+            found_docx = [p for p in raw_docx if not _is_already_merged_output(p)]
             if not found_docx:
-                found_docx = raw_docx
+                found_docx = [p for p in raw_docx if "外文单语稿" not in p.stem] or raw_docx
         else:
             found_docx = raw_docx
         if not found_docx:
@@ -7176,17 +7364,34 @@ class ScatteredRevisionApp:
                 existing_norm.add(key)
                 self.fel_files.append(str(rp))
 
-        sorted_ps = natural_sort_docx_paths([Path(x) for x in self.fel_files])
+        # Preserve subfolder grouping while natural-sorting parts inside each folder/article group
+        grouped_tmp: dict[tuple[str, str], list[Path]] = {}
+        grp_order: list[tuple[str, str]] = []
+        for x in self.fel_files:
+            px = Path(x)
+            gk = extract_fellowship_article_group_key(px)
+            if gk not in grouped_tmp:
+                grouped_tmp[gk] = []
+                grp_order.append(gk)
+            grouped_tmp[gk].append(px)
+        sorted_ps: list[Path] = []
+        for gk in grp_order:
+            sorted_ps.extend(natural_sort_docx_paths(grouped_tmp[gk]))
         self.fel_files = [str(p) for p in sorted_ps]
 
         if not self.fel_output_dir_var.get().strip() and sorted_ps:
-            self.fel_output_dir_var.set(str(sorted_ps[0].parent))
+            first_dir = next((p.resolve() for p in paths if p.is_dir()), sorted_ps[0].parent)
+            self.fel_output_dir_var.set(str(first_dir))
             self._fel_output_was_auto = True
 
-        self._fel_auto_sync_prefix()
+        if not self.fel_lock_lang_var.get():
+            self._fel_auto_sync_prefix()
         self._fel_refresh_previews()
-        self._append_log(f"📥 【分part稿整理/合并】已载入并按序号排序共 {len(self.fel_files)} 份文档。", target_tab="fel")
-        self.fel_stage_var.set(f"📥 已就绪：共载入 {len(self.fel_files)} 份文档")
+        self._append_log(
+            f"📥 【分part稿整理/合并】已载入 {len(self.fel_files)} 份文档（识别为 {len(grp_order)} 篇分part组）。",
+            target_tab="fel",
+        )
+        self.fel_stage_var.set(f"📥 已就绪：共载入 {len(self.fel_files)} 份文档（{len(grp_order)} 篇）")
 
     def _fel_auto_sync_prefix(self, force: bool = False):
         if not force and self.fel_tri_prefix_var.get().strip():
@@ -7252,8 +7457,9 @@ class ScatteredRevisionApp:
         self._fel_output_was_auto = False
         self._tab_needs_autoclear.discard("fel")
         self.fel_output_dir_var.set("")
-        self.fel_lang_var.set(AUTO_COMBO_LABEL)
-        self.fel_tri_prefix_var.set("")
+        if not self.fel_lock_lang_var.get():
+            self.fel_lang_var.set(AUTO_COMBO_LABEL)
+            self.fel_tri_prefix_var.set("")
         self._fel_refresh_previews()
 
     def _fel_browse_output(self):
@@ -7356,16 +7562,21 @@ class ScatteredRevisionApp:
                     values=(f"#{idx + 1}", p.name, "-", "-", f"解析失败：{clean_ex}"),
                 )
 
+        grp_keys = {extract_fellowship_article_group_key(Path(fp)) for fp in self.fel_files}
+        n_groups = max(1, len(grp_keys))
+        mono_note = " + 外文单语稿" if self.fel_export_monolingual_var.get() else ""
         if not self.fel_files:
-            self.fel_summary_var.set("当前共 0 份文档  |  支持多篇 Part 1..N 排序合并，或单文档内多 Part 表格一键合并")
+            self.fel_summary_var.set("当前共 0 份文档  |  支持多子文件夹批量分别合并，或单篇多 Part 排序合并")
         elif mode == "single_only":
-            self.fel_summary_var.set(f"共 {total_files} 份文档（合计 {total_rows} 行） | 模式：输出各篇整理稿（单篇内多 Part 表格自动合并）")
+            self.fel_summary_var.set(f"共 {total_files} 份文档（合计 {total_rows} 行） | 模式：输出各篇整理稿{mono_note}")
         elif mode == "merged_only":
-            merged_fn = build_fellowship_output_name(pfx, first_base_title or "合并定稿", dt, part_num=None)
-            self.fel_summary_var.set(f"共 {total_files} 份 → 合并输出 1 份总文档：{merged_fn}")
+            if n_groups > 1:
+                self.fel_summary_var.set(f"共 {total_files} 份分篇 → 自动按子文件夹/篇目分别合并为 {n_groups} 份总文档{mono_note}")
+            else:
+                merged_fn = build_fellowship_output_name(pfx, first_base_title or "合并定稿", dt, part_num=None)
+                self.fel_summary_var.set(f"共 {total_files} 份 → 合并输出 1 份总文档{mono_note}：{merged_fn}")
         else:
-            merged_fn = build_fellowship_output_name(pfx, first_base_title or "合并定稿", dt, part_num=None)
-            self.fel_summary_var.set(f"共 {total_files} 份单篇 + 1 份合并总文档（{merged_fn}）")
+            self.fel_summary_var.set(f"共 {total_files} 份单篇 + {n_groups} 份合并总文档{mono_note}")
 
     def _on_run_fellowship(self):
         self._save_settings()
@@ -7401,16 +7612,20 @@ class ScatteredRevisionApp:
         quote_mode = self._get_fel_quote_mode_code()
         out_mode = self.fel_output_mode_var.get()
         dt_str = self.fel_date_var.get().strip()
+        del_cmts = bool(self.fel_delete_comments_var.get())
+        exp_mono = bool(self.fel_export_monolingual_var.get())
         pool = ApiKeyPool(keys, rotation_mode=rot_mode) if (use_ai and keys) else None
         self._fel_inspect_cache.clear()
         files_snapshot = list(self.fel_files)
 
         ai_tag = "AI开启" if (use_ai and keys) else "纯本地离线极速模式"
-        red_tag = " | 同步红字：开启" if sync_red else ""
+        red_tag = " | 同步红字" if sync_red else ""
+        cmt_tag = " | 删除批注" if del_cmts else " | 保留批注"
+        mono_tag = " | 同步导出外文单语稿" if exp_mono else ""
         self._set_running(True, final_stage=f"正在启动【分part稿整理/合并】（共 {len(files_snapshot)} 份文档）...", tab_key="fel")
         self._log("=" * 64, target_tab="fel")
         self._log(
-            f"⚡ 启动【分part稿整理/合并】 | 文档数：{len(files_snapshot)} | 模式：{out_mode} | 语种：{lang_code} | {ai_tag}{red_tag}",
+            f"⚡ 启动【分part稿整理/合并】 | 文档数：{len(files_snapshot)} | 模式：{out_mode} | 语种：{lang_code} | {ai_tag}{red_tag}{cmt_tag}{mono_tag}",
             target_tab="fel",
         )
 
@@ -7427,6 +7642,8 @@ class ScatteredRevisionApp:
                     date_yyyymmdd=dt_str,
                     enable_ai_col3=bool(use_ai and keys),
                     sync_red=sync_red,
+                    delete_comments=del_cmts,
+                    export_monolingual=exp_mono,
                     api_key=pool,
                     model=model,
                     api_mode=api_mode,
@@ -7466,6 +7683,155 @@ class ScatteredRevisionApp:
                 self._log(f"❌ 分part稿整理/合并出错：{err_msg}", target_tab="fel")
                 self.log_queue.put(("done", (False, f"整理出错：{err_msg}", "fel")))
                 self.log_queue.put(("popup_error", ("分part稿整理/合并出错", err_msg)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    # -------- Sub-tab 5B: Batch Whole-Article Splitter (`整篇按参考稿批量拆part`) Methods --------
+
+    def _fel_split_refresh_list(self):
+        if not hasattr(self, "fel_split_tree"):
+            return
+        for iid in self.fel_split_tree.get_children():
+            self.fel_split_tree.delete(iid)
+        for idx, fp in enumerate(self.fel_split_whole_files):
+            p = Path(fp)
+            self.fel_split_tree.insert("", tk.END, iid=str(idx), values=(f"#{idx + 1}", p.name, str(p.parent)))
+        self.fel_split_summary_var.set(
+            f"当前待拆整篇：{len(self.fel_split_whole_files)} 篇 ｜ 每篇将按参考分part边界输出独立子文件夹"
+        )
+
+    def _fel_split_ingest_whole(self, paths: list[Path]):
+        if self._fel_batch_completed or "fel" in self._tab_needs_autoclear:
+            self._reset_tab_state("fel")
+        found = self._fel_collect_recursive_docx(paths)
+        if not found:
+            messagebox.showinfo("提示", "未找到有效的整篇 .docx 文档。")
+            return
+        seen = {os.path.normcase(str(Path(x).resolve())) for x in self.fel_split_whole_files}
+        for f in found:
+            nk = os.path.normcase(str(f))
+            if nk not in seen:
+                seen.add(nk)
+                self.fel_split_whole_files.append(str(f))
+        if not self.fel_split_out_dir_var.get().strip():
+            base_d = paths[0].resolve() if paths[0].is_dir() else found[0].parent
+            self.fel_split_out_dir_var.set(str(base_d / "拆part输出"))
+        self._fel_split_refresh_list()
+        self._append_log(f"📥 【批量拆part】已载入待拆整篇共 {len(self.fel_split_whole_files)} 篇。", target_tab="fel")
+
+    def _fel_split_handle_drop(self, paths: list[Path]):
+        # Smart routing on 5B: if whole files already loaded and user drops a folder of parts, fill ref dir!
+        if self.fel_split_whole_files and not self.fel_split_ref_dir_var.get().strip() and len(paths) == 1 and paths[0].is_dir():
+            self._on_drop_fel_split_ref_dir(paths)
+            return
+        self._fel_split_ingest_whole(paths)
+
+    def _on_drop_fel_split_ref_dir(self, paths: list[Path]):
+        p = paths[0].resolve()
+        target = p if p.is_dir() else p.parent
+        if target.is_dir():
+            self.fel_split_ref_dir_var.set(str(target))
+            self._append_log(f"📥 已设定【旧分part参考目录】：{target}", target_tab="fel")
+
+    def _on_drop_fel_split_out_dir(self, paths: list[Path]):
+        p = paths[0].resolve()
+        target = p if p.is_dir() else p.parent
+        if target.is_dir():
+            self.fel_split_out_dir_var.set(str(target))
+            self._append_log(f"📥 已设定【拆part输出目录】：{target}", target_tab="fel")
+
+    def _fel_split_add_whole_files(self):
+        ps = filedialog.askopenfilenames(title="选择待拆分的整篇 Word 文档（可多选）", filetypes=[("Word 文档", "*.docx")])
+        if ps:
+            self._fel_split_ingest_whole([Path(x) for x in ps])
+
+    def _fel_split_add_whole_folder(self):
+        d = filedialog.askdirectory(title="选择包含待拆分整篇 (.docx) 的文件夹")
+        if d:
+            self._fel_split_ingest_whole([Path(d)])
+
+    def _fel_split_remove_selected(self):
+        sel = self.fel_split_tree.selection()
+        if not sel:
+            return
+        for idx in sorted((int(i) for i in sel), reverse=True):
+            if 0 <= idx < len(self.fel_split_whole_files):
+                self.fel_split_whole_files.pop(idx)
+        self._fel_split_refresh_list()
+
+    def _fel_split_clear_all(self):
+        self.fel_split_whole_files.clear()
+        self.fel_split_ref_dir_var.set("")
+        self.fel_split_out_dir_var.set("")
+        self._fel_split_refresh_list()
+
+    def _fel_split_browse_ref(self):
+        d = filedialog.askdirectory(title="选择旧分part参考目录（可包含单篇或多篇分part子文件夹）")
+        if d:
+            self.fel_split_ref_dir_var.set(d)
+
+    def _fel_split_browse_out(self):
+        d = filedialog.askdirectory(title="选择拆part输出保存目录")
+        if d:
+            self.fel_split_out_dir_var.set(d)
+
+    def _fel_split_open_out(self):
+        d = self.fel_split_out_dir_var.get().strip()
+        p = Path(d).resolve() if d else None
+        if p and p.is_dir():
+            open_path_in_os(p)
+        else:
+            messagebox.showinfo("提示", "请先选择或生成有效的拆part输出目录。")
+
+    def _on_run_fellowship_split(self):
+        if not self.fel_split_whole_files:
+            messagebox.showwarning("提示", "请先添加或拖入待拆分的整篇 .docx 文档（或文件夹）。")
+            return
+        ref_d = self.fel_split_ref_dir_var.get().strip()
+        if not ref_d or not Path(ref_d).exists():
+            messagebox.showwarning("提示", "请选择或拖入有效的【旧分part参考目录】。")
+            return
+        out_d = self.fel_split_out_dir_var.get().strip()
+        if not out_d:
+            messagebox.showwarning("提示", "请指定【拆part输出目录】。")
+            return
+        dt_s = self.fel_split_date_var.get().strip()
+        whole_snap = list(self.fel_split_whole_files)
+
+        self._set_running(True, final_stage=f"正在批量拆分 {len(whole_snap)} 篇整稿...", tab_key="fel")
+        self._log("=" * 64, target_tab="fel")
+        self._log(f"✂️ 启动【整篇按参考稿批量拆part】 | 整篇数：{len(whole_snap)} | 参考目录：{ref_d}", target_tab="fel")
+
+        def worker():
+            try:
+                res = split_whole_articles_by_reference_parts(
+                    whole_inputs=whole_snap,
+                    reference_parts_dir=ref_d,
+                    output_dir=out_d,
+                    date_yyyymmdd=dt_s,
+                    log_fn=lambda m: self._log(m, target_tab="fel"),
+                    progress_fn=self._progress,
+                )
+                saved = res.get("saved_files") or []
+                folders = res.get("article_folders") or []
+                unmatched = res.get("unmatched_articles") or []
+                unm_note = ("\n\n⚠️ 未匹配到参考分part组的篇目：\n" + "\n".join(f"• {u}" for u in unmatched)) if unmatched else ""
+                folders_str = "\n".join(folders[:15])
+                summary = f"批量拆 part 完成！成功拆分 {len(folders)} 篇（共生成 {len(saved)} 份分part文档）"
+                self._log(f"🎉 {summary}", target_tab="fel")
+                self.log_queue.put(("done", (True, summary, "fel")))
+                self.log_queue.put((
+                    "popup_info",
+                    (
+                        "批量拆 part 完成",
+                        f"{summary}\n\n输出子文件夹：\n{folders_str}{unm_note}",
+                    ),
+                ))
+            except Exception as ex:
+                err_msg = _format_exception_concise(ex)
+                self._log(f"❌ 批量拆 part 失败：{err_msg}", target_tab="fel")
+                self.log_queue.put(("done", (False, f"拆part出错：{err_msg}", "fel")))
+                self.log_queue.put(("popup_error", ("批量拆 part 失败", err_msg)))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -8318,6 +8684,7 @@ class ScatteredRevisionApp:
             self.btn_fa_refresh_lib,
             self.btn_dd_run,
             self.btn_fel_run,
+            getattr(self, "btn_fel_split_run", None),
             self.fel_pool_btn,
             self.btn_sm_run,
             self.btn_sm_refresh_lib,
@@ -8431,6 +8798,7 @@ class ScatteredRevisionApp:
 
         threading.Thread(target=worker, daemon=True).start()
 
+
     def _on_run_oneclick(self):
         self._save_settings()
         inp = self.input_docx_var.get().strip()
@@ -8496,11 +8864,15 @@ class ScatteredRevisionApp:
         auto_no_key_local = False
         if not highlight_colors:
             effective_enable_ai = False
-        elif want_ai and not keys:
-            effective_enable_ai = False
-            auto_no_key_local = True
         else:
-            effective_enable_ai = want_ai
+            if not want_ai or not keys:
+                messagebox.showwarning(
+                    "需要配置 AI API Key",
+                    "标记第 3 列目标语言改点颜色需要调用 AI 才能精准定位（软件不再使用离线位置估算以免标错）。\n\n"
+                    "请先在「系统设置」配置有效的 API Key 并保持开启 AI；若无需标记目标语颜色，可改选「仅输出对比修订」。",
+                )
+                return
+            effective_enable_ai = True
 
         pool = ApiKeyPool(keys, rotation_mode=rot_mode) if (effective_enable_ai and keys) else ""
 
@@ -8656,6 +9028,7 @@ class ScatteredRevisionApp:
                 self.log_queue.put(("popup_error", ("执行出错", err_msg)))
 
         threading.Thread(target=worker, daemon=True).start()
+
 
     def _invoke_step2_pipeline(self, **kwargs):
         """Compatible wrapper around `pipeline.run_step2_pipeline` forwarding `exclude_blue_font`."""
@@ -9006,6 +9379,7 @@ class ScatteredRevisionApp:
                 self.log_queue.put(("popup_error", ("排查出错", err_msg)))
 
         threading.Thread(target=worker, daemon=True).start()
+
 
     # ---- Tab 8 (排版组登记改点) Methods & Runner ----
 
@@ -9527,6 +9901,7 @@ class ScatteredRevisionApp:
 
         threading.Thread(target=worker, daemon=True).start()
 
+
     def _on_close(self):
         self._closing = True
         self._save_settings()
@@ -9561,8 +9936,8 @@ def _run_frozen_self_test() -> int:
     from ai_client import format_friendly_api_error as _ai_friendly_err
     from ai_client import local_align_col3_spans
 
-    if RAW_APP_VERSION != "2.0.9":
-        raise RuntimeError(f"RAW_APP_VERSION expected '2.0.9', got {RAW_APP_VERSION!r}")
+    if RAW_APP_VERSION != "2.1.0":
+        raise RuntimeError(f"RAW_APP_VERSION expected '2.1.0', got {RAW_APP_VERSION!r}")
 
     is_frozen = bool(getattr(sys, "frozen", False))
     if is_frozen and hasattr(sys, "_MEIPASS"):
@@ -9731,7 +10106,7 @@ def _run_frozen_self_test() -> int:
             raise RuntimeError("pipeline.resolve_sc1_input_docx_list missing in self-test")
 
         upd_ver = str(getattr(_upd_test, "APP_VERSION", "")).lstrip("vV")
-        expected_vers = ("2.0.9",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0", "2.0.1", "2.0.2", "2.0.3", "2.0.4", "2.0.5", "2.0.6", "2.0.7", "2.0.8", "2.0.9")
+        expected_vers = ("2.1.0",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0", "2.0.1", "2.0.2", "2.0.3", "2.0.4", "2.0.5", "2.0.6", "2.0.7", "2.0.8", "2.0.9", "2.1.0")
         if upd_ver not in expected_vers:
             raise RuntimeError(f"updater.APP_VERSION mismatch: {getattr(_upd_test, 'APP_VERSION', None)!r}")
         if is_frozen or (base_d / "typeset_registrar.py").is_file():

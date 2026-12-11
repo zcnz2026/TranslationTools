@@ -707,35 +707,26 @@ def _smart_complete_col2_highlights_in_cell(
                 i_g += 1
 
 
-def _strip_old_col1_marks_in_cell(tc_cn: ET.Element) -> None:
+def _strip_old_col1_marks_in_cell(tc_cn: ET.Element, strip_underlines: bool = True) -> None:
     """
-    Clean old revision marks on Col 1 Chinese (`u:single` underline, `yellow`/`cyan`/`lightGray` highlights,
-    and `#D9EEF7` shading) while strictly preserving `#0000FF` blue, `#FF0000` red, bold, comments, and CJK font.
+    Clean stale revision underlines (`u:single`) on Col 1 Chinese when `strip_underlines=True`,
+    while STRICTLY PRESERVING Col 1's existing background shadings (`<w:shd>`, e.g. `#DAE9F7`/`#DDEBF7`),
+    highlights (`<w:highlight>`), `#0000FF` blue, `#FF0000` red, bold, comments, and CJK font.
     """
-    tcPr = tc_cn.find("w:tcPr", NS)
-    if tcPr is not None:
-        shd = tcPr.find("w:shd", NS)
-        if shd is not None:
-            tcPr.remove(shd)
+    if not strip_underlines:
+        return
 
     for p_el in tc_cn.findall("w:p", NS):
         pPr = p_el.find("w:pPr", NS)
         if pPr is not None:
-            p_shd = pPr.find("w:shd", NS)
-            if p_shd is not None:
-                pPr.remove(p_shd)
             p_rPr = pPr.find("w:rPr", NS)
             if p_rPr is not None:
                 docx_xml_utils.remove_rpr_child(p_rPr, "u")
-                docx_xml_utils.remove_rpr_child(p_rPr, "highlight")
-                docx_xml_utils.remove_rpr_child(p_rPr, "shd")
 
     for r_el in tc_cn.findall(".//w:r", NS):
         rPr = r_el.find("w:rPr", NS)
         if rPr is not None:
             docx_xml_utils.remove_rpr_child(rPr, "u")
-            docx_xml_utils.remove_rpr_child(rPr, "highlight")
-            docx_xml_utils.remove_rpr_child(rPr, "shd")
 
 
 def _strip_old_col3_marks_in_cell(tc_foreign: ET.Element) -> None:
@@ -773,13 +764,15 @@ def _preprocess_recolor_working_copy(
     up_color: str,
     rv_color: str,
     yellow_gap_words: int,
+    refresh_col1_underlines: bool = True,
 ) -> Tuple[ET.Element, Optional[ET.Element]]:
     """
     Build a preprocessed working copy `.docx` ready for `step2_parse_reviewed` + `step2_render_final`:
+      - 100% preserves Col 1 existing shadings (`#DAE9F7`/`#DDEBF7`) & highlights (only refreshing `u:single` when requested);
       - 100% preserves Col 2 text & `<w:ins>`/`<w:del>` revisions and blue/red font colors;
       - Enforces explicit non-CJK Western font (`Georgia` / original Western font) on all Col 2 runs;
       - Smartly completes unhighlighted revisions & bridges `<= yellow_gap_words` yellow gaps in Col 2;
-      - Completely strips stale revision underlines/highlights/shading from Col 1 and Col 3.
+      - Completely strips stale revision highlights/shading from Col 3 before re-syncing.
     """
     root, _, ns_pairs = docx_xml_utils.load_docx_xml(src_docx)
     styles_root = docx_xml_utils.load_docx_styles_xml(src_docx)
@@ -804,7 +797,7 @@ def _preprocess_recolor_working_copy(
             else:
                 if docx_xml_utils.get_cell_plain_text(tcs[2]).strip() == docx_xml_utils.SKIPPED_ROW_MARKER:
                     continue
-                _strip_old_col1_marks_in_cell(tcs[0])
+                _strip_old_col1_marks_in_cell(tcs[0], strip_underlines=refresh_col1_underlines)
                 docx_xml_utils.enforce_col2_western_fonts_in_cell(tcs[1], styles_root=styles_root)
                 _smart_complete_col2_highlights_in_cell(
                     tcs[1],
@@ -878,6 +871,7 @@ def run_recolor_sync(
     )
     supports_no_hl2 = _script_supports_cli_flag(step2_render_final, "--no-highlight-colors")
     supports_no_col1 = _script_supports_cli_flag(step2_render_final, "--no-col1-highlights")
+    supports_preserve_col1 = _script_supports_cli_flag(step2_render_final, "--preserve-col1-marks")
     supports_excl_blue = _script_supports_cli_flag(step2_render_final, "--exclude-blue-font")
     step2_native_v17 = supports_no_bal and callable(getattr(docx_xml_utils, "format_up_rv_count_tag", None))
 
@@ -897,8 +891,11 @@ def run_recolor_sync(
     last_lang_code = "XX"
     last_doc_label = "Document"
 
-    if enable_ai and use_hl and not has_keys and log_fn:
-        log_fn("ℹ️ 未填写 API Key，自动使用「本地位置估算模式」同步标记目标语颜色...")
+    if use_hl and (not enable_ai or not has_keys):
+        raise RuntimeError(
+            "「同步标记目标语颜色」需要配置有效的 AI API Key 才能精准对齐多语种位置（当前未填写 API Key 或未启用 AI）。\n"
+            "为避免离线估算导致目标语言标错位置，已停止处理，请先在「系统设置」配置可用的 API Key 后重试。"
+        )
 
     for doc_idx, inp_p in enumerate(input_files):
         base_pct = 4.0 + (doc_idx / max(1, total_docs)) * 92.0
@@ -921,6 +918,7 @@ def run_recolor_sync(
                 up_color=col2_up,
                 rv_color=col2_rv,
                 yellow_gap_words=yellow_gap_words,
+                refresh_col1_underlines=bool(highlight_col1),
             )
 
             det_lang = _resolve_recolor_lang_code(
@@ -974,6 +972,7 @@ def run_recolor_sync(
                     target_lang_hint=lang_hint,
                     enable_ai=effective_ai,
                     stats_out=s2_stats,
+                    strict_ai=True,
                 )
                 if s2_stats.get("used_local_fallback") or not effective_ai:
                     any_local_fallback = True
@@ -1039,6 +1038,8 @@ def run_recolor_sync(
                     argv2b.append("--no-highlight-colors")
                 elif use_hl and not highlight_col1 and supports_no_col1:
                     argv2b.append("--no-col1-highlights")
+                if supports_preserve_col1:
+                    argv2b.append("--preserve-col1-marks")
                 if exclude_blue_font and supports_excl_blue:
                     argv2b.append("--exclude-blue-font")
 

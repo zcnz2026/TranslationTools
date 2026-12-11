@@ -1232,6 +1232,7 @@ def run_step2_pipeline(
             target_lang_hint=lang_hint,
             enable_ai=effective_ai,
             stats_out=step2_stats,
+            strict_ai=True,
         )
 
     alignments_path = wdir / "step2_alignments.json"

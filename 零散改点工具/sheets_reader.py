@@ -912,6 +912,12 @@ def fetch_google_sheet_rows(
 # Column Detection & Structured Proofread Table Parsing
 # ---------------------------------------------------------------------------
 
+_METRIC_HEADER_IGNORE_RE = re.compile(
+    r"(字数|词数|倍数|行数|序号|行号|页码|时长|word\s*count|words|char\s*count|count|200倍|对比|状态|备注)",
+    re.IGNORECASE,
+)
+
+
 def detect_sheet_columns(
     rows: Sequence[Sequence[str]],
     col_config: Optional[ColumnMappingConfig] = None,
@@ -934,6 +940,7 @@ def detect_sheet_columns(
     for r_i in range(scan_limit):
         row = rows[r_i]
         cur_map: Dict[str, int] = {}
+        # Pass 1: Exact normalized header matches take strict priority over substring fallbacks
         for c_i, cell in enumerate(row):
             nh = _norm_header(cell)
             if not nh:
@@ -944,14 +951,23 @@ def detect_sheet_columns(
                 if nh in alias_sets[key]:
                     cur_map[key] = c_i
                     break
-            else:
-                # Substring fallback for composite headers like "Final Version-改动行" or "目标语言(菲语)"
-                for key in ("changes", "final", "target", "cn", "en"):
-                    if key in cur_map:
-                        continue
-                    if any(a and len(a) >= 2 and a in nh for a in alias_sets[key]):
-                        cur_map[key] = c_i
-                        break
+
+        # Pass 2: Substring fallback for composite headers like "Final Version-改动行" or "目标语言(菲语)",
+        # strictly skipping metric/counter headers like "英文字数" or "200倍数"!
+        used_cols = set(cur_map.values())
+        for c_i, cell in enumerate(row):
+            if c_i in used_cols:
+                continue
+            nh = _norm_header(cell)
+            if not nh or _METRIC_HEADER_IGNORE_RE.search(nh):
+                continue
+            for key in ("changes", "final", "target", "cn", "en"):
+                if key in cur_map:
+                    continue
+                if any(a and len(a) >= 2 and a in nh for a in alias_sets[key]):
+                    cur_map[key] = c_i
+                    used_cols.add(c_i)
+                    break
 
         # Smart fallback: if `en` and (`final` or `changes`) are found, and `target` is missing,
         # the column right after `en` is usually the language-named target column (e.g. "法语", "高棉语").

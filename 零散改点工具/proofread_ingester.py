@@ -58,6 +58,7 @@ from library_ingester import (  # noqa: E402
     render_diff_track_changes_into_cell,
     save_docx_without_track_revisions_flag,
     surgical_update_cell_text,
+    unwrap_sdt_in_element,
 )
 from pipeline import ensure_library_index  # noqa: E402
 from sheets_reader import (  # noqa: E402
@@ -87,53 +88,111 @@ def _norm_ws_text(s: str, preserve_double_spaces: bool = False) -> str:
     return re.sub(r"\s+", " ", raw).strip()
 
 
+def _match_library_files_by_title_or_rows(
+    title: str,
+    lib_index: step1_extract_and_diff.LibraryIndex,
+    sample_rows: Optional[Sequence[ProofreadRow]] = None,
+) -> List[Path]:
+    """
+    Match a chapter title to `.docx` file(s) inside the 3-language library.
+    When multiple chapters share the same title (e.g. `写在前面的话` -> `00_写在前面的话` vs `01 114_写在前面的话（认识神...）`),
+    uses `sample_rows` content overlap to disambiguate the exact chapter!
+    """
+    raw_t = (title or "").strip()
+    if not raw_t:
+        return []
+    # Never fuzzy-match generic excerpt labels like `选段36` to unrelated chapters (`36_第十六条...`)!
+    if re.match(r"^(?:选段|片段|段落|part|p)\s*\d+$", raw_t, re.IGNORECASE):
+        return []
+
+    stripped_t = re.sub(r"(?i)(?:\s*[-—_]*\s*(?:part\s*\d+|p\d+|通读|定稿|副本|\(\d+\)|\（\d+\）))+$", "", raw_t).strip()
+    cand_paths: List[Path] = []
+    seen_p = set()
+
+    for cand_title in dict.fromkeys([raw_t, stripped_t]):
+        if not cand_title:
+            continue
+        rels = step1_extract_and_diff.match_title_to_index_rels(cand_title, lib_index)
+        for rel in rels:
+            p = lib_index.resolve_file_path(rel)
+            if p.is_file():
+                rp = p.resolve()
+                if rp not in seen_p:
+                    seen_p.add(rp)
+                    cand_paths.append(rp)
+
+    if not cand_paths:
+        # Fallback: fuzzy match against all indexed file stems & row-0 Chinese titles
+        clean_t = re.sub(r"[\s\u3000《》“”\"'_\-]+", "", stripped_t or raw_t).lower()
+        if not clean_t:
+            return []
+        best_p: Optional[Path] = None
+        best_score = 0.0
+        rel_keys = list(getattr(lib_index, "files_map", {}).keys()) or list(lib_index.keys())
+        rows_by_rel = getattr(lib_index, "rows_by_rel", {}) or {}
+        for rel_p in rel_keys:
+            stem = Path(rel_p).stem
+            candidates_str = [stem]
+            r_list = rows_by_rel.get(rel_p) or []
+            if r_list:
+                r0_cn = str(r_list[0].get("cn") or "").strip()
+                if r0_cn and len(r0_cn) <= 80:
+                    candidates_str.append(r0_cn)
+            for cs in candidates_str:
+                clean_cs = re.sub(r"[\s\u3000《》“”\"'_\-]+", "", cs).lower()
+                if not clean_cs:
+                    continue
+                if len(clean_t) >= 4 and (clean_t in clean_cs or clean_cs in clean_t):
+                    cand = lib_index.resolve_file_path(rel_p)
+                    if cand.is_file():
+                        rp = cand.resolve()
+                        if rp not in seen_p:
+                            seen_p.add(rp)
+                            cand_paths.append(rp)
+                ratio = difflib.SequenceMatcher(None, clean_t, clean_cs, autojunk=False).ratio()
+                if ratio > best_score:
+                    best_score = ratio
+                    best_p = lib_index.resolve_file_path(rel_p)
+        if not cand_paths and best_p is not None and best_score >= 0.72 and best_p.is_file():
+            cand_paths.append(best_p.resolve())
+
+    if len(cand_paths) > 1 and sample_rows:
+        # Disambiguate homonymous titles (`写在前面的话`) using Chinese sentence overlap against each candidate file!
+        rows_by_rel = getattr(lib_index, "rows_by_rel", {}) or {}
+        rel_by_abs: Dict[Path, str] = {}
+        for rel_k in (list(getattr(lib_index, "files_map", {}).keys()) or []):
+            try:
+                rel_by_abs[lib_index.resolve_file_path(rel_k).resolve()] = rel_k
+            except Exception:
+                pass
+        probe_cns = [
+            re.sub(r"[\s\u3000“”\"'‘’]+", "", (r.cn or ""))
+            for r in sample_rows[:25]
+            if len(re.sub(r"\s+", "", (r.cn or ""))) >= 8
+        ]
+        if probe_cns:
+            matched_cands: List[Path] = []
+            for cp in cand_paths:
+                rk = rel_by_abs.get(cp, "")
+                blob = "".join(
+                    re.sub(r"[\s\u3000“”\"'‘’]+", "", str(it.get("cn") or ""))
+                    for it in (rows_by_rel.get(rk) or [])
+                )
+                if blob and any(pc[:24] in blob for pc in probe_cns):
+                    matched_cands.append(cp)
+            if matched_cands:
+                return matched_cands
+
+    return cand_paths[:1] if cand_paths else []
+
+
 def _match_library_file_by_title(
     title: str,
     lib_index: step1_extract_and_diff.LibraryIndex,
 ) -> Optional[Path]:
     """Match a chapter title to its exact `.docx` file inside the 3-language library."""
-    raw_t = (title or "").strip()
-    stripped_t = re.sub(r"(?i)(?:\s*[-—_]*\s*(?:part\s*\d+|p\d+|通读|定稿|副本|\(\d+\)|\（\d+\）))+$", "", raw_t).strip()
-    for cand_title in dict.fromkeys([raw_t, stripped_t]):
-        if not cand_title:
-            continue
-        rels = step1_extract_and_diff.match_title_to_index_rels(cand_title, lib_index)
-        if rels:
-            p = lib_index.resolve_file_path(rels[0])
-            if p.is_file():
-                return p.resolve()
-
-    # Fallback: fuzzy match against all indexed file stems & row-0 Chinese titles
-    clean_t = re.sub(r"[\s\u3000《》“”\"'_\-]+", "", stripped_t or raw_t).lower()
-    if not clean_t:
-        return None
-    best_p: Optional[Path] = None
-    best_score = 0.0
-    rel_keys = list(getattr(lib_index, "files_map", {}).keys()) or list(lib_index.keys())
-    rows_by_rel = getattr(lib_index, "rows_by_rel", {}) or {}
-    for rel_p in rel_keys:
-        stem = Path(rel_p).stem
-        candidates_str = [stem]
-        r_list = rows_by_rel.get(rel_p) or []
-        if r_list:
-            r0_cn = str(r_list[0].get("cn") or "").strip()
-            if r0_cn and len(r0_cn) <= 80:
-                candidates_str.append(r0_cn)
-        for cs in candidates_str:
-            clean_cs = re.sub(r"[\s\u3000《》“”\"'_\-]+", "", cs).lower()
-            if not clean_cs:
-                continue
-            if len(clean_t) >= 4 and (clean_t in clean_cs or clean_cs in clean_t):
-                cand = lib_index.resolve_file_path(rel_p)
-                if cand.is_file():
-                    return cand.resolve()
-            ratio = difflib.SequenceMatcher(None, clean_t, clean_cs, autojunk=False).ratio()
-            if ratio > best_score:
-                best_score = ratio
-                best_p = lib_index.resolve_file_path(rel_p)
-    if best_p is not None and best_score >= 0.62 and best_p.is_file():
-        return best_p.resolve()
-    return None
+    hits = _match_library_files_by_title_or_rows(title, lib_index)
+    return hits[0] if hits else None
 
 
 def _check_semantic_consistency_with_ai(
@@ -386,42 +445,117 @@ def run_proofread_ingestion_pipeline(
     unmatched_titles: List[str] = []
     processed_chapters = 0
 
-    def _infer_library_files_from_rows(rows: Sequence[ProofreadRow]) -> List[Path]:
-        """When a local sheet is dragged in without an explicit chapter title, infer matched library chapters from Chinese rows."""
-        found: List[Path] = []
-        seen = set()
+    # Pre-build fast normalized Chinese paragraph substring index across `lib_index` so sentence-level
+    # proofread rows (including multi-chapter compilation sheets like `五大项卷一改点part 2`, `海报无改点神话`,
+    # `汇演脱口秀`, `五大项卷一改点part 3`, and generic section labels like `选段36`) locate 100% of referenced library docs!
+    lib_cn_blob_by_file: List[Tuple[Path, str]] = []
+    rows_by_rel_all = getattr(lib_index, "rows_by_rel", {}) or {}
+    for rel_k in (list(getattr(lib_index, "files_map", {}).keys()) or []):
+        try:
+            lp_cand = lib_index.resolve_file_path(rel_k).resolve()
+        except Exception:
+            continue
+        if not lp_cand.is_file():
+            continue
+        cn_blob = "\n".join(
+            re.sub(r"[\s\u3000“”\"'‘’]+", "", str(it.get("cn") or ""))
+            for it in (rows_by_rel_all.get(rel_k) or [])
+            if it.get("cn")
+        )
+        if cn_blob:
+            lib_cn_blob_by_file.append((lp_cand, cn_blob))
+
+    def _is_section_divider_row(pr: ProofreadRow) -> bool:
+        cn_s = (pr.cn or "").strip()
+        if not cn_s or len(cn_s) > 85:
+            return False
+        tgt_s = (pr.target or "").strip()
+        chg_s = (pr.changes or "").strip()
+        fin_s = (pr.final or "").strip()
+        en_s = (pr.en or "").strip()
+        if tgt_s or chg_s or fin_s:
+            return False
+        # Allow empty English OR pure numeric word-count artifacts (`1`) on title divider rows
+        return (not en_s) or en_s.isdigit()
+
+    def _locate_files_by_sentence_rows(sec_rows: Sequence[ProofreadRow], seen_set: set) -> List[Path]:
+        hits_out: List[Path] = []
         dummy_tc = ET.Element(f"{W}tc")
-        for pr in rows:
+        # Probe edited rows first, plus representative unedited content rows so 0-edit chapters in a batch are also extracted to `改前/`!
+        probe_rows: List[ProofreadRow] = []
+        edited_rs = [r for r in sec_rows if pick_proofread_new_text(r)]
+        content_rs = [r for r in sec_rows if len(re.sub(r"\s+", "", r.cn or "")) >= 10]
+        for r in edited_rs:
+            probe_rows.append(r)
+        if content_rs:
+            step = max(1, len(content_rs) // 6)
+            for r in content_rs[::step][:8]:
+                if r not in probe_rows:
+                    probe_rows.append(r)
+
+        for pr in probe_rows:
             cn_s = (pr.cn or "").strip()
-            if not cn_s or len(cn_s) < 6:
-                # Could be a short section/chapter title row (e.g. '独一无二的神自己 二') when en & target are empty
-                if cn_s and not (pr.en or "").strip() and not (pr.target or "").strip():
-                    by_t = _match_library_file_by_title(cn_s, lib_index)
-                    if by_t is not None and by_t not in seen:
-                        seen.add(by_t)
-                        found.append(by_t)
+            if not cn_s:
                 continue
-            if not (pr.en or "").strip() and not (pr.target or "").strip():
-                by_t = _match_library_file_by_title(cn_s, lib_index)
-                if by_t is not None and by_t not in seen:
-                    seen.add(by_t)
-                    found.append(by_t)
+            m_row, _, _ = step1_extract_and_diff.search_library_row_5stage(
+                cur_title="",
+                tc1=dummy_tc,
+                tc2=dummy_tc,
+                inp_cn=cn_s,
+                inp_en=(pr.en or "").strip(),
+                lib_index=lib_index,
+            )
+            if m_row is not None:
+                lp = lib_index.resolve_file_path(m_row["rel_path"]).resolve()
+                if lp.is_file() and lp not in seen_set:
+                    seen_set.add(lp)
+                    hits_out.append(lp)
                 continue
-            # Only probe rows that actually carry edits (or first few rows if none edited yet)
-            if pick_proofread_new_text(pr) or len(found) == 0:
-                m_row, _, _ = step1_extract_and_diff.search_library_row_5stage(
-                    cur_title="",
-                    tc1=dummy_tc,
-                    tc2=dummy_tc,
-                    inp_cn=cn_s,
-                    inp_en=(pr.en or "").strip(),
-                    lib_index=lib_index,
-                )
-                if m_row is not None:
-                    lp = lib_index.resolve_file_path(m_row["rel_path"]).resolve()
-                    if lp.is_file() and lp not in seen:
-                        seen.add(lp)
-                        found.append(lp)
+            # Sentence-level substring fallback inside full-paragraph library Chinese blobs
+            cn_compact = re.sub(r"[\s\u3000“”\"'‘’]+", "", cn_s)
+            if len(cn_compact) >= 12:
+                probe_sub = cn_compact[:36]
+                for lp_cand, blob in lib_cn_blob_by_file:
+                    if lp_cand not in seen_set and probe_sub in blob:
+                        seen_set.add(lp_cand)
+                        hits_out.append(lp_cand)
+                        break
+        return hits_out
+
+    def _infer_library_files_from_rows(rows: Sequence[ProofreadRow]) -> List[Path]:
+        """Infer all referenced library `.docx` chapters from section-title divider rows + Chinese sentence content."""
+        found: List[Path] = []
+        seen: set = set()
+
+        # Split sheet rows into contiguous sections delimited by chapter-title divider rows
+        sections: List[Tuple[str, List[ProofreadRow]]] = []
+        cur_sec_title = ""
+        cur_sec_rows: List[ProofreadRow] = []
+        for pr in rows:
+            if _is_section_divider_row(pr):
+                if cur_sec_title or cur_sec_rows:
+                    sections.append((cur_sec_title, cur_sec_rows))
+                cur_sec_title = (pr.cn or "").strip()
+                cur_sec_rows = []
+            else:
+                cur_sec_rows.append(pr)
+        if cur_sec_title or cur_sec_rows:
+            sections.append((cur_sec_title, cur_sec_rows))
+
+        for sec_t, sec_rs in sections:
+            matched_sec: List[Path] = []
+            if sec_t:
+                t_hits = _match_library_files_by_title_or_rows(sec_t, lib_index, sample_rows=sec_rs)
+                for p_hit in t_hits:
+                    if p_hit not in seen:
+                        seen.add(p_hit)
+                        found.append(p_hit)
+                    matched_sec.append(p_hit)
+            # If title was generic (e.g. `选段36`) or didn't match, or if any edited rows inside `sec_rs` span extra chapters, probe content rows!
+            if not matched_sec or any(pick_proofread_new_text(r) for r in sec_rs):
+                for p_hit in _locate_files_by_sentence_rows(sec_rs, seen):
+                    found.append(p_hit)
+
         return found
 
     for g_idx, (ch_title, sources) in enumerate(chapter_groups):
@@ -511,17 +645,20 @@ def run_proofread_ingestion_pipeline(
                 if fin_clean:
                     merged_sheet_final_parts.append(fin_clean)
 
-        # Match library chapter by title (fallback to inferring chapters from sheet Chinese rows ONLY when
-        # the title is a default dragged file stem or placeholder, so explicit unknown titles are reported!)
-        explicit_lib_file = _match_library_file_by_title(ch_title, lib_index)
-        first_src_stem = Path(sources[0]).stem if (sources and not sources[0].startswith(("http://", "https://"))) else ""
-        allow_row_inference = (ch_title in ("", "未命名篇目")) or (first_src_stem and ch_title.strip() == first_src_stem.strip())
-        target_lib_files: List[Path] = (
-            [explicit_lib_file]
-            if explicit_lib_file is not None
-            else (_infer_library_files_from_rows(all_group_rows) if allow_row_inference else [])
-        )
-        is_single_chapter_sheet = explicit_lib_file is not None or len(target_lib_files) == 1
+        # Match library chapter by title; if `ch_title` is a multi-article batch/compilation name
+        # (e.g. `五大项卷一改点part 2`, `海报无改点神话`, `汇演脱口秀`, `五大项卷一改点part 3`), ALWAYS infer all referenced
+        # chapters from the sheet's section headers & Chinese rows!
+        explicit_hits = _match_library_files_by_title_or_rows(ch_title, lib_index, sample_rows=all_group_rows)
+        inferred_hits = _infer_library_files_from_rows(all_group_rows)
+        if explicit_hits and len(inferred_hits) <= 1:
+            target_lib_files = explicit_hits
+            is_single_chapter_sheet = len(target_lib_files) == 1
+        elif inferred_hits:
+            target_lib_files = list(dict.fromkeys([*explicit_hits, *inferred_hits]))
+            is_single_chapter_sheet = (len(explicit_hits) == 1 and len(target_lib_files) == 1)
+        else:
+            target_lib_files = explicit_hits
+            is_single_chapter_sheet = len(target_lib_files) == 1
 
         if not target_lib_files:
             unmatched_titles.append(ch_title)
@@ -536,13 +673,19 @@ def run_proofread_ingestion_pipeline(
         for lib_file in target_lib_files:
             before_copy = docx_xml_utils.safe_join_output_file(before_dir, lib_file.name)
             after_copy = docx_xml_utils.safe_join_output_file(after_dir, lib_file.name)
-            docx_xml_utils.slim_docx_file(lib_file, before_copy)
-            if log_fn:
-                log_fn(f"  [步骤 1] 已提取改前文档：{lib_file.name}")
+            if not before_copy.is_file():
+                docx_xml_utils.slim_docx_file(lib_file, before_copy)
+                if log_fn:
+                    log_fn(f"  [步骤 1] 已提取改前文档：{lib_file.name}")
+            else:
+                if log_fn:
+                    log_fn(f"  [步骤 1] 复用已提取改前文档并继续叠加改点：{lib_file.name}")
 
-            # Step 3: Exact-match replacement into `改后/` (do NOT replace if pre-edit differs; report if >1 hits)
-            root_after, _, ns_after = docx_xml_utils.load_docx_xml(before_copy)
-            cmts_after = docx_xml_utils.load_docx_comments_xml(before_copy)
+            # Step 3: Exact-match replacement into `改后/` (load existing `after_copy` if an earlier sheet in this batch already updated it!)
+            src_for_after = after_copy if after_copy.is_file() else before_copy
+            root_after, _, ns_after = docx_xml_utils.load_docx_xml(src_for_after)
+            unwrap_sdt_in_element(root_after)
+            cmts_after = docx_xml_utils.load_docx_comments_xml(src_for_after)
             trs_after = [tr for tr in root_after.findall(".//w:tbl/w:tr", NS) if len(tr.findall("w:tc", NS)) >= 3]
 
             replaced_ok = 0
@@ -579,7 +722,7 @@ def run_proofread_ingestion_pipeline(
                         "detail": f"改前句在文档中匹配并替换了 {total_occ} 处，请核对是否均需替换：{old_exact[:60]}",
                     })
 
-            save_docx_without_track_revisions_flag(before_copy, after_copy, root_after, ns_after, comments_root=cmts_after)
+            save_docx_without_track_revisions_flag(src_for_after, after_copy, root_after, ns_after, comments_root=cmts_after)
             processed_chapters += 1
             if log_fn:
                 log_fn(

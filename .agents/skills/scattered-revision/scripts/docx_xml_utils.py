@@ -6269,12 +6269,16 @@ def compute_col2_up_rv_words(
 def find_fuzzy_substring_span(haystack: str, needle: str, search_from: int = 0):
     """
     Locate needle inside haystack tolerating French/typographic differences:
-    non-breaking spaces (\xa0), multiple spaces, straight vs curly quotes/apostrophes.
+    non-breaking spaces (\xa0), multiple spaces, straight vs curly quotes/apostrophes,
+    AND canonical Unicode NFC/NFD composition differences (e.g. Devanagari/Indic Nukta
+    precomposed `\u095c` vs NFC decomposed `\u0921\u093c`, Vietnamese/European accents).
     Returns (start_char_idx, end_char_idx) in original haystack, or None.
     """
     needle = needle.strip()
-    if not needle:
+    if not needle or not haystack:
         return None
+    search_from = max(0, min(len(haystack), int(search_from or 0)))
+
     # 1. Direct match
     pos = haystack.find(needle, search_from)
     if pos != -1:
@@ -6283,61 +6287,102 @@ def find_fuzzy_substring_span(haystack: str, needle: str, search_from: int = 0):
     if pos != -1:
         return (pos, pos + len(needle))
 
-    # 2. Normalized regex match preserving exact character positions in haystack
-    has_zw = any(z in haystack for z in ("\u200b", "\u200c", "\ufeff"))
-    zw_sep = r"[\u200b\u200c\ufeff]*" if has_zw else ""
-    pattern_parts = []
-    i = 0
-    while i < len(needle):
-        ch = needle[i]
-        if ch in ("\u200b", "\u200c", "\ufeff"):
-            i += 1
-            continue
-        if ch.isspace() or ch in ("\xa0", "\u3000"):
-            while i < len(needle) and (needle[i].isspace() or needle[i] in ("\xa0", "\u3000", "\u200b", "\u200c", "\ufeff")):
+    def _compile_typographic_regex(ndl: str, target_hay: str):
+        has_zw = any(z in target_hay for z in ("\u200b", "\u200c", "\u200d", "\ufeff"))
+        zw_sep = r"[\u200b\u200c\u200d\ufeff]*" if has_zw else ""
+        pattern_parts = []
+        i = 0
+        while i < len(ndl):
+            ch = ndl[i]
+            if ch in ("\u200b", "\u200c", "\u200d", "\ufeff"):
                 i += 1
-            pattern_parts.append(r"[\s\xa0\u3000\u200b\u200c\ufeff]+")
-        elif ch in ("'", "’", "‘", "‚", "‹", "›"):
-            pattern_parts.append(r"['’‘‚‹›]")
-            i += 1
-        elif ch in ('"', "“", "”", "„", "‟", "«", "»", "「", "」", "『", "』"):
-            pattern_parts.append(r'["“”„‟«»「」『』]')
-            i += 1
-        elif ch in ("-", "–", "—", "―"):
-            pattern_parts.append(r"[-–—―]")
-            i += 1
-        elif ch in ("·", "·", ";", "；", "؛"):
-            pattern_parts.append(r"[··;；؛]")
-            i += 1
-        elif ch in ("?", "？", "؟"):
-            pattern_parts.append(r"[?？؟]")
-            i += 1
-        elif ch in (",", "，", "、", "،"):
-            pattern_parts.append(r"[,，、،]")
-            i += 1
-        elif ch in (":", "："):
-            pattern_parts.append(r"[:：]")
-            i += 1
-        elif ch in ("!", "！"):
-            pattern_parts.append(r"[!！]")
-            i += 1
-        elif ch in ("(", "（"):
-            pattern_parts.append(r"[(（]")
-            i += 1
-        elif ch in (")", "）"):
-            pattern_parts.append(r"[)）]")
-            i += 1
-        else:
-            pattern_parts.append(re.escape(ch))
-            i += 1
-    joiner = zw_sep if zw_sep else ""
-    regex = re.compile(joiner.join(pattern_parts), flags=re.UNICODE)
+                continue
+            if ch.isspace() or ch in ("\xa0", "\u3000"):
+                while i < len(ndl) and (
+                    ndl[i].isspace() or ndl[i] in ("\xa0", "\u3000", "\u200b", "\u200c", "\u200d", "\ufeff")
+                ):
+                    i += 1
+                pattern_parts.append(r"[\s\xa0\u3000\u200b\u200c\u200d\ufeff]+")
+            elif ch in ("'", "’", "‘", "‚", "‹", "›"):
+                pattern_parts.append(r"['’‘‚‹›]")
+                i += 1
+            elif ch in ('"', "“", "”", "„", "‟", "«", "»", "「", "」", "『", "』"):
+                pattern_parts.append(r'["“”„‟«»「」『』]')
+                i += 1
+            elif ch in ("-", "–", "—", "―"):
+                pattern_parts.append(r"[-–—―]")
+                i += 1
+            elif ch in ("·", "·", ";", "；", "؛"):
+                pattern_parts.append(r"[··;；؛]")
+                i += 1
+            elif ch in ("?", "？", "؟"):
+                pattern_parts.append(r"[?？؟]")
+                i += 1
+            elif ch in (",", "，", "、", "،"):
+                pattern_parts.append(r"[,，、،]")
+                i += 1
+            elif ch in (":", "："):
+                pattern_parts.append(r"[:：]")
+                i += 1
+            elif ch in ("!", "！"):
+                pattern_parts.append(r"[!！]")
+                i += 1
+            elif ch in ("(", "（"):
+                pattern_parts.append(r"[(（]")
+                i += 1
+            elif ch in (")", "）"):
+                pattern_parts.append(r"[)）]")
+                i += 1
+            elif ch in ("।", "॥", "।"):
+                pattern_parts.append(r"[।॥|]")
+                i += 1
+            else:
+                pattern_parts.append(re.escape(ch))
+                i += 1
+        if not pattern_parts:
+            return None
+        return re.compile((zw_sep if zw_sep else "").join(pattern_parts), flags=re.UNICODE)
+
+    # 2. Normalized regex match preserving exact character positions in haystack
+    regex = _compile_typographic_regex(needle, haystack)
+    if regex is None:
+        return None
     m = regex.search(haystack, search_from)
     if m:
         return (m.start(), m.end())
     m = regex.search(haystack)
     if m:
         return (m.start(), m.end())
+
+    # 3. Canonical Unicode NFD equivalence match (handles Devanagari/Indic Nukta \u095c <-> \u0921\u093c, etc.)
+    nfd_needle = unicodedata.normalize("NFD", needle)
+    nfd_chars = []
+    nfd_orig_start = []
+    nfd_orig_end = []
+    orig_to_nfd_offset = [0] * (len(haystack) + 1)
+    for orig_i, ch in enumerate(haystack):
+        orig_to_nfd_offset[orig_i] = len(nfd_chars)
+        decomp = unicodedata.normalize("NFD", ch)
+        if decomp:
+            for d_ch in decomp:
+                nfd_chars.append(d_ch)
+                nfd_orig_start.append(orig_i)
+                nfd_orig_end.append(orig_i + 1)
+    orig_to_nfd_offset[len(haystack)] = len(nfd_chars)
+    nfd_hay = "".join(nfd_chars)
+    if nfd_hay != haystack or nfd_needle != needle:
+        nfd_regex = _compile_typographic_regex(nfd_needle, nfd_hay)
+        if nfd_regex is not None and nfd_chars:
+            nfd_sf = orig_to_nfd_offset[search_from]
+            m_nfd = nfd_regex.search(nfd_hay, nfd_sf)
+            if not m_nfd:
+                m_nfd = nfd_regex.search(nfd_hay)
+            if m_nfd and m_nfd.start() < m_nfd.end():
+                orig_s = nfd_orig_start[m_nfd.start()]
+                orig_e = nfd_orig_end[m_nfd.end() - 1]
+                while orig_e < len(haystack) and unicodedata.category(haystack[orig_e]).startswith("M"):
+                    orig_e += 1
+                return (orig_s, orig_e)
     return None
 
 
@@ -7420,7 +7465,10 @@ def _char_advance_dxa(
         return (56.0 if cat == "Mc" else 114.0 * conjunct_mul) * sz_scale * bold_mul
 
     if 0x0600 <= cp <= 0x06FF or 0x0750 <= cp <= 0x077F or 0xFB50 <= cp <= 0xFDFF or 0xFE70 <= cp <= 0xFEFF:  # Arabic
-        return (60.0 if ch.isspace() else 74.0) * sz_scale * bold_mul
+        if ch.isspace():
+            return 64.0 * sz_scale
+        ar_base = 78.0 if "traditional arabic" in font_lower else 98.0
+        return ar_base * sz_scale * bold_mul
 
     if 0x0590 <= cp <= 0x05FF:  # Hebrew (FrankRuehl)
         return 104.0 * sz_scale * bold_mul
@@ -7673,6 +7721,8 @@ def _extract_cell_wrap_paragraphs(
             p_rPr = pPr.find(f"{W}rPr")
             if p_rPr is not None:
                 p_sz_el = p_rPr.find(f"{W}sz")
+                if p_sz_el is None:
+                    p_sz_el = p_rPr.find(f"{W}szCs")
                 if p_sz_el is not None:
                     try:
                         v = int(p_sz_el.attrib.get(f"{W}val", "0"))
@@ -7705,6 +7755,8 @@ def _extract_cell_wrap_paragraphs(
                 r_font = p_font
                 if rPr is not None:
                     sz_el = rPr.find(f"{W}sz")
+                    if sz_el is None:
+                        sz_el = rPr.find(f"{W}szCs")
                     if sz_el is not None:
                         try:
                             sv = int(sz_el.attrib.get(f"{W}val", "0"))
@@ -7713,7 +7765,10 @@ def _extract_cell_wrap_paragraphs(
                         except ValueError:
                             pass
                     b_el = rPr.find(f"{W}b")
+                    bcs_el = rPr.find(f"{W}bCs")
                     if b_el is not None and b_el.attrib.get(f"{W}val", "true").lower() not in ("0", "false", "off"):
+                        r_bold = True
+                    elif b_el is None and bcs_el is not None and bcs_el.attrib.get(f"{W}val", "true").lower() not in ("0", "false", "off"):
                         r_bold = True
                     rf_el = rPr.find(f"{W}rFonts")
                     if rf_el is not None:

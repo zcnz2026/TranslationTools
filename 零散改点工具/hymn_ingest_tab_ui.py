@@ -18,6 +18,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 import lang_registry
 import win_dnd
 from hymn_base_ingester import (
+    HymnColumnMappingConfig,
     HymnSummaryEntry,
     parse_hymn_summary_inputs,
     run_hymn_base_ingestion_pipeline,
@@ -62,6 +63,71 @@ def _make_drop_banner(parent: tk.Misc, text: str, on_click: Callable[[], None]) 
     return zone
 
 
+class HymnColumnMappingDialog(tk.Toplevel):
+    """Modal dialog allowing users to customize Hymn revision table header aliases (supports Row 1 / Row 2 headers)."""
+
+    def __init__(self, parent: tk.Misc, col_cfg: HymnColumnMappingConfig, on_save: Callable[[], None]):
+        super().__init__(parent)
+        self.col_cfg = col_cfg
+        self.on_save = on_save
+        self.title("自定义诗歌改底稿表格列名识别规则（自动支持第 1 行 / 第 2 行表头）")
+        self.resizable(True, True)
+        self.transient(parent)
+
+        frm = ttk.Frame(self, padding=16)
+        frm.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(
+            frm,
+            text="每列可填多个表头别名（用逗号分隔，支持中文/英文/任意语种表头，自动兼容表头在第 1 行或第 2 行）：",
+            foreground="#475569",
+        ).pack(anchor=tk.W, fill=tk.X, pady=(0, 10))
+
+        grid = ttk.Frame(frm)
+        grid.pack(fill=tk.X, expand=True)
+        grid.columnconfigure(1, weight=1)
+
+        fields = [
+            ("cn", "中文原文列："),
+            ("en_before", "英文改前列（或英文参考列）："),
+            ("en_after", "英文改后列（选填）："),
+            ("foreign_before", "外文改前列（目标语改前）："),
+            ("foreign_after", "外文改后列（定稿/改动列）："),
+        ]
+        self.vars: Dict[str, tk.StringVar] = {}
+        for r_i, (k, lbl) in enumerate(fields):
+            ttk.Label(grid, text=lbl).grid(row=r_i, column=0, sticky=tk.W, pady=4)
+            v = tk.StringVar(value=getattr(col_cfg, k, ""))
+            self.vars[k] = v
+            ttk.Entry(grid, textvariable=v).grid(row=r_i, column=1, sticky=tk.EW, padx=(6, 0), pady=4)
+
+        btns = ttk.Frame(frm)
+        btns.pack(fill=tk.X, pady=(14, 0))
+        ttk.Button(btns, text="恢复默认", command=self._reset_defaults).pack(side=tk.LEFT)
+        ttk.Button(btns, text="取消", width=10, command=self.destroy).pack(side=tk.RIGHT, padx=(6, 0))
+        ttk.Button(btns, text="保存列名设置", width=14, command=self._save).pack(side=tk.RIGHT)
+
+        self.update_idletasks()
+        w, h = 650, 320
+        px = max(20, parent.winfo_rootx() + (parent.winfo_width() - w) // 2)
+        py = max(20, parent.winfo_rooty() + (parent.winfo_height() - h) // 2)
+        self.geometry(f"{w}x{h}+{px}+{py}")
+        self.lift()
+        self.grab_set()
+        self.focus_force()
+
+    def _reset_defaults(self) -> None:
+        d = HymnColumnMappingConfig()
+        for k, v in self.vars.items():
+            v.set(getattr(d, k))
+
+    def _save(self) -> None:
+        for k, v in self.vars.items():
+            setattr(self.col_cfg, k, v.get().strip())
+        if callable(self.on_save):
+            self.on_save()
+        self.destroy()
+
+
 class HymnBaseIngestTabPanel:
     """
     Self-contained Scenario 8 controller & UI panel mounted inside `app_gui.ScatteredRevisionApp`
@@ -80,6 +146,7 @@ class HymnBaseIngestTabPanel:
         cfg = getattr(app, "settings", {}) or {}
         enc_oauth = str(cfg.get("ing_google_oauth_dpapi") or cfg.get("hymn_ing_google_oauth_dpapi") or "")
         self.oauth = GoogleOAuthManager.from_dpapi_token(enc_oauth)
+        self.col_cfg = HymnColumnMappingConfig.from_dict(cfg.get("hymn_col_mapping"))
 
         # Task paths start empty on fresh launch
         self.lib_dir_var = tk.StringVar(value="")
@@ -146,6 +213,7 @@ class HymnBaseIngestTabPanel:
             "hymn_ing_lang": self.lang_var.get().strip() or lang_registry.AUTO_COMBO_LABEL,
             "hymn_ing_google_oauth_dpapi": enc_oauth,
             "ing_google_oauth_dpapi": enc_oauth,
+            "hymn_col_mapping": self.col_cfg.to_dict(),
         }
 
     def _save_app_settings(self) -> None:
@@ -180,7 +248,10 @@ class HymnBaseIngestTabPanel:
         util_bar.pack(fill=tk.X, pady=(0, 6))
         ttk.Label(util_bar, textvariable=self.oauth_status_var, foreground="#1d4ed8").pack(side=tk.LEFT)
         ttk.Button(util_bar, text="🔑 Google OAuth 授权", command=self._open_oauth_dialog).pack(
-            side=tk.LEFT, padx=(10, 12)
+            side=tk.LEFT, padx=(10, 6)
+        )
+        ttk.Button(util_bar, text="⚙️ 自定义列名", command=self._open_col_mapping_dialog).pack(
+            side=tk.LEFT, padx=(0, 12)
         )
         ttk.Label(util_bar, text="目标语种：").pack(side=tk.LEFT)
         self.lang_combo = ttk.Combobox(
@@ -433,6 +504,16 @@ class HymnBaseIngestTabPanel:
         for item_id in self.preview_tree.get_children():
             self.preview_tree.delete(item_id)
 
+    def _open_col_mapping_dialog(self) -> None:
+        HymnColumnMappingDialog(
+            self.parent.winfo_toplevel(),
+            self.col_cfg,
+            on_save=lambda: (
+                self._save_app_settings(),
+                self._append_log("⚙️ 已保存诗歌改底稿自定义列名识别规则（自动支持第 1 行 / 第 2 行表头）。"),
+            ),
+        )
+
     def _open_oauth_dialog(self) -> None:
         def _after() -> None:
             self._refresh_oauth_label()
@@ -547,6 +628,7 @@ class HymnBaseIngestTabPanel:
                     library_dir=lib_d,
                     output_dir=out_d,
                     oauth=self.oauth,
+                    col_config=self.col_cfg,
                     lang_code=lang_code,
                     log_fn=self._append_log,
                     progress_fn=self._set_progress,

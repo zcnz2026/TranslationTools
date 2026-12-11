@@ -513,6 +513,9 @@ def main():
                     if s.get("force_rv_missing_target"):
                         actions.append("cyan")
                         continue
+                    if not s.get("has_edit"):
+                        actions.append("none")
+                        continue
                     act = decisions.get(s["sent_id"], s["suggested_action"])
                     if s.get("has_edit"):
                         s_ratio = float(s.get("change_ratio", 0.0))
@@ -542,15 +545,22 @@ def main():
                     actions.append(act)
 
                 # Promote contiguous dense multi-sentence runs (Rule 3) & whole-paragraph rewrites (Rule 4)
+                # Strictly preserve 'none' on unedited sentences so unedited text inside a shaded block is never marked cyan!
                 if use_hl:
                     if bilingual_2col:
                         actions = promote_dense_cn_sentence_runs_to_cyan(sents, actions)
                         if should_promote_cn_region_to_cyan(sents, actions):
-                            actions = ["cyan"] * len(sents)
+                            actions = [
+                                "cyan" if (s.get("has_edit") or s.get("force_rv_missing_target")) else "none"
+                                for s in sents
+                            ]
                     else:
                         actions = promote_dense_sentence_runs_to_cyan(sents, actions)
                         if should_promote_region_to_cyan(sents, actions, max_gap_words=max_gap_words):
-                            actions = ["cyan"] * len(sents)
+                            actions = [
+                                "cyan" if (s.get("has_edit") or s.get("force_rv_missing_target")) else "none"
+                                for s in sents
+                            ]
 
                 idx_s = 0
                 while idx_s < len(sents):

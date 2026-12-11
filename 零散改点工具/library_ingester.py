@@ -72,11 +72,33 @@ _NO_CHANGE_COMMENT_RE = re.compile(
     r"(不需要改|无需修改|不用改|不用修改|保持原样|原文已准确|无须修改|no\s*change|no\s*need\s*to\s*change|keep\s*original|already\s*accurate)",
     re.IGNORECASE,
 )
-_SENT_SPLIT_RE = re.compile(r"(?<=[.!?。？！；;])\s+")
+_SENT_SPLIT_RE = re.compile(r"(?<=[.!?。？！；;।॥။۔؟])\s+")
 _PUNCT_SPACE_RE = re.compile(r"[ \t]+([,;:!?，。；：！？]|\.(?!\.))")
+_PUNCT_SPACE_NO_COLON_RE = re.compile(r"[ \t]+([,;!?，。；！？]|\.(?!\.))")
+_DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
 _DOUBLE_SPACE_RE = re.compile(r"[ \t]{2,}")
 _TOKEN_RE = re.compile(r"\S+|\s+")
 _CN_CHAR_OR_WORD_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]|[A-Za-z0-9]+|\s+|[^\w\s]")
+
+
+def has_devanagari_chars(text: str) -> bool:
+    """Return True if `text` contains Devanagari script (`U+0900..U+097F`, e.g. Hindi/Nepali/Marathi)."""
+    return bool(text and _DEVANAGARI_RE.search(str(text)))
+
+
+def _clean_punct_spaces_lang_aware(text: str) -> str:
+    """
+    Remove stray horizontal spaces before punctuation, EXCEPT for Devanagari (Hindi) colons (` : `),
+    where standard Hindi typography requires a single space before non-digit colons (`है : इसकी` vs `8:32`).
+    """
+    if not text:
+        return ""
+    if has_devanagari_chars(text):
+        s = _PUNCT_SPACE_NO_COLON_RE.sub(r"\1", text)
+        # Collapse multiple spaces before `:` to a single space, leaving ` :` intact!
+        s = re.sub(r"[ \t]{2,}:", " :", s)
+        return s
+    return _PUNCT_SPACE_RE.sub(r"\1", text)
 
 
 def _needs_xml_space_preserve(text: Optional[str]) -> bool:
@@ -113,23 +135,78 @@ def is_thai_target(lang_code: str = "", *names_or_texts: str) -> bool:
 # Low-level XML helpers (reject revisions, unwrap SDT, comments, surgical diff)
 # ---------------------------------------------------------------------------
 
-def unwrap_sdt_in_element(el: ET.Element) -> None:
-    """Recursively unwrap `<w:sdt>` content controls, keeping their `<w:sdtContent>` children."""
-    idx = 0
-    while idx < len(el):
-        ch = el[idx]
-        loc = ch.tag.split("}")[-1]
-        if loc == "sdt":
-            sdt_content = ch.find("w:sdtContent", NS)
-            el.remove(ch)
-            if sdt_content is not None:
-                children = list(sdt_content)
-                for offset, sub in enumerate(children):
-                    el.insert(idx + offset, sub)
-                continue
+_BLOCK_LEVEL_CONTAINER_LOCALS = {"body", "tc", "txbxContent", "comment", "ftr", "hdr", "footnote", "endnote"}
+_INLINE_RUN_LOCALS = {
+    "r", "ins", "del", "hyperlink", "fldSimple", "smartTag",
+    "commentRangeStart", "commentRangeEnd", "bookmarkStart", "bookmarkEnd", "proofErr",
+}
+
+
+def unwrap_sdt_in_element(el: Optional[ET.Element]) -> int:
+    """
+    Schema-safely unwrap all `<w:sdt>` content controls inside `el` (innermost-first):
+      - Inside `<w:p>`: hoists inner `<w:p>` children directly so `<w:p>` never nests inside `<w:p>`.
+      - Inside `<w:tc>` / `<w:body>`: wraps orphan inline runs (`<w:r>`, `<w:commentRangeStart>`, etc.)
+        in `<w:p>` so Word never reports "无法读取的内容" (corrupt block-level run).
+    """
+    if el is None:
+        return 0
+    unwrapped = 0
+    while True:
+        parent_map = {child: parent for parent in el.iter() for child in parent}
+        target_pair: Optional[Tuple[ET.Element, ET.Element]] = None
+        for cand in el.iter():
+            if cand is not el and cand.tag.split("}")[-1] == "sdt":
+                has_nested = any(sub is not cand and sub.tag.split("}")[-1] == "sdt" for sub in cand.iter())
+                if not has_nested:
+                    par = parent_map.get(cand)
+                    if par is not None:
+                        target_pair = (par, cand)
+                        break
+        if target_pair is None:
+            break
+        parent, sdt = target_pair
+        p_loc = parent.tag.split("}")[-1]
+        idx = list(parent).index(sdt)
+        sdt_content = sdt.find("w:sdtContent", NS)
+        raw_children = list(sdt_content) if sdt_content is not None else []
+        replacement: List[ET.Element] = []
+        if p_loc == "p":
+            for ch in raw_children:
+                c_loc = ch.tag.split("}")[-1]
+                if c_loc == "p":
+                    for sub in list(ch):
+                        if sub.tag.split("}")[-1] != "pPr":
+                            replacement.append(sub)
+                elif c_loc != "tbl":
+                    replacement.append(ch)
+        elif p_loc in _BLOCK_LEVEL_CONTAINER_LOCALS:
+            inline_buf: List[ET.Element] = []
+            for ch in raw_children:
+                c_loc = ch.tag.split("}")[-1]
+                if c_loc in _INLINE_RUN_LOCALS:
+                    inline_buf.append(ch)
+                else:
+                    if inline_buf:
+                        wrap_p = ET.Element(f"{W}p")
+                        for it in inline_buf:
+                            wrap_p.append(it)
+                        replacement.append(wrap_p)
+                        inline_buf = []
+                    replacement.append(ch)
+            if inline_buf:
+                wrap_p = ET.Element(f"{W}p")
+                for it in inline_buf:
+                    wrap_p.append(it)
+                replacement.append(wrap_p)
         else:
-            unwrap_sdt_in_element(ch)
-            idx += 1
+            replacement = raw_children
+
+        parent.remove(sdt)
+        for offset, new_ch in enumerate(replacement):
+            parent.insert(idx + offset, new_ch)
+        unwrapped += 1
+    return unwrapped
 
 
 def reject_all_revisions_in_cell(tc: ET.Element) -> None:
@@ -271,7 +348,7 @@ def _norm_compare_flat_ws(s: str, preserve_double_spaces: bool = False) -> str:
         flat = re.sub(r"[ \t]*[\r\n]+[ \t]*", "  ", raw).strip(" \t\r\n")
         return flat
     s_clean = re.sub(r"\s+", " ", raw).strip()
-    s_clean = _PUNCT_SPACE_RE.sub(r"\1", s_clean)
+    s_clean = _clean_punct_spaces_lang_aware(s_clean)
     return s_clean
 
 
@@ -1132,6 +1209,7 @@ def _collect_docx_files(path_str: Union[str, Path]) -> List[Path]:
 def _extract_doc_cn_signature(docx_path: Path) -> set:
     try:
         root, _, _ = docx_xml_utils.load_docx_xml(docx_path)
+        unwrap_sdt_in_element(root)
         sig = set()
         for tr in root.findall(".//w:tbl/w:tr", NS):
             tcs = tr.findall("w:tc", NS)
@@ -1159,37 +1237,45 @@ def pair_sent_and_returned_files(
     if not ret_files:
         raise FileNotFoundError(f"未在回稿路径中找到 .docx 文档：{returned_path}")
 
-    if len(sent_files) == 1 and len(ret_files) == 1:
-        return [(sent_files[0], ret_files[0])], [], []
-
     sent_sigs = {f: _extract_doc_cn_signature(f) for f in sent_files}
     ret_sigs = {f: _extract_doc_cn_signature(f) for f in ret_files}
 
+    if len(sent_files) == 1 and len(ret_files) == 1:
+        s0, r0 = sent_files[0], ret_files[0]
+        ss0, rs0 = sent_sigs[s0], ret_sigs[r0]
+        if ss0 and rs0 and len(ss0 & rs0) == 0:
+            return [], [s0], [r0]
+        return [(s0, r0)], [], []
+
     def _clean_name_for_pair(name: str) -> str:
         s = re.sub(r"^\d+\s+", "", name)
-        s = re.sub(r"(?:[-_\s]*(?:净稿|修订稿|回稿|定稿|副本|\(\d+\)|\（\d+\）))+$", "", s)
-        return re.sub(r"[\s_\-]+", "", s).lower()
+        s = re.sub(r"(?:[-_\s]*(?:净稿|修订稿|回稿|定稿|发稿|送翻稿|副本|\(\d+\)|\（\d+\）))+$", "", s)
+        cleaned = re.sub(r"[\s_\-]+", "", s).lower()
+        return cleaned if cleaned else re.sub(r"[\s_\-]+", "", name).lower()
 
-    scored: List[Tuple[float, Path, Path]] = []
+    scored: List[Tuple[float, float, Path, Path]] = []
     for sf in sent_files:
         sn = _clean_name_for_pair(sf.stem)
         ss = sent_sigs[sf]
         for rf in ret_files:
             rn = _clean_name_for_pair(rf.stem)
             rs = ret_sigs[rf]
-            name_sim = difflib.SequenceMatcher(None, sn, rn).ratio()
+            name_sim = difflib.SequenceMatcher(None, sn, rn).ratio() if (sn and rn) else 0.0
             overlap = (len(ss & rs) / max(1, min(len(ss), len(rs)))) if (ss and rs) else 0.0
-            total = overlap * 0.70 + name_sim * 0.30
-            scored.append((total, sf, rf))
+            # Never pair two documents that both have Chinese paragraph signatures yet 0% Chinese overlap!
+            if ss and rs and overlap == 0.0:
+                continue
+            total = overlap * 0.75 + name_sim * 0.25
+            scored.append((total, overlap, sf, rf))
 
-    scored.sort(key=lambda x: x[0], reverse=True)
+    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
     used_s = set()
     used_r = set()
     pairs: List[Tuple[Path, Path]] = []
-    for score, sf, rf in scored:
+    for score, overlap, sf, rf in scored:
         if sf in used_s or rf in used_r:
             continue
-        if score >= 0.35:
+        if score >= 0.35 or overlap >= 0.30:
             pairs.append((sf, rf))
             used_s.add(sf)
             used_r.add(rf)
@@ -1278,11 +1364,20 @@ def _detect_col3_anomalies(
                     f"【疑似改错位置】英文改点位于段落约 {int(en_center * 100)}% 处，但外文改动出现在约 {int(f_center * 100)}% 处，请核对是否误改到了其他类似短语。"
                 )
 
-    # 5. Cyan RV boundary check
-    if is_cyan:
+    # 5. Cyan RV boundary & full-paragraph English-vs-Foreign sentence count check
+    en_new_sents = [x["text"] for x in split_sentences_with_spans(ret_col2_clean.strip(), is_thai=False)]
+    en_old_sents = [x["text"] for x in split_sentences_with_spans(sent_col2_rej.strip(), is_thai=False)]
+    old_diff = len(old_sents) - len(en_old_sents)
+    new_diff = len(new_sents) - len(en_new_sents)
+    if len(en_new_sents) >= 2 and abs(new_diff) >= 2 and abs(new_diff - old_diff) >= 2:
+        issues.append(
+            f"【整段英外句数不一致】改后第 2 列英文共 {len(en_new_sents)} 句，第 3 列外文共 {len(new_sents)} 句"
+            f"（改前英 {len(en_old_sents)} 句 / 外 {len(old_sents)} 句），句数偏差明显，请核对有无漏译整句或旧译句漏删。"
+        )
+    elif is_cyan:
         if f_new_len < f_old_len * 0.45 and en_ratio > 0.75:
             issues.append("【青色重翻衔接异常】青色重翻片段改后外文篇幅明显过短，请重点核对前后文衔接句是否遗漏。")
-        elif abs(len(old_sents) - len(new_sents)) >= 3 and abs(len(_SENT_SPLIT_RE.split(sent_col2_rej)) - len(_SENT_SPLIT_RE.split(ret_col2_clean))) <= 1:
+        elif abs(len(old_sents) - len(new_sents)) >= 3 and abs(len(en_old_sents) - len(en_new_sents)) <= 1:
             issues.append("【青色重翻句数差异】青色重翻外文句数变化较大，请核对前后文衔接处是否与中英一致。")
 
     return issues
@@ -1304,7 +1399,7 @@ NEIGHBOR_REPORT_WIDTHS = [2400, 850, 950, 3370, 3500, 3500]
 
 _ABBREV_WORDS = {"vol", "mr", "mrs", "ms", "dr", "st", "vs", "etc", "no", "fig", "chap", "ch", "pt", "p", "pp"}
 _CLOSING_CHARS_SET = set('”"’\'」』）)》】»“„›]')
-_SENT_FINAL_PUNCT_SET = set(".?!。？！…။।។")
+_SENT_FINAL_PUNCT_SET = set(".?!。？！…။।॥។۔؟።")
 _INCOMPLETE_TRAIL_PUNCT_SET = set("—–-,;:，；：、")
 _CJK_SCRIPT_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff]")
 _HANGUL_SCRIPT_RE = re.compile(r"[\uac00-\ud7af]")
@@ -1360,7 +1455,7 @@ def split_sentences_with_spans(text: str, is_thai: bool = False) -> List[dict]:
                     continue
             while j < n and s[j] in _CLOSING_CHARS_SET:
                 j += 1
-            is_cjk_stop = ch in "。？！…။।។"
+            is_cjk_stop = ch in "。？！…။।॥។۔؟።"
             if is_cjk_stop or j >= n or s[j].isspace():
                 while j < n and s[j] in " \t":
                     j += 1
@@ -1967,8 +2062,12 @@ def check_row_neighbor_consistency(
                 ratio = f_l / en_l
                 has_en_semi = any(sep in eb["prev_sent"] for sep in (";", "；", "—"))
                 has_f_semi = any(sep in rb["prev_sent"] for sep in (";", "；", "—"))
-                gap_dropped = (1 <= prev_rf_gap < prev_en_gap <= 5) and not has_f_semi
-                if (ratio >= 3.0 and not has_f_semi) or (ratio <= 0.30 and not has_en_semi) or (gap_dropped and ratio >= 2.15):
+                has_f_multi_clause = rb["prev_sent"].count(",") + rb["prev_sent"].count("，") >= 2
+                sent_cnt_balanced = abs(len(en_sents) - len(r_f_sents)) <= 1 or (has_f_multi_clause and len(r_f_sents) < len(en_sents))
+                gap_dropped = (1 <= prev_rf_gap < prev_en_gap <= 5) and not has_f_semi and not has_f_multi_clause
+                if ((ratio >= 3.0 and not has_f_semi and not (has_f_multi_clause and sent_cnt_balanced))
+                    or (ratio <= 0.30 and not has_en_semi)
+                    or (gap_dropped and ratio >= 2.15)):
                     _record(
                         kind,
                         "疑似改点前邻句错位或漏句（篇幅比异常）",
@@ -1996,8 +2095,12 @@ def check_row_neighbor_consistency(
                 ratio = f_l / en_l
                 has_en_semi = any(sep in eb["next_sent"] for sep in (";", "；", "—"))
                 has_f_semi = any(sep in rb["next_sent"] for sep in (";", "；", "—"))
-                gap_dropped = (1 <= next_rf_gap < next_en_gap <= 5) and not has_f_semi
-                if (ratio >= 3.0 and not has_f_semi) or (ratio <= 0.30 and not has_en_semi) or (gap_dropped and ratio >= 2.15):
+                has_f_multi_clause = rb["next_sent"].count(",") + rb["next_sent"].count("，") >= 2
+                sent_cnt_balanced = abs(len(en_sents) - len(r_f_sents)) <= 1 or (has_f_multi_clause and len(r_f_sents) < len(en_sents))
+                gap_dropped = (1 <= next_rf_gap < next_en_gap <= 5) and not has_f_semi and not has_f_multi_clause
+                if ((ratio >= 3.0 and not has_f_semi and not (has_f_multi_clause and sent_cnt_balanced))
+                    or (ratio <= 0.30 and not has_en_semi)
+                    or (gap_dropped and ratio >= 2.15)):
                     _record(
                         kind,
                         "疑似改点后邻句错位或漏句（篇幅比异常）",
@@ -2124,7 +2227,7 @@ def clean_cell_text_artifacts(text: str, preserve_double_spaces: bool = False) -
         s = ln.replace("\u00A0", " ")
         if not keep_dbl:
             s = _DOUBLE_SPACE_RE.sub(" ", s)
-            s = _PUNCT_SPACE_RE.sub(r"\1", s)
+            s = _clean_punct_spaces_lang_aware(s)
         s = s.strip(" \t")
         if s:
             out.append(s)
@@ -2184,7 +2287,7 @@ PROOFREAD_5COL_HEADERS = [
 PROOFREAD_5COL_WIDTHS = [1550, 2020, 2000, 2200, 2260, 2270, 2270]
 
 _CLOSING_WRAPPERS = '”"’\'」』）)》】»“„›'
-_SENT_END_CHARS = set(".?!。？！…။।។")
+_SENT_END_CHARS = set(".?!。？！…။।॥។۔؟።")
 _CLAUSE_END_CHARS = set(",;:，；：、—–-၊")
 _FIRST_ALPHA_RE = re.compile(r'^[“"‘\'(\[（【«„\s]*([A-Za-zÀ-ÖØ-öø-ÿА-Яа-яЁё])')
 
@@ -2891,6 +2994,7 @@ def run_library_ingestion_pipeline(
     def _get_lib_rows(lib_file: Path) -> List[ET.Element]:
         if lib_file not in lib_doc_cache:
             lr, _, _ = docx_xml_utils.load_docx_xml(lib_file)
+            unwrap_sdt_in_element(lr)
             lib_doc_cache[lib_file] = (lr, lr.findall(".//w:tbl/w:tr", NS))
         return lib_doc_cache[lib_file][1]
 
@@ -2913,20 +3017,25 @@ def run_library_ingestion_pipeline(
 
         s_root, _, s_ns = docx_xml_utils.load_docx_xml(sf)
         r_root, _, r_ns = docx_xml_utils.load_docx_xml(rf)
+        unwrap_sdt_in_element(s_root)
+        unwrap_sdt_in_element(r_root)
         r_comments_map = docx_xml_utils.load_docx_comments_map(rf)
 
         s_titled_rows = _extract_rows_with_titles(s_root)
         r_rows = [tr for tr in r_root.findall(".//w:tbl/w:tr", NS) if len(tr.findall("w:tc", NS)) >= 2]
 
-        # Build lookup of returned rows by Col 1 Chinese key (with sequential fallback)
-        r_by_cn: Dict[str, List[ET.Element]] = {}
-        for r_tr in r_rows:
+        # Build lookup of returned rows by Col 1 Chinese key + indexed list for verified fuzzy fallback
+        r_by_cn: Dict[str, List[Tuple[int, ET.Element]]] = {}
+        r_cn_keys: List[str] = []
+        for r_idx_el, r_tr in enumerate(r_rows):
             r_tcs = r_tr.findall("w:tc", NS)
             r_c1 = copy.deepcopy(r_tcs[0])
             accept_all_revisions_in_cell_safe(r_c1)
             k = _norm_cn_key(docx_xml_utils.get_cell_plain_text(r_c1))
+            r_cn_keys.append(k)
             if k:
-                r_by_cn.setdefault(k, []).append(r_tr)
+                r_by_cn.setdefault(k, []).append((r_idx_el, r_tr))
+        used_r_indices: set = set()
 
         # Prepare Step 1B annotated diff document (cloned from `发稿`, with Col 1 revisions rejected cleanly)
         qa_root = copy.deepcopy(s_root)
@@ -2963,14 +3072,60 @@ def run_library_ingestion_pipeline(
                 continue
 
             r_tr = None
-            if cn_acc_key and cn_acc_key in r_by_cn and r_by_cn[cn_acc_key]:
-                r_tr = r_by_cn[cn_acc_key].pop(0)
-            elif cn_key in r_by_cn and r_by_cn[cn_key]:
-                r_tr = r_by_cn[cn_key].pop(0)
-            elif r_i < len(r_rows):
-                r_tr = r_rows[r_i]
+            matched_r_idx = -1
+
+            def _pop_unused_from_bucket(k_lookup: str) -> Optional[Tuple[int, ET.Element]]:
+                bucket = r_by_cn.get(k_lookup)
+                if not bucket:
+                    return None
+                while bucket:
+                    cand_ri, cand_tr = bucket.pop(0)
+                    if cand_ri not in used_r_indices:
+                        return cand_ri, cand_tr
+                return None
+
+            hit_exact = _pop_unused_from_bucket(cn_acc_key) if cn_acc_key else None
+            if hit_exact is None and cn_key:
+                hit_exact = _pop_unused_from_bucket(cn_key)
+            if hit_exact is not None:
+                matched_r_idx, r_tr = hit_exact
+            else:
+                # Verified fuzzy Chinese match ONLY (NEVER blind positional overwrite across unrelated articles!)
+                probe_k = cn_acc_key or cn_key
+                best_ri = -1
+                best_sim = 0.0
+                for cand_ri, cand_k in enumerate(r_cn_keys):
+                    if cand_ri in used_r_indices or not cand_k:
+                        continue
+                    if len(probe_k) >= 10 and len(cand_k) >= 10 and (probe_k in cand_k or cand_k in probe_k):
+                        sim = 0.90 + (0.05 if cand_ri == r_i else 0.0)
+                    else:
+                        sim = difflib.SequenceMatcher(None, probe_k, cand_k, autojunk=False).ratio()
+                        if cand_ri == r_i:
+                            sim += 0.03
+                    if sim > best_sim:
+                        best_sim = sim
+                        best_ri = cand_ri
+                min_req_sim = 0.58 if len(probe_k) >= 8 else 0.75
+                if best_ri >= 0 and best_sim >= min_req_sim:
+                    matched_r_idx = best_ri
+                    r_tr = r_rows[best_ri]
+
             if r_tr is None:
+                step1b_anomalies.append({
+                    "file": rf.name,
+                    "chapter": row_title_hint or sf.stem,
+                    "row_idx": r_i + 1,
+                    "cn_preview": cn_text[:45],
+                    "issues": "【回稿缺失对应段落】发稿中的该段落未在回稿中找到匹配的中文行，已自动跳过回写以防窜段覆盖总库。",
+                })
+                if log_fn:
+                    log_fn(
+                        f"⚠️ [防窜段保护] {sf.name} 第 {r_i + 1} 行（「{cn_text[:30]}」）在回稿 {rf.name} 中无对应段落，已跳过绝不覆盖总库！"
+                    )
                 continue
+            if matched_r_idx >= 0:
+                used_r_indices.add(matched_r_idx)
             r_tcs = r_tr.findall("w:tc", NS)
             is_2col_row = len(s_tcs) == 2 or len(r_tcs) == 2
 
@@ -3637,6 +3792,7 @@ def run_library_ingestion_pipeline(
         # 2. Load from `before_copy` to produce `改后/` (exact original filename & date!)
         after_copy = docx_xml_utils.safe_join_output_file(after_dir, lib_file.name)
         root_after, _, ns_after = docx_xml_utils.load_docx_xml(before_copy)
+        unwrap_sdt_in_element(root_after)
         cmts_after = docx_xml_utils.load_docx_comments_xml(before_copy)
         trs_after = root_after.findall(".//w:tbl/w:tr", NS)
 

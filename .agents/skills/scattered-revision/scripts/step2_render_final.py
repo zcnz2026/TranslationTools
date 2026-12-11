@@ -670,6 +670,7 @@ def main():
     parser.add_argument("--keep-first-title-row", action="store_true", help="Full-article mode: preserve Row 0 chapter title row in changed tables")
     parser.add_argument("--no-highlight-colors", action="store_true", help="Skip Col 1/Col 3 highlights and top instruction lines")
     parser.add_argument("--no-col1-highlights", action="store_true", help="Skip Col 1 Chinese yellow/cyan highlights (highlight Col 2 & Col 3 only)")
+    parser.add_argument("--preserve-col1-marks", action="store_true", help="Preserve existing Col 1 highlights and shadings without stripping")
     parser.add_argument("--no-balance-columns", action="store_true", help="Disable automatic adaptive 3-column width balancing")
     parser.add_argument("--no-header-lines", action="store_true", help="Disable automatic top Blue/Yellow highlight instruction lines")
     parser.add_argument("--exclude-blue-font", action="store_true", help="Exclude Col 2 blue-font words & attached punctuation from word counts")
@@ -701,7 +702,8 @@ def main():
             is_2col_tr = len(tcs) == 2
             if tcs and not is_2col_tr:
                 accept_all_revisions_in_cell(tcs[0])
-                strip_all_highlights_in_cell(tcs[0])
+                if not args.preserve_col1_marks and not args.no_col1_highlights:
+                    strip_all_highlights_in_cell(tcs[0])
                 if len(tcs) >= 2:
                     enforce_col2_western_fonts_in_cell(tcs[1], styles_root=draft_styles)
             if not use_hl:
