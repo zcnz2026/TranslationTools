@@ -51,7 +51,7 @@ import docx_xml_utils  # noqa: E402
 from library_index import normalize_cn, normalize_cn_loose, split_cn_sentences, t2s  # noqa: E402
 import pipeline as _pipeline_mod  # noqa: E402
 import quote_checker as _quote_mod  # noqa: E402
-from security_utils import parse_api_keys  # noqa: E402
+from security_utils import create_ephemeral_workdir, parse_api_keys  # noqa: E402
 import sheets_reader as _sheets_mod  # noqa: E402
 import word_counter as _word_counter_mod  # noqa: E402
 
@@ -61,6 +61,9 @@ XML_SPACE = docx_xml_utils.XML_SPACE
 
 MOVIE_SHD_HEX = "DDEBF7"
 MOVIE_SHD_MARK = f"shd:{MOVIE_SHD_HEX}"
+MAX_XLSX_ROW_INDEX = 200_000
+MAX_XLSX_SPARSE_ROW_GAP = 50_000
+MAX_XLSX_COL_INDEX = 1024
 
 _WS_RE = re.compile(r"[\s\u3000\u200b\u200c\ufeff]+")
 _CELL_REF_COL_RE = re.compile(r"^([A-Za-z]+)")
@@ -395,7 +398,7 @@ def resolve_movie_source(
         except Exception:
             token = ""
 
-    tmp_dir = tempfile.mkdtemp(prefix="movie_gdoc_")
+    tmp_dir = str(create_ephemeral_workdir("movie_gdoc"))
     try:
         m_sheet = _GSHEET_URL_ID_RE.search(url)
         m_doc = _GDOC_URL_ID_RE.search(url)
@@ -745,6 +748,8 @@ def read_xlsx_workbook(
                     r_num = int(row_el.attrib.get("r", "0") or 0)
                 except ValueError:
                     r_num = 0
+                if r_num > MAX_XLSX_ROW_INDEX or (r_num > last_row_num + 1 and (r_num - last_row_num - 1) > MAX_XLSX_SPARSE_ROW_GAP):
+                    raise ValueError(f"Excel 工作表行号稀疏跨度超过安全上限 (r={r_num})")
                 if r_num > last_row_num + 1:
                     for _ in range(r_num - last_row_num - 1):
                         rows_parsed.append([])
@@ -762,6 +767,8 @@ def read_xlsx_workbook(
                     ref = c_el.attrib.get("r", "")
                     m_col = _CELL_REF_COL_RE.match(ref)
                     col_idx = _col_letters_to_index(m_col.group(1)) if m_col else auto_col
+                    if col_idx > MAX_XLSX_COL_INDEX:
+                        raise ValueError(f"Excel 单元格列坐标超过安全上限 ({ref!r})")
                     auto_col = col_idx + 1
                     ctype = c_el.attrib.get("t", "")
                     try:

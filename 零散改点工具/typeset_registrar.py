@@ -758,8 +758,19 @@ def classify_unknown_headings_with_ai(
     for p in docx_paths[:2]:
         try:
             with zipfile.ZipFile(p, "r") as zf:
+                if docx_xml_utils:
+                    docx_xml_utils._validate_docx_zip(zf)
                 defaults, def_pstyle, styles, theme_colors, theme_fonts = _parse_styles_from_zf(zf)
-                doc_root = ET.fromstring(zf.read("word/document.xml"))
+                raw_doc = (
+                    docx_xml_utils.read_docx_member_bounded(zf, "word/document.xml")
+                    if docx_xml_utils
+                    else zf.read("word/document.xml")
+                )
+                doc_root = (
+                    docx_xml_utils.parse_safe_openxml_bytes(raw_doc)
+                    if docx_xml_utils
+                    else ET.fromstring(raw_doc)
+                )
                 for p_el in doc_root.findall(f".//{W}body/{W}p"):
                     pd = _extract_paragraph_data(
                         p_el, defaults, def_pstyle, styles, theme_colors, theme_fonts, mode="after", collect_rpr=False
@@ -2114,9 +2125,20 @@ def render_typeset_comparison_docx(
     rev_id = [100]
 
     with zipfile.ZipFile(before_path, "r") as zin:
-        members = {name: zin.read(name) for name in zin.namelist()}
+        if docx_xml_utils:
+            docx_xml_utils._validate_docx_zip(zin)
+            members = {
+                name: docx_xml_utils.read_docx_member_bounded(zin, name)
+                for name in zin.namelist()
+            }
+        else:
+            members = {name: zin.read(name) for name in zin.namelist()}
 
-    doc_root = ET.fromstring(members["word/document.xml"])
+    doc_root = (
+        docx_xml_utils.parse_safe_openxml_bytes(members["word/document.xml"])
+        if docx_xml_utils
+        else ET.fromstring(members["word/document.xml"])
+    )
     _strip_all_highlights_in_tree(doc_root)
 
     # Collect body paragraphs in exact `loc_idx` order
@@ -2130,7 +2152,15 @@ def render_typeset_comparison_docx(
             elif ctag == "tbl":
                 body_p_list.extend(ch.findall(f".//{W}tc/{W}p"))
 
-    fn_root = ET.fromstring(members["word/footnotes.xml"]) if "word/footnotes.xml" in members else None
+    fn_root = (
+        (
+            docx_xml_utils.parse_safe_openxml_bytes(members["word/footnotes.xml"])
+            if docx_xml_utils
+            else ET.fromstring(members["word/footnotes.xml"])
+        )
+        if "word/footnotes.xml" in members
+        else None
+    )
     fn_p_list: List[ET.Element] = []
     if fn_root is not None:
         _strip_all_highlights_in_tree(fn_root)
@@ -2190,7 +2220,7 @@ def render_typeset_comparison_docx(
         cmts_root = None
         if "word/comments.xml" in members:
             try:
-                cmts_root = ET.fromstring(members["word/comments.xml"])
+                cmts_root = docx_xml_utils.parse_safe_openxml_bytes(members["word/comments.xml"])
             except Exception:
                 cmts_root = None
         docx_xml_utils.sanitize_document_ooxml(

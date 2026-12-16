@@ -961,8 +961,20 @@ def get_proxy_candidates() -> List[Tuple[str, Dict[str, str]]]:
 
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        validate_https_endpoint(newurl)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        resolved_url = urllib.parse.urljoin(req.full_url, newurl)
+        validate_https_endpoint(resolved_url)
+        new_req = super().redirect_request(req, fp, code, msg, headers, resolved_url)
+        if new_req is not None:
+            orig_host = (urllib.parse.urlsplit(req.full_url).hostname or "").lower()
+            dest_host = (urllib.parse.urlsplit(resolved_url).hostname or "").lower()
+            if orig_host != dest_host:
+                for hdr_k in list(new_req.headers.keys()):
+                    if hdr_k.lower() in ("x-goog-api-key", "authorization"):
+                        new_req.headers.pop(hdr_k, None)
+                for hdr_k in list(new_req.unredirected_hdrs.keys()):
+                    if hdr_k.lower() in ("x-goog-api-key", "authorization"):
+                        new_req.unredirected_hdrs.pop(hdr_k, None)
+        return new_req
 
 
 _PEM_CERT_BLOCK_RE = re.compile(r"-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----")

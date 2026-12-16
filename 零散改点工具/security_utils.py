@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import Optional
 import urllib.parse
 
 if sys.platform == "win32":
@@ -27,8 +28,11 @@ _KEY_PATTERNS = [
     re.compile(r"AIza[0-9A-Za-z_-]{16,}"),
     re.compile(r"AQ\.[0-9A-Za-z._-]{16,}"),
     re.compile(r"ya29\.[0-9A-Za-z._-]{16,}"),
+    re.compile(r"GOCSPX-[0-9A-Za-z_-]{16,}"),
+    re.compile(r"1//[0-9A-Za-z_-]{20,}"),
+    re.compile(r"ed25519-priv:v1:[0-9a-fA-F]{32,}"),
     re.compile(r"(?:dpapi|posix):v1:[A-Za-z0-9+/=:_-]{12,}"),
-    re.compile(r"(?i)(x-goog-api-key|authorization)\s*[:=]\s*['\"]?[^\s,'\"]+"),
+    re.compile(r"(?i)(x-goog-api-key|authorization|client_secret|refresh_token|access_token)\s*[:=]\s*['\"]?[^\s,'\"&]+"),
 ]
 
 _DPAPI_PREFIX = "dpapi:v1:"
@@ -270,7 +274,7 @@ def dpapi_decrypt_str(token: str) -> str:
 
 def load_api_key_from_env(app_dir: Path) -> str:
     """Load API key from environment variables or local .env file if configured."""
-    for env_name in ("VERTEX_API_KEY", "GEMINI_API_KEY", "SCATTERED_REV_API_KEY"):
+    for env_name in ("VERTEX_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "SCATTERED_REV_API_KEY"):
         val = os.environ.get(env_name, "").strip()
         if val:
             return val
@@ -517,3 +521,160 @@ def cleanup_stale_ephemeral_workdirs(max_age_seconds: float = 0.0) -> int:
         return _prune_stale_workdirs(app_root, max_age_seconds=max(0.0, float(max_age_seconds)))
     except Exception:
         return 0
+
+
+# ---------------------------------------------------------------------------
+# Pure-Stdlib RFC 8032 Ed25519 Digital Signatures (Detached Release Signing)
+# ---------------------------------------------------------------------------
+
+_ED25519_P = (1 << 255) - 19
+_ED25519_L = (1 << 252) + 27742317777372353535851937790883648493
+_ED25519_D = (-121665 * pow(121666, _ED25519_P - 2, _ED25519_P)) % _ED25519_P
+_ED25519_I = pow(2, (_ED25519_P - 1) // 4, _ED25519_P)
+
+
+def _ed25519_xrecover(y: int) -> Optional[int]:
+    yy = (y * y) % _ED25519_P
+    u = (yy - 1) % _ED25519_P
+    v = (_ED25519_D * yy + 1) % _ED25519_P
+    xx = (u * pow(v, _ED25519_P - 2, _ED25519_P)) % _ED25519_P
+    x = pow(xx, (_ED25519_P + 3) // 8, _ED25519_P)
+    if (x * x - xx) % _ED25519_P != 0:
+        x = (x * _ED25519_I) % _ED25519_P
+    if (x * x - xx) % _ED25519_P != 0:
+        return None
+    if x & 1:
+        x = _ED25519_P - x
+    return x
+
+
+_ED25519_BY = (4 * pow(5, _ED25519_P - 2, _ED25519_P)) % _ED25519_P
+_ED25519_BX = _ed25519_xrecover(_ED25519_BY) or 0
+_ED25519_B = (_ED25519_BX, _ED25519_BY, 1, (_ED25519_BX * _ED25519_BY) % _ED25519_P)
+_ED25519_NEUTRAL = (0, 1, 1, 0)
+
+
+def _ed25519_point_add(p1: tuple[int, int, int, int], p2: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    """RFC 8032 §5.1.4 complete extended twisted Edwards addition."""
+    x1, y1, z1, t1 = p1
+    x2, y2, z2, t2 = p2
+    p = _ED25519_P
+    a = ((y1 - x1) * (y2 - x2)) % p
+    b = ((y1 + x1) * (y2 + x2)) % p
+    c = (2 * t1 * t2 * _ED25519_D) % p
+    d = (2 * z1 * z2) % p
+    e = (b - a) % p
+    f = (d - c) % p
+    g = (d + c) % p
+    h = (b + a) % p
+    return (e * f) % p, (g * h) % p, (f * g) % p, (e * h) % p
+
+
+def _ed25519_scalar_mult(s: int, pt: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    acc = _ED25519_NEUTRAL
+    addend = pt
+    k = s
+    while k > 0:
+        if k & 1:
+            acc = _ed25519_point_add(acc, addend)
+        addend = _ed25519_point_add(addend, addend)
+        k >>= 1
+    return acc
+
+
+def _ed25519_point_eq(p1: tuple[int, int, int, int], p2: tuple[int, int, int, int]) -> bool:
+    x1, y1, z1, _ = p1
+    x2, y2, z2, _ = p2
+    p = _ED25519_P
+    return ((x1 * z2 - x2 * z1) % p == 0) and ((y1 * z2 - y2 * z1) % p == 0)
+
+
+def _ed25519_encode_point(pt: tuple[int, int, int, int]) -> bytes:
+    x, y, z, _ = pt
+    z_inv = pow(z, _ED25519_P - 2, _ED25519_P)
+    ax = (x * z_inv) % _ED25519_P
+    ay = (y * z_inv) % _ED25519_P
+    enc = bytearray(ay.to_bytes(32, "little"))
+    if ax & 1:
+        enc[31] |= 0x80
+    return bytes(enc)
+
+
+def _ed25519_decode_point(raw: bytes) -> Optional[tuple[int, int, int, int]]:
+    if len(raw) != 32:
+        return None
+    y_int = int.from_bytes(raw, "little")
+    x_sign = (y_int >> 255) & 1
+    y = y_int & ((1 << 255) - 1)
+    if y >= _ED25519_P:
+        return None
+    x = _ed25519_xrecover(y)
+    if x is None:
+        return None
+    if x == 0 and x_sign == 1:
+        return None
+    if (x & 1) != x_sign:
+        x = _ED25519_P - x
+    return (x, y, 1, (x * y) % _ED25519_P)
+
+
+def ed25519_public_key_from_seed(seed32: bytes) -> bytes:
+    """Derive 32-byte RFC 8032 Ed25519 public key from a 32-byte private seed."""
+    if not isinstance(seed32, (bytes, bytearray)) or len(seed32) != 32:
+        raise ValueError("Ed25519 private seed must be exactly 32 bytes.")
+    h = hashlib.sha512(bytes(seed32)).digest()
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    return _ed25519_encode_point(_ed25519_scalar_mult(a, _ED25519_B))
+
+
+def ed25519_sign(seed32: bytes, message: bytes) -> bytes:
+    """Compute deterministic 64-byte RFC 8032 Ed25519 signature over `message`."""
+    if not isinstance(seed32, (bytes, bytearray)) or len(seed32) != 32:
+        raise ValueError("Ed25519 private seed must be exactly 32 bytes.")
+    msg = bytes(message)
+    h = hashlib.sha512(bytes(seed32)).digest()
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    prefix = h[32:]
+    pub_bytes = _ed25519_encode_point(_ed25519_scalar_mult(a, _ED25519_B))
+    r = int.from_bytes(hashlib.sha512(prefix + msg).digest(), "little") % _ED25519_L
+    r_bytes = _ed25519_encode_point(_ed25519_scalar_mult(r, _ED25519_B))
+    k = int.from_bytes(hashlib.sha512(r_bytes + pub_bytes + msg).digest(), "little") % _ED25519_L
+    s = (r + k * a) % _ED25519_L
+    return r_bytes + s.to_bytes(32, "little")
+
+
+def ed25519_verify(public_key32: bytes, message: bytes, signature64: bytes) -> bool:
+    """
+    Strictly verify a 64-byte RFC 8032 Ed25519 signature against `public_key32` and `message`.
+    Enforces canonical point encoding, canonical scalar `0 <= S < L`, and rejects small-order public keys.
+    """
+    if (
+        not isinstance(public_key32, (bytes, bytearray))
+        or len(public_key32) != 32
+        or not isinstance(signature64, (bytes, bytearray))
+        or len(signature64) != 64
+    ):
+        return False
+    pub_b = bytes(public_key32)
+    sig_b = bytes(signature64)
+    a_pt = _ed25519_decode_point(pub_b)
+    if a_pt is None:
+        return False
+    # Reject small-order / identity public keys (8 * A == neutral)
+    if _ed25519_point_eq(_ed25519_scalar_mult(8, a_pt), _ED25519_NEUTRAL):
+        return False
+    r_bytes = sig_b[:32]
+    r_pt = _ed25519_decode_point(r_bytes)
+    if r_pt is None:
+        return False
+    s_int = int.from_bytes(sig_b[32:], "little")
+    if s_int >= _ED25519_L:
+        return False
+    k = int.from_bytes(hashlib.sha512(r_bytes + pub_b + bytes(message)).digest(), "little") % _ED25519_L
+    lhs = _ed25519_scalar_mult(s_int, _ED25519_B)
+    rhs = _ed25519_point_add(r_pt, _ed25519_scalar_mult(k, a_pt))
+    return _ed25519_point_eq(lhs, rhs)

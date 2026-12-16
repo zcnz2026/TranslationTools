@@ -881,6 +881,7 @@ def _classify_docx_kind(docx_path: Path) -> str:
     """
     try:
         with zipfile.ZipFile(docx_path, "r") as zf:
+            _validate_zip_safe(zf)
             if "word/document.xml" not in zf.namelist():
                 return "unknown"
             raw = _read_zip_member_safe(zf, "word/document.xml")
@@ -927,6 +928,7 @@ def _infer_lang_from_texts_and_paths(hint_strings: Sequence[str], sample_docx: O
     if sample_docx is not None and sample_docx.is_file():
         try:
             with zipfile.ZipFile(sample_docx, "r") as zf:
+                _validate_zip_safe(zf)
                 root = _parse_xml_bytes_safe(_read_zip_member_safe(zf, "word/document.xml"))
             sample_txt = " ".join(
                 "".join(t.text or "" for t in p.findall(f".//{W}t"))

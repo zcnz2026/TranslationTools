@@ -6,6 +6,7 @@ import platform
 import re
 import shutil
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -18,11 +19,12 @@ import urllib.request
 import zipfile
 
 try:
-    from security_utils import create_secure_update_stagedir
+    from security_utils import create_secure_update_stagedir, ed25519_verify
 except ImportError:
     create_secure_update_stagedir = None
+    ed25519_verify = None  # type: ignore[assignment]
 
-APP_VERSION = "2.1.9"
+APP_VERSION = "2.2.0"
 GITHUB_REPO = "zcnz2026/TranslationTools"
 
 ZIP_ASSET_NAME = "ScatteredRevisionTool-Windows-x64.zip"
@@ -30,6 +32,8 @@ MAC_ARM64_ZIP_ASSET_NAME = "ScatteredRevisionTool-macOS-arm64.zip"
 MAC_X64_ZIP_ASSET_NAME = "ScatteredRevisionTool-macOS-x64.zip"
 MAC_APP_BUNDLE_NAME = "零散改点整理工具.app"
 SHA256_ASSET_NAME = "SHA256SUMS.txt"
+SHA256_SIG_ASSET_NAME = "SHA256SUMS.txt.sig"
+RELEASE_SIGNING_PUBLIC_KEY_HEX = "c95c66f947f8c0480fdfd49584c6964d481a31dc94ddd827354217f45536cd4a"
 EXE_ENTRY_NAME = "零散改点整理工具.exe"
 HELPER_EXE_SUFFIX = "_update_helper.exe"
 
@@ -149,6 +153,61 @@ def compute_file_sha256(file_path: Path) -> str:
     return h.hexdigest().lower()
 
 
+def build_release_signing_payload(version_str: str, sums_text: str) -> bytes:
+    """
+    Construct the canonical domain-separated byte payload signed by `release_signer.py`.
+    Binds `version_str` to `SHA256SUMS.txt` so an older release's valid signature cannot be replayed on a newer tag.
+    """
+    ver_clean = normalize_version_str(version_str)
+    norm_lines = []
+    for raw_ln in (sums_text or "").lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").splitlines():
+        s = raw_ln.strip()
+        if s and not s.startswith("#"):
+            norm_lines.append(s)
+    canonical_body = "\n".join(norm_lines)
+    return f"ScatteredRevisionTool-Release-Signature-v1\nversion:{ver_clean}\n{canonical_body}\n".encode("utf-8")
+
+
+def verify_release_sha256sums_signature(
+    sums_text: str,
+    sig_text: str,
+    version_str: str,
+    public_key_hex: str = RELEASE_SIGNING_PUBLIC_KEY_HEX,
+) -> None:
+    """
+    Strictly verify `SHA256SUMS.txt.sig` (Ed25519 / RFC 8032) against embedded public key (fail-closed).
+    Raises `ValueError` immediately if signature is missing, malformed, wrong version, or tampered.
+    """
+    if not callable(ed25519_verify):
+        raise ValueError("客户端缺少 Ed25519 签名验证组件，已安全中止自动更新。")
+    pub_clean = (public_key_hex or "").strip()
+    if len(pub_clean) != 64:
+        raise ValueError("内置更新公钥格式异常，已安全中止自动更新。")
+    try:
+        pub_bytes = bytes.fromhex(pub_clean)
+    except ValueError as exc:
+        raise ValueError("内置更新公钥十六进制解析失败。") from exc
+
+    sig_line = ""
+    for ln in (sig_text or "").lstrip("\ufeff").splitlines():
+        s = ln.strip()
+        if s and not s.startswith("#"):
+            sig_line = s
+            break
+    if sig_line.lower().startswith("ed25519:v1:"):
+        sig_line = sig_line[len("ed25519:v1:") :].strip()
+    if len(sig_line) != 128:
+        raise ValueError("官方更新签名文件 (SHA256SUMS.txt.sig) 格式无效，已拦截自动更新。")
+    try:
+        sig_bytes = bytes.fromhex(sig_line)
+    except ValueError as exc:
+        raise ValueError("官方更新签名文件十六进制格式损坏，已拦截自动更新。") from exc
+
+    payload = build_release_signing_payload(version_str, sums_text)
+    if not ed25519_verify(pub_bytes, payload, sig_bytes):
+        raise ValueError("更新包 Ed25519 数字签名校验失败（疑似文件被篡改或版本重放），已安全拦截自动更新！")
+
+
 class _SafeGitHubRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         resolved_url = urllib.parse.urljoin(req.full_url, newurl)
@@ -246,6 +305,7 @@ def check_for_updates(current_version: str = APP_VERSION, timeout: float = 8.0) 
     target_zip_name = get_platform_zip_asset_name()
     zip_url = ""
     sha256_url = ""
+    sha256_sig_url = ""
     for asset in data.get("assets") or []:
         if not isinstance(asset, dict):
             continue
@@ -261,6 +321,8 @@ def check_for_updates(current_version: str = APP_VERSION, timeout: float = 8.0) 
             zip_url = dl_url
         elif aname.lower() == SHA256_ASSET_NAME.lower():
             sha256_url = dl_url
+        elif aname.lower() == SHA256_SIG_ASSET_NAME.lower():
+            sha256_sig_url = dl_url
 
     has_upd = is_newer_version(latest_clean, cur_clean)
     return {
@@ -272,6 +334,7 @@ def check_for_updates(current_version: str = APP_VERSION, timeout: float = 8.0) 
         "asset_name": target_zip_name,
         "zip_url": zip_url,
         "sha256_url": sha256_url,
+        "sha256_sig_url": sha256_sig_url,
     }
 
 
@@ -467,15 +530,17 @@ def _check_macos_app_writable(app_bundle: Path) -> None:
 
 
 def _validate_and_extract_macos_app_from_zip(zip_path: Path, stage_dir: Path) -> Path:
-    """Validate macOS ZIP archive safety and extract `零散改点整理工具.app` preserving Mach-O permissions & symlinks."""
+    """Validate macOS ZIP archive safety (including symlink targets) and extract `零散改点整理工具.app`."""
     total_uncompressed = 0
     max_bundle_bytes = MAX_EXTRACTED_EXE_BYTES * 3
+    extract_dir = (stage_dir / "mac_extract").resolve()
     with zipfile.ZipFile(zip_path, "r") as zf:
         for info in zf.infolist():
             fname = info.filename
-            if "\x00" in fname or fname.startswith(("/", "\\")):
+            if "\x00" in fname or fname.startswith(("/", "\\")) or ":" in fname:
                 raise ValueError(f"更新压缩包含有不安全的路径条目：{fname!r}")
-            parts = fname.replace("\\", "/").split("/")
+            norm_rel = fname.replace("\\", "/")
+            parts = norm_rel.split("/")
             if ".." in parts:
                 raise ValueError(f"检测到 Zip Slip 路径穿越风险，已拦截更新包条目：{fname!r}")
             if info.file_size < 0 or info.file_size > MAX_EXTRACTED_EXE_BYTES:
@@ -484,13 +549,36 @@ def _validate_and_extract_macos_app_from_zip(zip_path: Path, stage_dir: Path) ->
             if total_uncompressed > max_bundle_bytes:
                 raise ValueError("更新压缩包解压总大小超出安全上限。")
 
-    extract_dir = stage_dir / "mac_extract"
+            unix_mode = (info.external_attr >> 16) & 0xFFFF
+            if stat.S_ISLNK(unix_mode):
+                if info.file_size > 4096:
+                    raise ValueError(f"更新压缩包内符号链接目标长度异常：{fname!r}")
+                with zf.open(info, "r") as lfp:
+                    raw_target = lfp.read(4097)
+                if len(raw_target) > 4096 or b"\x00" in raw_target:
+                    raise ValueError(f"更新压缩包内符号链接目标非法：{fname!r}")
+                link_target = raw_target.decode("utf-8", errors="strict").strip()
+                if not link_target or link_target.startswith(("/", "\\")) or ":" in link_target:
+                    raise ValueError(f"检测到指向外部绝对路径的符号链接，已拦截：{fname!r} -> {link_target!r}")
+                entry_parent = Path(*[p for p in parts[:-1] if p and p != "."])
+                norm_target = Path(os.path.normpath(str(extract_dir / entry_parent / link_target)))
+                if norm_target != extract_dir and extract_dir not in norm_target.parents:
+                    raise ValueError(f"检测到符号链接逃逸解压目录风险，已拦截：{fname!r} -> {link_target!r}")
+
     extract_dir.mkdir(parents=True, exist_ok=True)
     subprocess.run(
         ["/usr/bin/ditto", "-x", "-k", str(zip_path), str(extract_dir)],
         check=True,
         timeout=120,
     )
+
+    for root_w, dirs_w, files_w in os.walk(extract_dir, followlinks=False):
+        for entry_nm in (*dirs_w, *files_w):
+            cand_p = Path(root_w) / entry_nm
+            if cand_p.is_symlink():
+                resolved_t = Path(os.path.normpath(str(cand_p.parent / os.readlink(cand_p))))
+                if resolved_t != extract_dir and extract_dir not in resolved_t.parents:
+                    raise ValueError(f"解压后发现越界符号链接，已中止更新：{cand_p}")
 
     staged_app = extract_dir / MAC_APP_BUNDLE_NAME
     if not staged_app.is_dir():
@@ -533,6 +621,7 @@ def download_and_apply_update(
     target_zip_name = str(update_info.get("asset_name") or get_platform_zip_asset_name()).strip()
     zip_url = str(update_info.get("zip_url") or "").strip()
     sha256_url = str(update_info.get("sha256_url") or "").strip()
+    sha256_sig_url = str(update_info.get("sha256_sig_url") or "").strip()
     html_url = str(update_info.get("html_url") or f"https://github.com/{GITHUB_REPO}/releases").strip()
     latest_ver = normalize_version_str(str(update_info.get("latest_version") or ""))
 
@@ -541,8 +630,14 @@ def download_and_apply_update(
         raise ValueError(f"当前新版本 (v{latest_ver}) 尚未包含 {plat_label} 更新包附件 ({target_zip_name})。")
     if not sha256_url:
         raise ValueError(f"当前新版本 (v{latest_ver}) 缺少官方安全校验文件 ({SHA256_ASSET_NAME})，已拒绝自动更新。")
+    if RELEASE_SIGNING_PUBLIC_KEY_HEX and not sha256_sig_url:
+        raise ValueError(
+            f"当前新版本 (v{latest_ver}) 缺少官方 Ed25519 数字签名文件 ({SHA256_SIG_ASSET_NAME})，已安全拒绝自动更新。"
+        )
     validate_github_https_url(zip_url)
     validate_github_https_url(sha256_url)
+    if sha256_sig_url:
+        validate_github_https_url(sha256_sig_url)
     if html_url:
         validate_github_https_url(html_url)
 
@@ -554,7 +649,7 @@ def download_and_apply_update(
 
     try:
         if progress_fn:
-            progress_fn(3.0, "正在获取官方 SHA-256 安全校验清单...")
+            progress_fn(3.0, "正在获取官方 SHA-256 校验清单与 Ed25519 数字签名...")
         req_sha = urllib.request.Request(
             sha256_url,
             headers={"User-Agent": _user_agent_header(APP_VERSION)},
@@ -562,6 +657,17 @@ def download_and_apply_update(
         )
         with _open_with_proxy_fallback(req_sha, timeout=timeout) as resp_sha:
             sums_raw = resp_sha.read(65536).decode("utf-8", errors="replace")
+
+        if RELEASE_SIGNING_PUBLIC_KEY_HEX:
+            req_sig = urllib.request.Request(
+                sha256_sig_url,
+                headers={"User-Agent": _user_agent_header(APP_VERSION)},
+                method="GET",
+            )
+            with _open_with_proxy_fallback(req_sig, timeout=timeout) as resp_sig:
+                sig_raw = resp_sig.read(8192).decode("utf-8", errors="replace")
+            verify_release_sha256sums_signature(sums_raw, sig_raw, latest_ver)
+
         expected_zip_sha = parse_sha256sums(sums_raw, target_zip_name)
         expected_exe_sha = "" if is_macos else parse_sha256sums(sums_raw, EXE_ENTRY_NAME)
         if not expected_zip_sha:

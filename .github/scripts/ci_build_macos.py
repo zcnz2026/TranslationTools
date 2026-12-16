@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import sys
 
-APP_VERSION = "2.1.9"
+APP_VERSION = "2.2.0"
 TOOL_DIR_NAME = "\u96f6\u6563\u6539\u70b9\u5de5\u5177"  # 零散改点工具
 APP_BUNDLE_FINAL_NAME = "\u96f6\u6563\u6539\u70b9\u6574\u7406\u5de5\u5177.app"  # 零散改点整理工具.app
 DOC_MANUAL_NAME = "\u4f7f\u7528\u8bf4\u660e.md"  # 使用说明.md
@@ -18,6 +18,7 @@ BUNDLE_ID = "com.translationtools.scatteredrevision"
 
 SECRET_RX = re.compile(
     r"(AIza[0-9A-Za-z_-]{16,}|AQ\.[0-9A-Za-z._-]{16,}|ya29\.[0-9A-Za-z._-]{16,}|"
+    r"GOCSPX-[0-9A-Za-z_-]{16,}|ed25519-priv:v1:[0-9a-fA-F]{32,}|"
     r"dpapi:v1:[A-Za-z0-9+/=]{12,}|posix:v1:[A-Za-z0-9+/=:]{12,})"
 )
 

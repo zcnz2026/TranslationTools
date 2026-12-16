@@ -236,7 +236,7 @@ try:
 except ImportError:
     _updater_mod = None
 
-RAW_APP_VERSION = "2.1.9"
+RAW_APP_VERSION = "2.2.0"
 APP_VERSION = f"v{RAW_APP_VERSION}"
 check_for_updates = getattr(_updater_mod, "check_for_updates", None)
 download_and_apply_update = getattr(_updater_mod, "download_and_apply_update", None)
@@ -2011,8 +2011,14 @@ class SoftwareUpdateDialog(tk.Toplevel):
         url = GITHUB_RELEASES_URL
         if isinstance(self.update_info, dict):
             cand = str(self.update_info.get("html_url") or "").strip()
-            if cand.startswith("https://github.com/"):
-                url = cand
+            if cand:
+                try:
+                    from updater import validate_github_https_url
+
+                    url = validate_github_https_url(cand)
+                except Exception:
+                    if cand.startswith("https://github.com/"):
+                        url = cand
         try:
             webbrowser.open(url)
         except Exception:
@@ -2967,8 +2973,17 @@ class ScatteredRevisionApp:
                     pass
         self.settings = dict(cfg)
         try:
-            with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
-                json.dump(cfg, f, ensure_ascii=False, indent=2)
+            if sys.platform != "win32":
+                fd = os.open(str(SETTINGS_FILE), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(cfg, f, ensure_ascii=False, indent=2)
+                try:
+                    os.chmod(SETTINGS_FILE, 0o600)
+                except OSError:
+                    pass
+            else:
+                with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+                    json.dump(cfg, f, ensure_ascii=False, indent=2)
         except Exception:
             pass
 
@@ -10294,8 +10309,8 @@ def _run_frozen_self_test() -> int:
     from ai_client import format_friendly_api_error as _ai_friendly_err
     from ai_client import local_align_col3_spans
 
-    if RAW_APP_VERSION != "2.1.9":
-        raise RuntimeError(f"RAW_APP_VERSION expected '2.1.9', got {RAW_APP_VERSION!r}")
+    if RAW_APP_VERSION != "2.2.0":
+        raise RuntimeError(f"RAW_APP_VERSION expected '2.2.0', got {RAW_APP_VERSION!r}")
 
     is_frozen = bool(getattr(sys, "frozen", False))
     if is_frozen and hasattr(sys, "_MEIPASS"):
@@ -10471,7 +10486,7 @@ def _run_frozen_self_test() -> int:
             raise RuntimeError("pipeline.resolve_sc1_input_docx_list missing in self-test")
 
         upd_ver = str(getattr(_upd_test, "APP_VERSION", "")).lstrip("vV")
-        expected_vers = ("2.1.9",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0", "2.0.1", "2.0.2", "2.0.3", "2.0.4", "2.0.5", "2.0.6", "2.0.7", "2.0.8", "2.0.9", "2.1.0", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.1.9")
+        expected_vers = ("2.2.0",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0", "2.0.1", "2.0.2", "2.0.3", "2.0.4", "2.0.5", "2.0.6", "2.0.7", "2.0.8", "2.0.9", "2.1.0", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.1.9", "2.2.0")
         if upd_ver not in expected_vers:
             raise RuntimeError(f"updater.APP_VERSION mismatch: {getattr(_upd_test, 'APP_VERSION', None)!r}")
         if is_frozen or (base_d / "typeset_registrar.py").is_file():
@@ -10555,6 +10570,44 @@ def _run_frozen_self_test() -> int:
             k.upper().startswith(("_PYI_", "_MEI")) for k in sample_clean_env
         ):
             raise RuntimeError(f"_build_clean_relaunch_env did not sanitize _PYI_/_MEI vars: {sample_clean_env!r}")
+
+        # Verify RFC 8032 §7.1 official Ed25519 Test Vectors (Test 1 & Test 2) + Updater Release Signature Enforcement
+        from security_utils import ed25519_public_key_from_seed, ed25519_sign, ed25519_verify
+
+        _rfc_seed_1 = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+        _rfc_pub_1 = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+        _rfc_sig_1 = bytes.fromhex(
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+            "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+        )
+        if ed25519_public_key_from_seed(_rfc_seed_1) != _rfc_pub_1:
+            raise RuntimeError("RFC 8032 §7.1 Test 1 public key derivation self-test failed")
+        if ed25519_sign(_rfc_seed_1, b"") != _rfc_sig_1 or not ed25519_verify(_rfc_pub_1, b"", _rfc_sig_1):
+            raise RuntimeError("RFC 8032 §7.1 Test 1 sign/verify self-test failed")
+
+        _rfc_seed_2 = bytes.fromhex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
+        _rfc_pub_2 = bytes.fromhex("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")
+        _rfc_sig_2 = bytes.fromhex(
+            "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da"
+            "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+        )
+        if ed25519_public_key_from_seed(_rfc_seed_2) != _rfc_pub_2 or ed25519_sign(_rfc_seed_2, b"\x72") != _rfc_sig_2:
+            raise RuntimeError("RFC 8032 §7.1 Test 2 sign/verify self-test failed")
+
+        _sample_sums = f"{'a' * 64}  ScatteredRevisionTool-Windows-x64.zip\n{'b' * 64}  零散改点整理工具.exe\n"
+        _sample_payload = _upd_test.build_release_signing_payload("v2.2.0", _sample_sums)
+        _sample_sig_hex = ed25519_sign(_rfc_seed_1, _sample_payload).hex()
+        _upd_test.verify_release_sha256sums_signature(
+            _sample_sums, f"ed25519:v1:{_sample_sig_hex}", "2.2.0", public_key_hex=_rfc_pub_1.hex()
+        )
+        for _bad_sums, _bad_ver in ((_sample_sums.replace("a", "c", 1), "2.2.0"), (_sample_sums, "2.3.0")):
+            try:
+                _upd_test.verify_release_sha256sums_signature(
+                    _bad_sums, f"ed25519:v1:{_sample_sig_hex}", _bad_ver, public_key_hex=_rfc_pub_1.hex()
+                )
+                raise RuntimeError("verify_release_sha256sums_signature failed to reject tampered/replayed payload")
+            except ValueError:
+                pass
 
     if require_v18_siblings:
         import master_sync as _ms_test

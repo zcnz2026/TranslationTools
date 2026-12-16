@@ -1901,7 +1901,7 @@ def _run_single_oneclick_pipeline(
         source_docx_path=effective_input_p,
     )
 
-    tmp_draft_dir = tempfile.mkdtemp(prefix="scattered_rev_draft_")
+    tmp_draft_dir = str(create_ephemeral_workdir("scattered_rev_draft"))
     wdir1_str = ""
     wdir2_str = ""
     try:
@@ -2211,7 +2211,7 @@ def run_oneclick_pipeline(
             # When no custom keyword is set in batch mode, preserve each file's own distinct title/stem!
             eff_naming_mode = "keep"
 
-        stage_dir = Path(tempfile.mkdtemp(prefix=f"sc1_batch_{doc_idx + 1}_"))
+        stage_dir = create_ephemeral_workdir(f"sc1_batch_{doc_idx + 1}")
         try:
             sub_res = _run_single_oneclick_pipeline(
                 inp_p=cur_inp,

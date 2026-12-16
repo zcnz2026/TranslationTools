@@ -1679,7 +1679,9 @@ def run_hymn_revision_pipeline(
             out_d,
             f"诗歌排查中英标蓝底稿_{eff_date}.docx",
         )
-        tmp_ref_dir = Path(tempfile.mkdtemp(prefix="hymn_preshaded_ref_"))
+        from security_utils import create_ephemeral_workdir
+
+        tmp_ref_dir = create_ephemeral_workdir("hymn_preshaded_ref")
         try:
             raw_ref_path = tmp_ref_dir / "带底色选段参照提取稿.docx"
             ext_res = extract_hymns_from_preshaded_summary(titles_list, ps_data, raw_ref_path)

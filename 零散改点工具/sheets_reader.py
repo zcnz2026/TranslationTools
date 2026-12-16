@@ -50,7 +50,7 @@ def _ensure_skill_scripts():
 _ensure_skill_scripts()
 
 import docx_xml_utils  # noqa: E402
-from security_utils import dpapi_decrypt_str, dpapi_encrypt_str  # noqa: E402
+from security_utils import dpapi_decrypt_str, dpapi_encrypt_str, redact_secrets  # noqa: E402
 
 GOOGLE_OAUTH_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -58,6 +58,60 @@ GOOGLE_SHEETS_SCOPE = "https://www.googleapis.com/auth/spreadsheets.readonly"
 GOOGLE_DRIVE_READONLY_SCOPE = "https://www.googleapis.com/auth/drive.readonly"
 GOOGLE_USERINFO_URL = "https://www.googleapis.com/oauth2/v3/userinfo"
 MAX_HTTP_BYTES = 60 * 1024 * 1024  # 60 MiB cap for sheet & movie script downloads
+MAX_XLSX_COL_INDEX = 1024  # Bound sparse column coordinates to prevent OOM DoS
+
+_ALLOWED_GOOGLE_HTTP_HOSTS = frozenset({
+    "accounts.google.com",
+    "oauth2.googleapis.com",
+    "www.googleapis.com",
+    "sheets.googleapis.com",
+    "docs.google.com",
+    "drive.google.com",
+    "drive.usercontent.google.com",
+})
+_ALLOWED_GOOGLE_HTTP_SUFFIXES = (
+    ".google.com",
+    ".googleapis.com",
+    ".googleusercontent.com",
+)
+_ALLOWED_OAUTH_AUTH_HOSTS = frozenset({"accounts.google.com"})
+_ALLOWED_OAUTH_TOKEN_HOSTS = frozenset({"oauth2.googleapis.com", "www.googleapis.com"})
+
+
+def validate_google_https_url(url: str, allowed_exact_hosts: Optional[frozenset] = None) -> str:
+    """Strictly enforce HTTPS and Google-owned domain allowlist to prevent SSRF / credential exfiltration."""
+    clean = (url or "").strip()
+    parsed = urllib.parse.urlsplit(clean)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if parsed.scheme != "https" or not host:
+        raise ValueError(f"已拦截非 HTTPS 的 Google 接口请求地址：{url!r}")
+    if allowed_exact_hosts is not None:
+        if host not in allowed_exact_hosts:
+            raise ValueError(f"已拦截非官方 Google OAuth 端点域名：{host!r}")
+        return clean
+    if host not in _ALLOWED_GOOGLE_HTTP_HOSTS and not any(host.endswith(sfx) for sfx in _ALLOWED_GOOGLE_HTTP_SUFFIXES):
+        raise ValueError(f"已拦截非受信任的 Google 资源域名：{host!r}")
+    return clean
+
+
+class _SafeGoogleRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Validate every redirect hop against Google HTTPS domains and strip Bearer tokens across host changes."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved_url = urllib.parse.urljoin(req.full_url, newurl)
+        validate_google_https_url(resolved_url)
+        new_req = super().redirect_request(req, fp, code, msg, headers, resolved_url)
+        if new_req is not None:
+            orig_host = (urllib.parse.urlsplit(req.full_url).hostname or "").lower().rstrip(".")
+            dest_host = (urllib.parse.urlsplit(resolved_url).hostname or "").lower().rstrip(".")
+            if orig_host != dest_host:
+                for hdr_k in list(new_req.headers.keys()):
+                    if hdr_k.lower() in ("authorization", "x-goog-api-key"):
+                        new_req.headers.pop(hdr_k, None)
+                for hdr_k in list(new_req.unredirected_hdrs.keys()):
+                    if hdr_k.lower() in ("authorization", "x-goog-api-key"):
+                        new_req.unredirected_hdrs.pop(hdr_k, None)
+        return new_req
 
 _GSHEET_ID_RE = re.compile(
     r"(?:/spreadsheets/(?:u/\d+/)?d/|/file/(?:u/\d+/)?d/|[?&]id=)([a-zA-Z0-9_-]{15,})"
@@ -180,14 +234,18 @@ def clean_cell_spaces(text: str, preserve_double_spaces: bool = False) -> str:
 
 def is_google_sheet_url(text: str) -> bool:
     s = (text or "").strip()
-    return s.startswith((
-        "https://docs.google.com/spreadsheets/",
-        "http://docs.google.com/spreadsheets/",
-        "https://drive.google.com/file/",
-        "http://drive.google.com/file/",
-        "https://drive.google.com/open",
-        "http://drive.google.com/open",
-    ))
+    if not s:
+        return False
+    parsed = urllib.parse.urlsplit(s)
+    if parsed.scheme not in ("https", "http"):
+        return False
+    host = (parsed.hostname or "").lower().rstrip(".")
+    path = parsed.path or ""
+    if host == "docs.google.com" and path.startswith("/spreadsheets/"):
+        return True
+    if host == "drive.google.com" and (path.startswith("/file/") or path == "/open" or path.startswith("/open/")):
+        return True
+    return False
 
 
 def parse_google_sheet_url_ex(url: str) -> Tuple[str, str, bool]:
@@ -449,6 +507,8 @@ def _parse_xlsx_zip_rows(
                 ref = c_el.attrib.get("r", "")
                 m_col = _CELL_REF_COL_RE.match(ref)
                 col_idx = _col_letters_to_index(m_col.group(1)) if m_col else auto_col
+                if col_idx > MAX_XLSX_COL_INDEX:
+                    raise ValueError(f"Excel 单元格列坐标超出安全上限 ({ref!r})")
                 auto_col = col_idx + 1
                 ctype = c_el.attrib.get("t", "")
 
@@ -617,16 +677,21 @@ def read_xlsx_rows(
 # ---------------------------------------------------------------------------
 
 def _http_read_bounded(req: urllib.request.Request, timeout: float = 30.0) -> Tuple[int, dict, bytes]:
+    validate_google_https_url(req.full_url)
+    safe_redir = _SafeGoogleRedirectHandler()
     try:
         from ai_client import create_verified_ssl_context, open_url_with_proxy_resilience
     except ImportError:
         open_url_with_proxy_resilience = None  # type: ignore[assignment]
         create_verified_ssl_context = None  # type: ignore[assignment]
     if callable(open_url_with_proxy_resilience):
-        opener_ctx = open_url_with_proxy_resilience(req, timeout=timeout)
+        opener_ctx = open_url_with_proxy_resilience(req, timeout=timeout, redirect_handler=safe_redir)
     else:
-        ssl_ctx = create_verified_ssl_context() if callable(create_verified_ssl_context) else None
-        opener_ctx = urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx)
+        import ssl
+
+        ssl_ctx = create_verified_ssl_context() if callable(create_verified_ssl_context) else ssl.create_default_context()
+        opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ssl_ctx), safe_redir)
+        opener_ctx = opener.open(req, timeout=timeout)
     with opener_ctx as resp:
         status = getattr(resp, "status", 200)
         headers = {k.lower(): v for k, v in resp.headers.items()}
@@ -672,8 +737,24 @@ class GoogleOAuthManager:
         self.user_email = (user_email or "").strip()
         self.json_filename = (json_filename or "").strip()
         self.project_id = (project_id or "").strip()
-        self.auth_uri = (auth_uri or "").strip() or GOOGLE_OAUTH_AUTH_URL
-        self.token_uri = (token_uri or "").strip() or GOOGLE_OAUTH_TOKEN_URL
+        raw_auri = (auth_uri or "").strip()
+        raw_turi = (token_uri or "").strip()
+        try:
+            self.auth_uri = (
+                validate_google_https_url(raw_auri, allowed_exact_hosts=_ALLOWED_OAUTH_AUTH_HOSTS)
+                if raw_auri
+                else GOOGLE_OAUTH_AUTH_URL
+            )
+        except ValueError:
+            self.auth_uri = GOOGLE_OAUTH_AUTH_URL
+        try:
+            self.token_uri = (
+                validate_google_https_url(raw_turi, allowed_exact_hosts=_ALLOWED_OAUTH_TOKEN_HOSTS)
+                if raw_turi
+                else GOOGLE_OAUTH_TOKEN_URL
+            )
+        except ValueError:
+            self.token_uri = GOOGLE_OAUTH_TOKEN_URL
         self.redirect_uris: List[str] = list(redirect_uris or [])
         self._lock = threading.Lock()
 
@@ -717,8 +798,14 @@ class GoogleOAuthManager:
             cid = str(block.get("client_id") or "").strip()
             csec = str(block.get("client_secret") or "").strip()
             proj = str(block.get("project_id") or "").strip()
-            auri = str(block.get("auth_uri") or GOOGLE_OAUTH_AUTH_URL).strip()
-            turi = str(block.get("token_uri") or GOOGLE_OAUTH_TOKEN_URL).strip()
+            auri = validate_google_https_url(
+                str(block.get("auth_uri") or GOOGLE_OAUTH_AUTH_URL).strip(),
+                allowed_exact_hosts=_ALLOWED_OAUTH_AUTH_HOSTS,
+            )
+            turi = validate_google_https_url(
+                str(block.get("token_uri") or GOOGLE_OAUTH_TOKEN_URL).strip(),
+                allowed_exact_hosts=_ALLOWED_OAUTH_TOKEN_HOSTS,
+            )
             ruris = [str(u).strip() for u in (block.get("redirect_uris") or []) if str(u).strip()]
             if not cid:
                 raise ValueError("该 JSON 文件缺少 client_id 字段。")
@@ -748,7 +835,10 @@ class GoogleOAuthManager:
         csec = str(data.get("client_secret") or "").strip()
         ref = str(data.get("refresh_token") or "").strip()
         acc = str(data.get("token") or data.get("access_token") or "").strip()
-        turi = str(data.get("token_uri") or GOOGLE_OAUTH_TOKEN_URL).strip()
+        turi = validate_google_https_url(
+            str(data.get("token_uri") or GOOGLE_OAUTH_TOKEN_URL).strip(),
+            allowed_exact_hosts=_ALLOWED_OAUTH_TOKEN_HOSTS,
+        )
         if cid:
             with self._lock:
                 self.client_id = cid
@@ -869,14 +959,19 @@ class GoogleOAuthManager:
                     result_holder["error"] = "OAuth state 校验失败，请重试。"
                     self.send_response(400)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Cache-Control", "no-store")
                     self.end_headers()
                     self.wfile.write("<h3>授权校验失败（state 不匹配），请关闭页面重试。</h3>".encode("utf-8"))
                     done_ev.set()
                     return
                 if "error" in qs:
-                    result_holder["error"] = f"Google 授权被拒绝：{qs['error'][0]}"
+                    err_code = re.sub(r"[^A-Za-z0-9_.-]", "_", str(qs["error"][0] or ""))[:64]
+                    result_holder["error"] = f"Google 授权被拒绝：{err_code}"
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Cache-Control", "no-store")
                     self.end_headers()
                     self.wfile.write("<h3>已取消授权，您可以关闭此浏览器标签页。</h3>".encode("utf-8"))
                     done_ev.set()
@@ -884,11 +979,15 @@ class GoogleOAuthManager:
                 code = qs.get("code", [""])[0]
                 if not code:
                     self.send_response(200)
+                    self.send_header("Cache-Control", "no-store")
                     self.end_headers()
                     return
                 result_holder["code"] = code
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
                 self.end_headers()
                 self.wfile.write(
                     "<html><body style='font-family:Microsoft YaHei,sans-serif;padding:32px;'>"
@@ -917,8 +1016,14 @@ class GoogleOAuthManager:
         srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
         srv_thread.start()
         try:
-            auth_endpoint = self.auth_uri or GOOGLE_OAUTH_AUTH_URL
-            token_endpoint = self.token_uri or GOOGLE_OAUTH_TOKEN_URL
+            auth_endpoint = validate_google_https_url(
+                self.auth_uri or GOOGLE_OAUTH_AUTH_URL,
+                allowed_exact_hosts=_ALLOWED_OAUTH_AUTH_HOSTS,
+            )
+            token_endpoint = validate_google_https_url(
+                self.token_uri or GOOGLE_OAUTH_TOKEN_URL,
+                allowed_exact_hosts=_ALLOWED_OAUTH_TOKEN_HOSTS,
+            )
             params = {
                 "client_id": cid,
                 "redirect_uri": redirect_uri,
@@ -965,7 +1070,10 @@ class GoogleOAuthManager:
             ref = str(tok_data.get("refresh_token") or "")
             exp_in = float(tok_data.get("expires_in") or 3600)
             if not acc:
-                raise RuntimeError(f"换取 Google Access Token 失败：{tok_data}")
+                err_tag = str(tok_data.get("error") or "invalid_token_response")
+                err_desc = redact_secrets(str(tok_data.get("error_description") or ""))[:160]
+                detail = f"{err_tag} ({err_desc})" if err_desc else err_tag
+                raise RuntimeError(f"换取 Google Access Token 失败：{detail}")
 
             email = ""
             try:
@@ -1000,7 +1108,10 @@ class GoogleOAuthManager:
                 return self.access_token
             if not self.refresh_token or not self.client_id:
                 return ""
-            token_endpoint = self.token_uri or GOOGLE_OAUTH_TOKEN_URL
+            token_endpoint = validate_google_https_url(
+                self.token_uri or GOOGLE_OAUTH_TOKEN_URL,
+                allowed_exact_hosts=_ALLOWED_OAUTH_TOKEN_HOSTS,
+            )
             form = {
                 "client_id": self.client_id,
                 "refresh_token": self.refresh_token,

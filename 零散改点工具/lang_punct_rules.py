@@ -1005,8 +1005,7 @@ _EXPLAIN_TAIL_SPLIT_RE = re.compile(r"\s*(?:👈|👉|【|（注意|注意：|�
 
 def _extract_docx_lines_for_regex_import(docx_path: Path) -> List[str]:
     lines: List[str] = []
-    with zipfile.ZipFile(docx_path, "r") as zf:
-        root = ET.fromstring(zf.read("word/document.xml"))
+    root, _, _ = docx_xml_utils.load_docx_xml(Path(docx_path))
     body = root.find("w:body", NS)
     if body is None:
         return lines

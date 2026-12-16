@@ -119,12 +119,13 @@ jobs:
           name: ScatteredRevisionTool-macOS-x64
           path: release_assets/mac-x64
 
-      - name: Merge unified SHA256SUMS.txt and publish GitHub Release
+      - name: Merge unified SHA256SUMS.txt, sign if secret present, and publish GitHub Release
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO_SLUG: ${{ github.repository }}
           TAG_NAME: ${{ github.ref_name }}
+          RELEASE_SIGNING_PRIVATE_KEY: ${{ secrets.RELEASE_SIGNING_PRIVATE_KEY }}
         run: |
           $winSums = [System.IO.File]::ReadAllText(".\release_assets\win\SHA256SUMS.txt").Trim()
           $macArmSums = [System.IO.File]::ReadAllText(".\release_assets\mac-arm64\SHA256SUMS.mac-arm64.txt").Trim()
@@ -135,24 +136,34 @@ jobs:
           Write-Host "=== Unified SHA256SUMS.txt ==="
           Write-Host $mergedSums
 
+          $uploadFiles = @(
+            ".\release_assets\win\ScatteredRevisionTool-Windows-x64.zip",
+            ".\release_assets\mac-arm64\ScatteredRevisionTool-macOS-arm64.zip",
+            ".\release_assets\mac-x64\ScatteredRevisionTool-macOS-x64.zip",
+            ".\release_assets\SHA256SUMS.txt"
+          )
+
+          if (-not [string]::IsNullOrWhiteSpace($env:RELEASE_SIGNING_PRIVATE_KEY)) {
+            python .\.github\scripts\release_signer.py sign `
+              --version "$env:TAG_NAME" `
+              --sums ".\release_assets\SHA256SUMS.txt" `
+              --out ".\release_assets\SHA256SUMS.txt.sig"
+            if ($LASTEXITCODE -ne 0) { throw "Ed25519 release signing failed!" }
+            $uploadFiles += ".\release_assets\SHA256SUMS.txt.sig"
+          } else {
+            Write-Host "Notice: RELEASE_SIGNING_PRIVATE_KEY is kept offline (not stored in GitHub Secrets)."
+            Write-Host "After CI finishes, sign SHA256SUMS.txt offline with .github/scripts/release_signer.py and upload SHA256SUMS.txt.sig."
+          }
+
           gh release view "$env:TAG_NAME" --repo "$env:REPO_SLUG" 2>$null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload "$env:TAG_NAME" `
-              ".\release_assets\win\ScatteredRevisionTool-Windows-x64.zip" `
-              ".\release_assets\mac-arm64\ScatteredRevisionTool-macOS-arm64.zip" `
-              ".\release_assets\mac-x64\ScatteredRevisionTool-macOS-x64.zip" `
-              ".\release_assets\SHA256SUMS.txt" `
-              --clobber --repo "$env:REPO_SLUG"
+            gh release upload "$env:TAG_NAME" @uploadFiles --clobber --repo "$env:REPO_SLUG"
             gh release edit "$env:TAG_NAME" `
               --title "Scattered Revision Tool $env:TAG_NAME (Windows & macOS)" `
               --notes-file ".\release_assets\win\RELEASE_NOTES.md" `
               --repo "$env:REPO_SLUG"
           } else {
-            gh release create "$env:TAG_NAME" `
-              ".\release_assets\win\ScatteredRevisionTool-Windows-x64.zip" `
-              ".\release_assets\mac-arm64\ScatteredRevisionTool-macOS-arm64.zip" `
-              ".\release_assets\mac-x64\ScatteredRevisionTool-macOS-x64.zip" `
-              ".\release_assets\SHA256SUMS.txt" `
+            gh release create "$env:TAG_NAME" @uploadFiles `
               --title "Scattered Revision Tool $env:TAG_NAME (Windows & macOS)" `
               --notes-file ".\release_assets\win\RELEASE_NOTES.md" `
               --repo "$env:REPO_SLUG"

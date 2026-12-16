@@ -1,9 +1,10 @@
 # Runtime dependencies: NONE (100% Python 3 standard library at runtime).
-# Build-only dependencies for packaging standalone Windows .exe (verified clean via OSV.dev / GitHub Advisory):
+# Build-only dependencies for packaging standalone Windows .exe / macOS .app (verified via OSV.dev / GitHub Advisory):
 pyinstaller==6.22.3
-pyinstaller-hooks-contrib==2026.10
+pyinstaller-hooks-contrib==2026.11
 altgraph==0.17.5
 pefile==2024.8.26
-packaging==26.3
+packaging==26.4
 pywin32-ctypes==0.2.3
 setuptools==84.2.1
+certifi==2026.11.20

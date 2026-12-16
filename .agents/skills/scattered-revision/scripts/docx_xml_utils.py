@@ -2670,7 +2670,9 @@ def slim_docx_file(
         doc_root_for_ft = None
         if not has_ft_in_src and "word/document.xml" in kept_names_low:
             try:
-                doc_root_for_ft = ET.fromstring(zin.read("word/document.xml"))
+                doc_root_for_ft = parse_safe_openxml_bytes(
+                    read_docx_member_bounded(zin, "word/document.xml")
+                )
             except Exception:
                 doc_root_for_ft = None
 
@@ -2752,9 +2754,10 @@ def save_docx_xml(
     valid_hl_rids = set()
     try:
         with zipfile.ZipFile(src_docx_path, "r") as _zpre:
+            _validate_docx_zip(_zpre)
             if "word/_rels/document.xml.rels" in _zpre.namelist():
                 valid_hl_rids = _extract_valid_hyperlink_rids_from_rels_bytes(
-                    _zpre.read("word/_rels/document.xml.rels")
+                    read_docx_member_bounded(_zpre, "word/_rels/document.xml.rels")
                 )
     except Exception:
         valid_hl_rids = set()

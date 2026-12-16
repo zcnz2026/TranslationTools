@@ -3,6 +3,10 @@
 *.env
 !.env.example
 **/app_settings.json
+*.key
+*.pem
+*signing_key*
+.private_keys/
 
 # 本地文档数据、语种库与测试目录（严禁提交）
 20[0-9][0-9]年*/
