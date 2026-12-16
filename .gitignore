@@ -1,0 +1,37 @@
+# 敏感凭据与本机个人配置文件（严禁提交至版本库）
+.env
+*.env
+!.env.example
+**/app_settings.json
+
+# 本地文档数据、语种库与测试目录（严禁提交）
+20[0-9][0-9]年*/
+[0-9]、*/
+*更新*/
+*剧本*/
+*排版*/
+摘*/
+*汇总*/
+*项目*/
+text-organization/
+*_测试输出/
+**/desktop.ini
+*.csv
+*.docx
+~$*.docx
+*.xlsx
+~$*.xlsx
+code_artifact.md
+整理 这里的所有需求*.md
+
+# 编译产物与 Python 缓存
+*.exe
+*.zip
+SHA256SUMS.txt
+__pycache__/
+*.py[cod]
+build/
+dist/
+ci_build_tmp/
+artifact_out/
+*.spec
