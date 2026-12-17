@@ -23,6 +23,7 @@ _CODE_ALIASES: Dict[str, str] = {
     "IN": "ID",
     "KR": "KO",
     "CR": "HT",
+    "HM": "HMN",
 }
 
 DEFAULT_LANGUAGES: List[Dict] = [
@@ -526,8 +527,9 @@ def detect_lang_code_from_hint(hint_text: str, entries: List[Dict]) -> str:
     if best_code and best_score[0] == 1:
         return best_code
 
-    # Check explicit code prefixes/tokens like "ES_...", "[ES]", "71 HI_38_...", "PO_..."
+    # Check explicit code prefixes/tokens like "ES_...", "[ES]", "71 HI_38_...", "okIN_...", "PO_..."
     known_codes = {e["code"]: e["code"] for e in entries}
+    known_codes.setdefault("EN", "EN")
     for alias, canon in _CODE_ALIASES.items():
         if alias not in known_codes:
             if canon in known_codes:
@@ -535,20 +537,29 @@ def detect_lang_code_from_hint(hint_text: str, entries: List[Dict]) -> str:
             elif canon in _DEFAULT_BY_CODE:
                 known_codes[alias] = canon
 
-    for m in re.finditer(r"(?:^|[\s\[\(\\/])([A-Za-z]{2,4})(?=[_\]\-])", s):
+    for m in re.finditer(r"(?:^|[\s\[\(\\/])(?:ok)?([A-Za-z]{2,4})(?=[_\]\-])", s):
         cand_raw = m.group(1)
         cand = cand_raw.upper()
-        # Require uppercase in filename when preceded by space (so '71 HI_38_' matches 'HI', not lowercase words)
-        if m.start() > 0 and s[m.start()] == " " and not cand_raw.isupper():
+        # Require uppercase code letters (so 'okIN_' -> 'IN' matches, while lowercase English words do not)
+        if not cand_raw.isupper():
+            continue
+        # Guard against English hymn abbreviations like "God_s words in HY_(...)" or "LS HY_(...)"
+        prefix_before = s[: m.start()]
+        if cand == "HY" and re.search(r"(?:^|[\s_])(?:in|LS)$", prefix_before, re.IGNORECASE):
             continue
         if cand in known_codes:
             return known_codes[cand]
 
-    m_lead = re.match(r"^\[?([A-Za-z]{2,4})\]?[_\-\s]", s)
+    m_lead = re.match(r"^(?:ok)?\[?([A-Za-z]{2,4})\]?[_\-\s]", s)
     if m_lead:
-        cand = m_lead.group(1).upper()
-        if cand in known_codes:
+        cand_raw = m_lead.group(1)
+        cand = cand_raw.upper()
+        if cand in known_codes and (cand_raw.isupper() or m_lead.group(0).startswith("[")):
             return known_codes[cand]
+
+    # Detect explicit English hint ("英文" / "英语") only when no non-EN trilingual keyword matched
+    if ("英文" in s or "英语" in s) and not re.search(r"中英[^\s_/\-.,;()\[\]【】]", s):
+        return "EN"
 
     return best_code
 

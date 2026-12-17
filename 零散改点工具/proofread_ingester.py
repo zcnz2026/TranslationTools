@@ -49,7 +49,9 @@ import step1_extract_and_diff  # noqa: E402
 from ai_client import ApiKeyPool, call_gemini_json  # noqa: E402
 from lang_punct_rules import (  # noqa: E402
     detect_effective_lang_code,
+    extract_leading_case_info,
     inspect_docx_files_punct,
+    is_case_checked_language,
     normalize_special_spaces_in_text,
     write_punct_inspection_docx_report,
 )
@@ -245,6 +247,7 @@ def _validate_proofread_rows(
     api_key: Union[str, List[str], ApiKeyPool] = "",
     model: str = "gemini-3.5-flash-lite",
     api_mode: str = "auto",
+    lang_code: str = "",
 ) -> Tuple[List[dict], List[Tuple[ProofreadRow, str]]]:
     """
     Step 2: Inspect all rows from one sheet/part:
@@ -252,6 +255,12 @@ def _validate_proofread_rows(
     """
     alerts: List[dict] = []
     active_edits: List[Tuple[ProofreadRow, str]] = []
+    sample_txts = [clean_cell_spaces(r.target) for r in rows[:30] if r.target]
+    case_enabled = is_case_checked_language(
+        lang_code=lang_code,
+        path_hints=[chapter_title],
+        text_samples=sample_txts,
+    )
 
     for idx, r in enumerate(rows):
         old_t = clean_cell_spaces(r.target)
@@ -275,19 +284,19 @@ def _validate_proofread_rows(
                 "new": new_t[:80],
             })
 
-        # 2. Trailing comma -> period: verify next row's first letter is capitalized
-        if _COMMA_END_RE.search(old_t) and _PERIOD_END_RE.search(new_t):
+        # 2. Trailing comma -> period: verify next row's first letter is capitalized (26 cased languages ONLY)
+        if case_enabled and _COMMA_END_RE.search(old_t) and _PERIOD_END_RE.search(new_t):
             if idx + 1 < len(rows):
                 nxt = rows[idx + 1]
                 nxt_txt = clean_cell_spaces(nxt.changes) or clean_cell_spaces(nxt.final) or clean_cell_spaces(nxt.target)
-                m_fl = _FIRST_LETTER_RE.match(nxt_txt)
-                if m_fl and m_fl.group(1).islower():
+                nxt_lead = extract_leading_case_info(nxt_txt, lang_code=lang_code)
+                if nxt_lead["kind"] == "LOWER":
                     alerts.append({
                         "chapter": chapter_title,
                         "sheet": r.sheet_name,
                         "row": r.row_number,
                         "type": "句号后首字母未大写",
-                        "detail": f"本行末尾由逗号改为句号，但下一行（第 {nxt.row_number} 行）首字母「{m_fl.group(1)}」仍为小写。",
+                        "detail": f"本行末尾由逗号改为句号，但下一行（第 {nxt.row_number} 行）首字母「{nxt_lead['first_char']}」仍为小写。",
                         "old": old_t[-40:],
                         "new": f"{new_t[-40:]} || 下一行：{nxt_txt[:40]}",
                     })
@@ -441,9 +450,19 @@ def run_proofread_ingestion_pipeline(
     if is_thai_lib:
         eff_lang_code = "TH"
     else:
+        lib_target_samples: List[str] = []
+        rows_by_rel_probe = getattr(lib_index, "rows_by_rel", {}) or {}
+        for rk_s in rel_keys_probe[:10]:
+            for r_it in (rows_by_rel_probe.get(rk_s) or [])[:8]:
+                t_s = str(r_it.get("target") or r_it.get("col3") or "").strip()
+                if t_s:
+                    lib_target_samples.append(t_s)
+            if len(lib_target_samples) >= 20:
+                break
         eff_lang_code = detect_effective_lang_code(
             lang_code,
             path_hints=[lib_p.name, str(lib_p)] + [str(rk) for rk in rel_keys_probe[:20]],
+            text_samples=lib_target_samples,
         )
 
     before_dir = out_d / "改前"
@@ -619,15 +638,24 @@ def run_proofread_ingestion_pipeline(
                 model=model,
                 api_mode=api_mode,
                 preserve_double_spaces=row_has_thai,
+                lang_code=eff_lang_code,
             )
             five_col_report_rows.extend(blocked_5col)
             for b_row in blocked_5col:
+                m_rn = re.search(r"第(\d+)行\s*$", str(b_row[0] or ""))
+                b_rn = int(m_rn.group(1)) if m_rn else 0
+                b_detail = str(b_row[1] or "")
+                b_type = (
+                    "大小写检查未通过（未替换）"
+                    if ("大小写错误" in b_detail or "大小写检查" in b_detail)
+                    else "列一致性校验未通过"
+                )
                 all_qa_alerts.append({
                     "chapter": ch_title,
                     "sheet": parsed.sheet_name,
-                    "row": 0,
-                    "type": "列一致性校验未通过",
-                    "detail": b_row[1],
+                    "row": b_rn,
+                    "type": b_type,
+                    "detail": b_detail,
                 })
 
             accepted_by_row_id: Dict[int, str] = {}
@@ -641,14 +669,17 @@ def run_proofread_ingestion_pipeline(
                     warn_joined = "；".join(warns)
                     five_col_report_rows.append(
                         make_proofread_5col_row(
-                            item["source_pos"], "改后异常提醒：" + warn_joined, pr_obj, preserve_double_spaces=row_has_thai
+                            item["source_pos"],
+                            "已替换（请核查提醒）：" + warn_joined,
+                            pr_obj,
+                            preserve_double_spaces=row_has_thai,
                         )
                     )
                     all_qa_alerts.append({
                         "chapter": ch_title,
                         "sheet": parsed.sheet_name,
                         "row": pr_obj.row_number,
-                        "type": "改前改后对比提醒",
+                        "type": "改前改后对比提醒（已替换）",
                         "detail": warn_joined,
                     })
 

@@ -236,7 +236,7 @@ try:
 except ImportError:
     _updater_mod = None
 
-RAW_APP_VERSION = "2.2.0"
+RAW_APP_VERSION = "2.2.1"
 APP_VERSION = f"v{RAW_APP_VERSION}"
 check_for_updates = getattr(_updater_mod, "check_for_updates", None)
 download_and_apply_update = getattr(_updater_mod, "download_and_apply_update", None)
@@ -10309,8 +10309,8 @@ def _run_frozen_self_test() -> int:
     from ai_client import format_friendly_api_error as _ai_friendly_err
     from ai_client import local_align_col3_spans
 
-    if RAW_APP_VERSION != "2.2.0":
-        raise RuntimeError(f"RAW_APP_VERSION expected '2.2.0', got {RAW_APP_VERSION!r}")
+    if RAW_APP_VERSION != "2.2.1":
+        raise RuntimeError(f"RAW_APP_VERSION expected '2.2.1', got {RAW_APP_VERSION!r}")
 
     is_frozen = bool(getattr(sys, "frozen", False))
     if is_frozen and hasattr(sys, "_MEIPASS"):
@@ -10486,7 +10486,7 @@ def _run_frozen_self_test() -> int:
             raise RuntimeError("pipeline.resolve_sc1_input_docx_list missing in self-test")
 
         upd_ver = str(getattr(_upd_test, "APP_VERSION", "")).lstrip("vV")
-        expected_vers = ("2.2.0",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0", "2.0.1", "2.0.2", "2.0.3", "2.0.4", "2.0.5", "2.0.6", "2.0.7", "2.0.8", "2.0.9", "2.1.0", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.1.9", "2.2.0")
+        expected_vers = ("2.2.1",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0", "2.0.1", "2.0.2", "2.0.3", "2.0.4", "2.0.5", "2.0.6", "2.0.7", "2.0.8", "2.0.9", "2.1.0", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.1.9", "2.2.0", "2.2.1")
         if upd_ver not in expected_vers:
             raise RuntimeError(f"updater.APP_VERSION mismatch: {getattr(_upd_test, 'APP_VERSION', None)!r}")
         if is_frozen or (base_d / "typeset_registrar.py").is_file():
@@ -10887,6 +10887,144 @@ def _run_frozen_self_test() -> int:
         raise RuntimeError("normalize_proxy_setting bare host:port normalization failed")
     if not callable(getattr(_ai_pool_test, "check_network_health", None)):
         raise RuntimeError("ai_client.check_network_health missing in self-test")
+
+    # Verify 36-language capitalization classification & Policy A (replace+report) / Policy B (block+report)
+    from lang_punct_rules import detect_effective_lang_code as _det_lang_st
+    from lang_punct_rules import is_case_checked_language as _is_case_lang_st
+    from library_ingester import evaluate_proofread_sheet_rows as _eval_pr_st
+    from sheets_reader import ParsedSheetData as _PSD_ST, ProofreadRow as _PR_ST
+
+    _EXPECTED_36_LANGS = [
+        ("英文", "EN", True),
+        ("菲语", "TL", True),
+        ("法语", "FR", True),
+        ("格鲁吉亚", "KA", False),
+        ("俄语", "RU", True),
+        ("韩语", "KO", False),
+        ("西语", "ES", True),
+        ("尼泊尔", "NE", False),
+        ("苗语", "HMN", True),
+        ("斯洛伐克", "SK", True),
+        ("罗语", "RO", True),
+        ("阿拉伯语", "AR", False),
+        ("缅甸", "MY", False),
+        ("保加利亚", "BG", True),
+        ("亚美尼亚", "HY", True),
+        ("波语", "PL", True),
+        ("斯瓦希里", "SW", True),
+        ("克利奥", "HT", True),
+        ("越南语", "VI", True),
+        ("乌克兰", "UK", True),
+        ("葡语", "PT", True),
+        ("意大利语", "IT", True),
+        ("泰语", "TH", False),
+        ("高棉", "KM", False),
+        ("立陶宛", "LT", True),
+        ("印地语", "HI", False),
+        ("塞尔维亚", "SR", True),
+        ("马扎尔语", "HU", True),
+        ("荷兰", "NL", True),
+        ("希伯来", "HE", False),
+        ("印尼语", "ID", True),
+        ("希腊语", "GR", True),
+        ("德语", "DE", True),
+        ("克罗地亚", "HR", True),
+        ("蒙语", "MN", True),
+        ("老挝", "LO", False),
+    ]
+    for _cn_hint, _exp_code, _exp_cased in _EXPECTED_36_LANGS:
+        _got_code = _det_lang_st("", path_hints=[_cn_hint])
+        if _got_code != _exp_code:
+            raise RuntimeError(f"36-lang hint detection mismatch for {_cn_hint!r}: expected {_exp_code!r}, got {_got_code!r}")
+        if _is_case_lang_st(_exp_code) != _exp_cased or _is_case_lang_st("", path_hints=[_cn_hint]) != _exp_cased:
+            raise RuntimeError(f"36-lang case flag mismatch for {_cn_hint} ({_exp_code}): expected {_exp_cased}")
+
+    # Verify Georgian Mkhedruli Unicode quirk protection & `okIN_... in HY_...` filename protection
+    if _is_case_lang_st("", text_samples=["ეს არის ქართული ტექსტი, რომელიც არ იცვლება."]):
+        raise RuntimeError("Georgian Mkhedruli text sample must NOT be treated as case-sensitive")
+    if _det_lang_st("", path_hints=["okIN_Sample_words in HY_(UP 10 words)_20261121.docx"]) != "ID":
+        raise RuntimeError("Filename `okIN_... in HY_...` must resolve to ID, not HY")
+
+    # Policy A: Row 1 changes comma -> period (Row 1 itself is valid), Row 2 unedited and lowercase -> Row 1 REPLACED + warns
+    _psd_pol_a = _PSD_ST(
+        source="EN_sheet.xlsx",
+        sheet_name="Sheet1",
+        header_row_idx=0,
+        column_indices={"cn": 0, "en": 1, "target": 2, "final": 3, "changes": 4},
+        rows=[
+            _PR_ST(2, "第一句。", "First clause.", "First clause,", "First clause.", "First clause.", "Sheet1"),
+            _PR_ST(3, "第二句。", "Second sentence.", "second sentence.", "", "second sentence.", "Sheet1"),
+        ],
+    )
+    _rep_a, _blk_a = _eval_pr_st(_psd_pol_a, lang_code="EN")
+    if len(_rep_a) != 1 or len(_blk_a) != 0 or not any("下一行" in w and "小写" in w for w in _rep_a[0]["warnings"]):
+        raise RuntimeError(f"Policy A cross-row replace+warn self-test failed: rep={_rep_a}, blk={_blk_a}")
+
+    # Policy B (3a / 3b / 4): Current row itself has capitalization error -> BLOCKED (not replaced) + reported
+    _psd_pol_b = _PSD_ST(
+        source="EN_sheet.xlsx",
+        sheet_name="Sheet1",
+        header_row_idx=0,
+        column_indices={"cn": 0, "en": 1, "target": 2, "final": 3, "changes": 4},
+        rows=[
+            # Row 2: lowercase sentence start -> block
+            _PR_ST(2, "开头句。", "Opening sentence.", "Opening sentence.", "opening sentence now.", "opening sentence now.", "Sheet1"),
+            # Row 3: ends with comma (unedited)
+            _PR_ST(3, "前半句，", "When morning came,", "When morning came,", "", "When morning came,", "Sheet1"),
+            # Row 4: after comma, same leading word capitalized -> block
+            _PR_ST(4, "后半句。", "and everyone arrived.", "and everyone arrived.", "And everyone arrived.", "And everyone arrived.", "Sheet1"),
+            # Row 5: intra-row period followed by lowercase -> block
+            _PR_ST(5, "两句话。", "They arrived. They rested.", "They arrived, they rested.", "They arrived. they rested.", "They arrived. they rested.", "Sheet1"),
+            # Row 6: valid quoted dialogue tag after `?` -> allow!
+            _PR_ST(6, "对话句。", '"Where now?" asked Tom.', '"Where?" asked Tom.', '"Where now?" asked Tom.', '"Where now?" asked Tom.', "Sheet1"),
+        ],
+    )
+    _rep_b, _blk_b = _eval_pr_st(_psd_pol_b, lang_code="EN")
+    if len(_rep_b) != 1 or _rep_b[0]["row"].row_number != 6 or len(_blk_b) != 3:
+        raise RuntimeError(f"Policy B self-error block+report self-test failed: rep={_rep_b}, blk={_blk_b}")
+
+    # Armenian (`HY`) & Greek (`GR`) & Georgian (`KA`) punctuation/case verification
+    _psd_hy = _PSD_ST(
+        source="HY_sheet.xlsx",
+        sheet_name="Sheet1",
+        header_row_idx=0,
+        column_indices={"cn": 0, "en": 1, "target": 2, "final": 3, "changes": 4},
+        rows=[
+            # Armenian `.` is semicolon (lowercase after `.` is VALID!), while `։` (U+0589) is period (lowercase after `։` is BLOCKED!)
+            _PR_ST(2, "亚美分号句。", "Clause one; clause two.", "Առաջին մաս, երկրորդ մաս։", "Առաջին մաս. երկրորդ մաս։", "Առաջին մաս. երկրորդ մաս։", "Sheet1"),
+            _PR_ST(3, "亚美句号错。", "Sent one. Sent two.", "Առաջին նախադասություն, երկրորդ մաս։", "Առաջին նախադասություն։ երկրորդ մաս։", "Առաջին նախադասություն։ երկրորդ մաս։", "Sheet1"),
+        ],
+    )
+    _rep_hy, _blk_hy = _eval_pr_st(_psd_hy, lang_code="HY")
+    if len(_rep_hy) != 1 or _rep_hy[0]["row"].row_number != 2 or len(_blk_hy) != 1:
+        raise RuntimeError(f"Armenian HY semicolon vs full-stop case check failed: rep={_rep_hy}, blk={_blk_hy}")
+
+    _psd_gr = _PSD_ST(
+        source="GR_sheet.xlsx",
+        sheet_name="Sheet1",
+        header_row_idx=0,
+        column_indices={"cn": 0, "en": 1, "target": 2, "final": 3, "changes": 4},
+        rows=[
+            # Greek `;` is question mark (SENT): lowercase after `;` inside row must be BLOCKED!
+            _PR_ST(2, "腊语问号错。", "Why now? Because it is time.", "Γιατί τώρα, επειδή ήρθε η ώρα.", "Γιατί τώρα; επειδή ήρθε η ώρα.", "Γιατί τώρα; επειδή ήρθε η ώρα.", "Sheet1"),
+        ],
+    )
+    _rep_gr, _blk_gr = _eval_pr_st(_psd_gr, lang_code="GR")
+    if len(_rep_gr) != 0 or len(_blk_gr) != 1:
+        raise RuntimeError(f"Greek GR question-mark `;` case check failed: rep={_rep_gr}, blk={_blk_gr}")
+
+    _psd_ka = _PSD_ST(
+        source="KA_sheet.xlsx",
+        sheet_name="Sheet1",
+        header_row_idx=0,
+        column_indices={"cn": 0, "en": 1, "target": 2, "final": 3, "changes": 4},
+        rows=[
+            _PR_ST(2, "格鲁吉亚句。", "First sentence. Second sentence.", "პირველი ნაწილი, მეორე ნაწილი.", "პირველი ნაწილი. მეორე ნაწილი.", "პირველი ნაწილი. მეორე ნაწილი.", "Sheet1"),
+        ],
+    )
+    _rep_ka, _blk_ka = _eval_pr_st(_psd_ka, lang_code="KA")
+    if len(_rep_ka) != 1 or len(_blk_ka) != 0:
+        raise RuntimeError(f"Georgian KA non-cased bypass failed: rep={_rep_ka}, blk={_blk_ka}")
 
     return 0
 

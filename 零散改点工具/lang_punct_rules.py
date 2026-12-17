@@ -181,6 +181,7 @@ _CODE_ALIASES: Dict[str, str] = {
     "IN": "ID",
     "KR": "KO",
     "CR": "HT",
+    "HM": "HMN",
     "IW": "HE",
     "KH": "KM",
     "CAM": "KM",
@@ -196,11 +197,11 @@ _CODE_ALIASES: Dict[str, str] = {
 
 _KNOWN_CODES = frozenset(item["code"] for item in DEFAULT_LANGUAGES) | frozenset({"EN", "ZH"})
 
-# Filename token pattern: e.g. `FR_37_...`, `27 FR_God_s...`, `10 (clean) ES_WDX...`, `审核定稿 13 SK_...`
+# Filename token pattern: e.g. `FR_37_...`, `okIN_...`, `27 FR_...`, `10 (clean) ES_WDX...`, `审核定稿 13 SK_...`
 _FILENAME_CODE_TOKEN_RE = re.compile(
-    r"(?:^|[\s_\-\(\)\[\]【】])"
-    r"(FR|PT|ES|DE|IT|GR|EL|RU|UK|UA|KO|KR|JA|TH|VI|ID|MS|TL|FP|FIL|MY|KM|KH|LO|AR|TR|FA|HE|IW|"
-    r"HI|NE|UR|BN|TA|PA|TE|MR|PL|PO|NL|RO|CS|CZ|SK|HU|BG|SR|HR|SL|LT|SV|MN|HMN|SW|HT|CR|AM|HY|KA)"
+    r"(?:^|[\s_\-\(\)\[\]【】])(?:ok)?"
+    r"(EN|FR|PT|ES|DE|IT|GR|EL|RU|UK|UA|KO|KR|JA|TH|VI|ID|IN|MS|TL|FP|FIL|MY|KM|KH|LO|AR|TR|FA|HE|IW|"
+    r"HI|NE|UR|BN|TA|PA|TE|MR|PL|PO|NL|RO|CS|CZ|SK|HU|BG|SR|HR|SL|LT|SV|MN|HMN|HM|SW|HT|CR|AM|HY|KA)"
     r"(?=[_\-\s\(\)\[\].]|$)"
 )
 
@@ -212,7 +213,7 @@ _MYANMAR_RE = re.compile(r"[\u1000-\u109F]")
 _HANGUL_RE = re.compile(r"[\uAC00-\uD7AF]")
 _KANA_RE = re.compile(r"[\u3040-\u30FF]")
 _ARMENIAN_RE = re.compile(r"[\u0530-\u058F]")
-_GEORGIAN_RE = re.compile(r"[\u10A0-\u10FF]")
+_GEORGIAN_RE = re.compile(r"[\u10A0-\u10FF\u1C90-\u1CBF\u2D00-\u2D2F]")
 _HEBREW_RE = re.compile(r"[\u0590-\u05FF]")
 _ARABIC_RE = re.compile(r"[\u0600-\u06FF]")
 _TAMIL_RE = re.compile(r"[\u0B80-\u0BFF]")
@@ -308,9 +309,12 @@ def detect_effective_lang_code(
         if not h:
             continue
         name = Path(str(h)).name
-        m = _FILENAME_CODE_TOKEN_RE.search(name)
-        if m:
-            cand = normalize_lang_code(m.group(1))
+        for m in _FILENAME_CODE_TOKEN_RE.finditer(name):
+            raw_tok = m.group(1)
+            prefix_before = name[: m.start()]
+            if raw_tok == "HY" and re.search(r"(?:^|[\s_])(?:in|LS)$", prefix_before, re.IGNORECASE):
+                continue
+            cand = normalize_lang_code(raw_tok)
             if cand in _KNOWN_CODES:
                 return cand
 
@@ -321,6 +325,372 @@ def detect_effective_lang_code(
                 return det
 
     return norm
+
+
+# ---------------------------------------------------------------------------
+# 2B. Per-Language Capitalization Registry & Sentence Case Inspection (36+ Languages)
+# ---------------------------------------------------------------------------
+
+# 26 user-confirmed case-sensitive languages (+ standard cased European/Latin registry codes):
+#   英文(EN), 菲语(TL), 法语(FR), 俄语(RU), 西语(ES), 苗语(HMN), 斯洛伐克(SK), 罗语(RO),
+#   保加利亚(BG), 亚美尼亚(HY), 波语(PL), 斯瓦希里(SW), 克利奥(HT), 越南语(VI), 乌克兰(UK),
+#   葡语(PT), 意大利语(IT), 立陶宛(LT), 塞尔维亚(SR), 马扎尔语(HU), 荷兰(NL), 印尼语(ID),
+#   希腊语(GR), 德语(DE), 克罗地亚(HR), 蒙语(MN)
+CASE_SENSITIVE_LANG_CODES = frozenset({
+    "EN", "TL", "FR", "RU", "ES", "HMN", "SK", "RO", "BG", "HY",
+    "PL", "SW", "HT", "VI", "UK", "PT", "IT", "LT", "SR", "HU",
+    "NL", "ID", "GR", "DE", "HR", "MN",
+    # Other standard cased languages in registry
+    "CS", "SL", "SV", "TR", "MS",
+})
+
+# 10 user-confirmed non-case languages (+ other unicameral scripts in registry):
+#   格鲁吉亚(KA), 韩语(KO), 尼泊尔(NE), 阿拉伯语(AR), 缅甸(MY), 泰语(TH), 高棉(KM),
+#   印地语(HI), 希伯来(HE), 老挝(LO)
+NON_CASE_LANG_CODES = frozenset({
+    "KA", "KO", "NE", "AR", "MY", "TH", "KM", "HI", "HE", "LO",
+    # Other unicameral scripts in registry
+    "JA", "ZH", "FA", "UR", "BN", "TA", "PA", "TE", "MR", "AM",
+})
+
+_NON_CASED_SCRIPT_CHAR_RE = re.compile(
+    r"[\u0590-\u06FF\u0750-\u08FF\u0900-\u0DFF\u0E00-\u0EFF\u1000-\u10FF"
+    r"\u1200-\u137F\u1780-\u17FF\u1C90-\u1CBF\u2D00-\u2D2F\u3040-\u30FF"
+    r"\u3400-\u9FFF\uAC00-\uD7AF]"
+)
+
+
+def is_georgian_char(ch: str) -> bool:
+    """
+    Modern Georgian Mkhedruli (`U+10D0..U+10FA`) is unicameral in standard prose,
+    even though Unicode 11.0 mapped Mtavruli (`U+1C90..U+1CBF`) causing Python `.islower()`
+    to return `True`. Explicitly exclude all Georgian blocks from cased checks!
+    """
+    if not ch:
+        return False
+    cp = ord(ch[0])
+    return (0x10A0 <= cp <= 0x10FF) or (0x1C90 <= cp <= 0x1CBF) or (0x2D00 <= cp <= 0x2D2F)
+
+
+def is_cased_lower(ch: str) -> bool:
+    if not ch or is_georgian_char(ch):
+        return False
+    c = ch[0]
+    return c.isalpha() and c != c.upper() and c == c.lower()
+
+
+def is_cased_upper(ch: str) -> bool:
+    if not ch or is_georgian_char(ch):
+        return False
+    c = ch[0]
+    return c.isalpha() and (c.isupper() or c.istitle()) and c != c.lower()
+
+
+def is_cased_letter(ch: str) -> bool:
+    return is_cased_lower(ch) or is_cased_upper(ch)
+
+
+def is_case_checked_language(
+    lang_code: str = "",
+    path_hints: Sequence[Union[str, Path]] = (),
+    text_samples: Sequence[str] = (),
+) -> bool:
+    """
+    Determine whether capitalization checks apply to the target language:
+      - Returns `False` for all 10 non-case languages (`KA`, `KO`, `NE`, `AR`, `MY`, `TH`, `KM`, `HI`, `HE`, `LO`)
+        and any unicameral script sample.
+      - Returns `True` for all 26 case-sensitive languages (`EN`, `TL`, `FR`, `RU`, `ES`, `HMN`, `SK`, `RO`,
+        `BG`, `HY`, `PL`, `SW`, `HT`, `VI`, `UK`, `PT`, `IT`, `LT`, `SR`, `HU`, `NL`, `ID`, `GR`, `DE`, `HR`, `MN`).
+    """
+    eff = detect_effective_lang_code(lang_code=lang_code, path_hints=path_hints, text_samples=text_samples)
+    if eff in NON_CASE_LANG_CODES:
+        return False
+    if eff in CASE_SENSITIVE_LANG_CODES:
+        return True
+
+    sample_blob = "\n".join(str(x or "")[:600] for x in text_samples if x)[:4000]
+    if sample_blob:
+        non_cased_cnt = len(_NON_CASED_SCRIPT_CHAR_RE.findall(sample_blob))
+        cased_cnt = sum(1 for ch in sample_blob if is_cased_letter(ch))
+        if non_cased_cnt > 0 and non_cased_cnt >= cased_cnt:
+            return False
+        if cased_cnt > 0:
+            return True
+    return False
+
+
+_CASE_CLOSING_WRAPPERS = '”"’\'」』）)》】»“„›］]}'
+_CASE_SENT_END_DEFAULT = frozenset(".?!。？！…။।॥។۔؟።։")
+_CASE_CLAUSE_END_DEFAULT = frozenset(",;:，；：、—–-၊")
+
+_LEADING_ELLIPSIS_RE = re.compile(
+    r'^\s*[“”"‘’\'«»„‟‚‹›\(\[\{（【—–\-―¿¡\s]*(?:…|\.{2,}|\.\s+\.\s+\.|\[\s*(?:…|\.{2,})\s*\]|\(\s*(?:…|\.{2,})\s*\))'
+)
+_LEADING_FOOTNOTE_INDEX_RE = re.compile(
+    r"^\s*(?:\[\s*[0-9A-Za-zԱ-Ֆա-ֆА-Яа-яΑ-Ωα-ω]{1,3}\s*\]|[0-9]{1,3}[\.\)]|[a-zա-ֆ][\.\)])\s+(?=\S)"
+)
+_OPENING_QUOTE_CHARS = frozenset('“"‘\'«„‟‚‹「『')
+_LEADING_NON_WORD_CHARS = '“”"‘’\'«»„‟‚‹›「」『』()[]{}（）【】〔〕—–-―¿¡*• \t\r\n'
+_DUTCH_APOSTROPHE_START_RE = re.compile(r"^\s*[“\"«„‘\(\[\s]*['’][stST]\s+([A-ZÀ-ÖØ-Þ])")
+
+
+def classify_sentence_or_clause_end_for_lang(
+    text: str,
+    lang_code: str = "",
+) -> Tuple[str, str]:
+    """
+    Language-aware ending punctuation classifier (ignoring trailing closing quotes/brackets):
+      - Greek (`GR`): `;` and `;` (`U+037E`) are question marks (`SENT`), while `·` (`U+0387`) / `·` are semicolons (`CLAUSE`).
+      - Armenian (`HY`): `։` (`U+0589`) is full stop (`SENT`), while `.` (`U+002E`), `․` (`U+2024`), `՝` (`U+055D`), `,` are `CLAUSE`;
+        if an Armenian row has no trailing clause punctuation and contains `՞` (`U+055E`) or `՜` (`U+055C`) in its final clause, treat as `SENT`.
+      - Default: `. ? ! …` -> `SENT`, `, ; : —` -> `CLAUSE`.
+    """
+    eff = normalize_lang_code(lang_code)
+    s = (text or "").strip().rstrip(_CASE_CLOSING_WRAPPERS).rstrip()
+    if not s:
+        return "NONE", ""
+    # Strip trailing bracketed footnote markers like `([1])` or `[a]` before checking sentence punctuation if punctuation preceded it,
+    # or inside `s` if footnote is at end after punctuation
+    s_clean = re.sub(r"\s*(?:\(\[[0-9A-Za-zԱ-Ֆա-ֆ]+\]\)|\[[0-9A-Za-zԱ-Ֆա-ֆ]+\])\s*$", "", s).rstrip(_CASE_CLOSING_WRAPPERS).rstrip()
+    if s_clean:
+        s = s_clean
+    last_ch = s[-1]
+
+    if eff == "GR":
+        if last_ch in (".", "!", ";", "\u037E", "?", "…"):
+            return "SENT", last_ch
+        if last_ch in (",", "\u0387", "\u00B7", ":", "—", "–", "-"):
+            return "CLAUSE", last_ch
+        return "NONE", ""
+
+    if eff == "HY":
+        if last_ch in ("\u0589", "!", "?", "…"):
+            return "SENT", last_ch
+        if last_ch in (",", ".", "\u2024", "\u055D", ";", ":", "—", "–", "-"):
+            return "CLAUSE", last_ch
+        # Armenian question (`՞` U+055E) & exclamation (`՜` U+055C) sit on the stressed vowel inside the word, not at the end!
+        tail_clause = s.rsplit(",", 1)[-1]
+        if "\u055E" in tail_clause:
+            return "SENT", "\u055E"
+        if "\u055C" in tail_clause:
+            return "SENT", "\u055C"
+        return "NONE", ""
+
+    if last_ch in _CASE_SENT_END_DEFAULT:
+        return "SENT", last_ch
+    if last_ch in _CASE_CLAUSE_END_DEFAULT:
+        return "CLAUSE", last_ch
+    return "NONE", ""
+
+
+def ends_with_strict_sentence_stop(text: str, lang_code: str = "") -> Tuple[bool, str]:
+    """
+    Return `(True, punct)` ONLY when `text` ends with a definitive sentence-ending stop
+    that requires the next sentence to start with an uppercase letter (excludes trailing ellipsis `…` / `...`
+    and common mid-sentence abbreviations like `e.g.`, `i.e.`, `Mr.`, `Dr.`, `vs.`).
+    """
+    s_raw = (text or "").strip().rstrip(_CASE_CLOSING_WRAPPERS).rstrip()
+    if not s_raw:
+        return False, ""
+    if s_raw.endswith("…") or s_raw.endswith(".."):
+        return False, ""
+    kind, p = classify_sentence_or_clause_end_for_lang(text, lang_code=lang_code)
+    if kind != "SENT" or p == "…":
+        return False, ""
+    if p == ".":
+        m_w = re.search(r"([0-9A-Za-zÀ-ÖØ-öø-ÿĀ-žА-Яа-яЁёЄІЇҐєіїґЂЉЊЋЏђљњћџӨҮөүΑ-Ωα-ωΆ-ώԱ-Ֆա-ֆ\.]+)\.$", s_raw)
+        if m_w:
+            tok = m_w.group(1)
+            if tok.isdigit() or _is_known_abbreviation_before_dot(tok):
+                return False, ""
+    return True, p
+
+
+def extract_leading_case_info(text: str, lang_code: str = "") -> Dict[str, Any]:
+    """
+    Inspect the leading alphabetic token of `text`:
+      `{"kind": "LOWER"|"UPPER"|"ELLIPSIS"|"DIGIT"|"NONE", "first_char": str, "first_word": str, "opened_quote": bool}`
+    """
+    s = (text or "").strip()
+    if not s:
+        return {"kind": "NONE", "first_char": "", "first_word": "", "opened_quote": False}
+
+    if _LEADING_ELLIPSIS_RE.match(s):
+        return {"kind": "ELLIPSIS", "first_char": "…", "first_word": "", "opened_quote": False}
+
+    eff = normalize_lang_code(lang_code)
+    if eff == "NL":
+        m_nl = _DUTCH_APOSTROPHE_START_RE.match(s)
+        if m_nl:
+            ch_u = m_nl.group(1)
+            return {"kind": "UPPER", "first_char": ch_u, "first_word": ch_u, "opened_quote": any(c in _OPENING_QUOTE_CHARS for c in s[:3])}
+
+    # Skip leading footnote index like `a. The original...` or `ա. Բնագիր...` ONLY when followed by an uppercase sentence start
+    m_fn = _LEADING_FOOTNOTE_INDEX_RE.match(s)
+    if m_fn:
+        rem_after_fn = s[m_fn.end() :].lstrip(_LEADING_NON_WORD_CHARS)
+        if rem_after_fn and is_cased_upper(rem_after_fn[0]):
+            s = s[m_fn.end() :]
+
+    opened_quote = False
+    i = 0
+    n = len(s)
+    while i < n and s[i] in _LEADING_NON_WORD_CHARS:
+        if s[i] in _OPENING_QUOTE_CHARS:
+            opened_quote = True
+        i += 1
+
+    if i >= n:
+        return {"kind": "NONE", "first_char": "", "first_word": "", "opened_quote": opened_quote}
+
+    first_ch = s[i]
+    if first_ch.isdigit():
+        return {"kind": "DIGIT", "first_char": first_ch, "first_word": "", "opened_quote": opened_quote}
+
+    # Extract full first word
+    j = i
+    while j < n and (s[j].isalpha() or s[j] in ("'", "’", "-")):
+        j += 1
+    first_word = s[i:j].strip("'’-") or first_ch
+
+    if is_cased_lower(first_ch):
+        return {"kind": "LOWER", "first_char": first_ch, "first_word": first_word, "opened_quote": opened_quote}
+    if is_cased_upper(first_ch):
+        return {"kind": "UPPER", "first_char": first_ch, "first_word": first_word, "opened_quote": opened_quote}
+    return {"kind": "NONE", "first_char": first_ch, "first_word": first_word, "opened_quote": opened_quote}
+
+
+# Multilingual abbreviations whose trailing `.` does NOT force the next word to be uppercase
+_KNOWN_ABBREV_STEMS = frozenset({
+    # English / International
+    "etc", "vs", "cf", "al", "approx", "ca", "chap", "ch", "vol", "vols", "no", "nos",
+    "fig", "figs", "eq", "sec", "art", "arts", "par", "pp", "pg", "ed", "eds", "trans",
+    "rev", "st", "mr", "mrs", "ms", "dr", "prof", "jr", "sr", "inc", "ltd", "co", "corp",
+    # French / Spanish / Portuguese / Italian / Romanian
+    "env", "av", "apr", "fasc", "fév", "janv", "juill", "sept", "oct", "nov", "déc",
+    "pág", "págs", "núm", "cap", "caps", "aprox", "ud", "uds", "sra", "srta", "dra", "sto", "sta",
+    "ecc", "es", "pag", "pagg", "cfr", "dott", "sig", "sigg", "urm", "nr", "cca", "dl", "dna", "sf",
+    # German / Dutch
+    "usw", "bzw", "vgl", "ggf", "evtl", "inkl", "exkl", "zzgl", "abs", "sog", "bspw",
+    "enz", "bijv", "blz", "dhr", "mevr", "ds",
+    # Polish / Slovak / Czech / Croatian / Serbian / Lithuanian / Hungarian
+    "itd", "itp", "np", "tj", "tzn", "tzw", "ok", "ul", "św", "mgr", "inż", "str", "rozdz",
+    "rys", "pkt", "ust", "poz", "atd", "atď", "apod", "např", "napr", "mj", "roč", "sv",
+    "odd", "odst", "písm", "zv", "št", "npr", "sl", "br", "izd",
+    "pvz", "tūkst", "mln", "sky", "psl", "žr",
+    "stb", "pl", "kb", "uo", "ld", "szerk", "évf", "sz",
+    # Indonesian / Tagalog / Vietnamese / Swahili
+    "hlm", "dst", "dll", "dsb", "dkk", "tgl", "bln", "thn", "hal", "gng", "atbp", "blg", "mf", "nk",
+    # Russian / Ukrainian / Bulgarian / Serbian Cyrillic / Mongolian
+    "г", "гг", "в", "вв", "см", "ср", "стр", "рис", "табл", "гл", "разд", "п", "пп",
+    "др", "пр", "им", "обл", "ул", "д", "кв", "тыс", "млн", "млрд", "руб", "коп", "мин", "сек",
+    "год", "ст", "тис", "мэт", "орч", "зур",
+    # Greek / Armenian
+    "κλπ", "δηλ", "σελ", "κεφ", "βλ", "πρβλ", "πχ",
+    "թ", "եբր", "հմմտ", "էջ",
+})
+
+
+def _is_known_abbreviation_before_dot(token_without_final_dot: str) -> bool:
+    t = (token_without_final_dot or "").strip()
+    if not t:
+        return False
+    # Multi-period abbreviation like `e.g`, `i.e`, `v.v`, `т.е`, `т.д`, `κ.λπ`, `κ.ο.κ`, `z.B`, `u.a`, `t.j`
+    if "." in t:
+        parts = [p for p in t.split(".") if p]
+        if parts and all(len(p) <= 4 for p in parts):
+            return True
+    # Single-letter initial (`A.`, `B.`, `г.`, `թ.`)
+    if len(t) == 1 and t.isalpha():
+        return True
+    return t.lower() in _KNOWN_ABBREV_STEMS
+
+
+def find_intra_row_lowercase_after_sent_end(
+    old_text: str,
+    new_text: str,
+    lang_code: str = "",
+) -> List[str]:
+    """
+    Scan `new_text` for internal sentence-ending punctuation (`. ? !`, or `;`/`;` in `GR`, or `։` in `HY`)
+    followed by whitespace and a lowercase sentence-initial letter (Scenario 4 — blocks replacement).
+    Excludes:
+      - Ellipses (`...`, `…`)
+      - Digits/ordinals before `.` (`5. mája`, `1992. április`, `1.5`)
+      - Single-letter initials and multilingual abbreviations (`etc.`, `e.g.`, `v.v.`, `т.д.`, `κ.λπ.`)
+      - Quoted question/exclamation followed by lowercase speech-attribution tags (`"Where?" asked he`, `«Куда?» — спросил он`)
+      - Pre-existing `<word_before>. <word_after>` abbreviations carried over unchanged from `old_text`
+      - Dutch `'s` / `'t` sentence starts (`'s Morgens`).
+    """
+    s = (new_text or "").strip()
+    if not s:
+        return []
+    eff = normalize_lang_code(lang_code)
+    old_s = (old_text or "").strip()
+
+    if eff == "HY":
+        # In Armenian, `.` is semicolon/colon (`CLAUSE`, followed by lowercase!); ONLY `։` (U+0589) is full stop!
+        sent_pat = re.compile(r"(\u0589)([”\"’'»\)\]]*)(\s+)(\S+)")
+    elif eff == "GR":
+        sent_pat = re.compile(r"(\.|!|;|\u037E|\?)([”\"’'»\)\]]*)(\s+)(\S+)")
+    else:
+        sent_pat = re.compile(r"(\.|!|\?)([”\"’'»\)\]]*)(\s+)(\S+)")
+
+    findings: List[str] = []
+    for m in sent_pat.finditer(s):
+        punct = m.group(1)
+        closing_q = m.group(2)
+        ws = m.group(3)
+        after_start = m.start(4)
+
+        # 1. Exclude multi-dot ellipsis (`...`, `..`) or adjacent `…`
+        if punct == ".":
+            if (m.start(1) > 0 and s[m.start(1) - 1] in (".", "…")) or (
+                m.end(1) < len(s) and s[m.end(1)] in (".", "…")
+            ):
+                continue
+
+        # 2. Exclude ordinals (`1992. április`, `5. mája`) and abbreviations before `.`
+        prev_word = ""
+        if punct == ".":
+            before_slice = s[: m.start(1)]
+            m_prev = re.search(
+                r"([0-9A-Za-zÀ-ÖØ-öø-ÿĀ-žА-Яа-яЁёЄІЇҐєіїґЂЉЊЋЏђљњћџӨҮөүΑ-Ωα-ωΆ-ώԱ-Ֆա-ֆ\.]+)$",
+                before_slice,
+            )
+            if m_prev:
+                prev_word = m_prev.group(1)
+                if prev_word.isdigit() or any(ch.isdigit() for ch in prev_word):
+                    continue
+                if _is_known_abbreviation_before_dot(prev_word):
+                    continue
+
+        # 3. Exclude quoted `?` / `!` / `;(GR)` followed by lowercase dialogue attribution (`"Where?" asked John`, `«Où ?» dit-il`, `«Куда?» — спросил он`)
+        tail_sub = s[after_start:]
+        if punct in ("?", "!", ";", "\u037E"):
+            if any(q in closing_q for q in '”"»’\'') or tail_sub.startswith(("—", "–", "-")):
+                continue
+
+        # 4. Inspect the leading token of `tail_sub`
+        lead = extract_leading_case_info(tail_sub, lang_code=eff)
+        if lead["kind"] != "LOWER":
+            continue
+
+        # 5. For `.`, if the exact `<prev_word>.<closing_q> <next_word>` already existed unchanged in `old_text`
+        #    and `prev_word` is short (<= 5 chars, likely a local/domain abbreviation), do not falsely block!
+        next_w = lead["first_word"]
+        if punct == "." and prev_word and len(prev_word) <= 5 and old_s:
+            exact_span = f"{prev_word}.{closing_q}{ws}{next_w}"
+            alt_span = f"{prev_word}.{closing_q} {next_w}"
+            if exact_span in old_s or alt_span in old_s:
+                continue
+
+        ctx_left = s[max(0, m.start(1) - 18) : m.end(2)]
+        ctx_right = tail_sub[:22]
+        findings.append(
+            f"句末标点「{punct}」后新句子首字母「{lead['first_char']}」未大写（片段：「{ctx_left} {ctx_right}」）"
+        )
+    return findings
 
 
 # ---------------------------------------------------------------------------

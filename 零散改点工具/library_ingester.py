@@ -46,9 +46,15 @@ import library_index  # noqa: E402
 import step1_extract_and_diff  # noqa: E402
 from ai_client import ApiKeyPool, call_gemini_json  # noqa: E402
 from lang_punct_rules import (  # noqa: E402
+    classify_sentence_or_clause_end_for_lang,
     clean_punct_spaces_for_lang,
     detect_effective_lang_code,
+    ends_with_strict_sentence_stop,
+    extract_leading_case_info,
+    find_intra_row_lowercase_after_sent_end,
     inspect_docx_files_punct,
+    is_case_checked_language,
+    normalize_lang_code,
     normalize_special_spaces_in_text,
     normalize_special_spaces_in_xml_root,
     write_punct_inspection_docx_report,
@@ -2299,9 +2305,8 @@ PROOFREAD_5COL_HEADERS = [
 PROOFREAD_5COL_WIDTHS = [1550, 2020, 2000, 2200, 2260, 2270, 2270]
 
 _CLOSING_WRAPPERS = '”"’\'」』）)》】»“„›'
-_SENT_END_CHARS = set(".?!。？！…။।॥។۔؟።")
+_SENT_END_CHARS = set(".?!。？！…။।॥។۔؟።։")
 _CLAUSE_END_CHARS = set(",;:，；：、—–-၊")
-_FIRST_ALPHA_RE = re.compile(r'^[“"‘\'(\[（【«„\s]*([A-Za-zÀ-ÖØ-öø-ÿА-Яа-яЁё])')
 
 
 def extract_proofread_sources_list(raw_sources: Optional[Sequence[str]]) -> List[str]:
@@ -2346,29 +2351,29 @@ def extract_proofread_sources_list(raw_sources: Optional[Sequence[str]]) -> List
     return out
 
 
-def _classify_clause_or_sentence_end(text: str) -> Tuple[str, str]:
+def _classify_clause_or_sentence_end(text: str, lang_code: str = "") -> Tuple[str, str]:
     """
-    Classify the ending punctuation of `text` (ignoring trailing closing quotes/brackets):
-      - `("SENT", ch)`   : full sentence end (`. ? ! 。 ？ ！ … ။ । ។`)
-      - `("CLAUSE", ch)` : half-sentence / clause pause (`, ; : ， ； ： 、 — – - ၊`)
-      - `("NONE", "")`   : no ending punctuation
+    Classify the ending punctuation of `text` (ignoring trailing closing quotes/brackets),
+    respecting language-specific punctuation rules (e.g. Greek `;`/`;` = question mark `SENT`
+    and `·` = semicolon `CLAUSE`; Armenian `։` = period `SENT` and `.`/`․`/`՝` = `CLAUSE`).
     """
-    s = (text or "").strip().rstrip(_CLOSING_WRAPPERS).rstrip()
-    if not s:
-        return "NONE", ""
-    last_ch = s[-1]
-    if last_ch in _SENT_END_CHARS:
-        return "SENT", last_ch
-    if last_ch in _CLAUSE_END_CHARS:
-        return "CLAUSE", last_ch
-    return "NONE", ""
+    return classify_sentence_or_clause_end_for_lang(text, lang_code=lang_code)
 
 
-def _count_sentence_stops(text: str) -> int:
+def _count_sentence_stops(text: str, lang_code: str = "") -> int:
     s = (text or "").strip()
     if not s:
         return 0
-    cnt = sum(1 for ch in re.sub(r"\.{2,}", "…", s) if ch in _SENT_END_CHARS)
+    eff = normalize_lang_code(lang_code)
+    s_norm = re.sub(r"\.{2,}", "…", s)
+    if eff == "HY":
+        hy_stops = frozenset("\u0589\u055E\u055C!?…")
+        cnt = sum(1 for ch in s_norm if ch in hy_stops)
+    elif eff == "GR":
+        gr_stops = _SENT_END_CHARS | frozenset({";", "\u037E"})
+        cnt = sum(1 for ch in s_norm if ch in gr_stops)
+    else:
+        cnt = sum(1 for ch in s_norm if ch in _SENT_END_CHARS)
     return max(1, cnt) if cnt > 0 else 0
 
 
@@ -2469,15 +2474,21 @@ def evaluate_proofread_sheet_rows(
     model: str = "gemini-3.5-flash-lite",
     api_mode: str = "auto",
     preserve_double_spaces: bool = False,
+    lang_code: str = "",
 ) -> Tuple[List[dict], List[List[str]]]:
     """
     Unified strict validator for both Scenario 3A and Scenario 3B proofread sheets:
       1. `改动列 == 改前列` (when `改动列` is non-empty) -> DO NOT replace, report all 5 columns.
       2. `改动列 != 定稿列` (when both columns exist/are populated) -> DO NOT replace, report all 5 columns.
-      3. All valid changed rows -> compare `改前` vs `改后` for:
-         - 半句变整句 / 整句变半句 / 末尾标点丢失 / 句号后下一行首字母小写 / 句数突变 / 篇幅暴涨暴跌
-         - 与中文原文意思是否吻合（AI 批量核对或本地大幅改动预警）
-         Any abnormal changed row is reported with all 5 columns.
+      3. Per-language capitalization checks (enabled ONLY for the 26 case-sensitive languages;
+         strictly skipped for the 10 non-case languages such as KA/KO/NE/AR/MY/TH/KM/HI/HE/LO):
+         - Current row itself has a capitalization error (lowercase sentence start, accidental uppercase
+           continuation after comma, or intra-row lowercase after `. ? !` / Greek `;` / Armenian `։`)
+           -> DO NOT replace current row; report in `blocked_5col_rows`.
+         - Current row itself is valid, e.g. changed trailing `,` -> `.`, while the NEXT row still starts
+           with lowercase (or `.` -> `,` while NEXT row still starts uppercase)
+           -> ALLOW replacing current row normally, and emit warning report with all 5 columns.
+      4. Semantic / clause completeness / length ratio / AI batch verification warnings.
     Returns `(replaceable_items, blocked_5col_rows)` where each item in `replaceable_items` is:
       `{"row": ProofreadRow, "source_pos": str, "old_text": str, "new_text": str, "warnings": List[str]}`.
     """
@@ -2487,9 +2498,28 @@ def evaluate_proofread_sheet_rows(
     else:
         src_prefix = src_short
 
-    sheet_is_thai = preserve_double_spaces or is_thai_target("", parsed.source, parsed.sheet_name) or any(
+    sheet_is_thai = preserve_double_spaces or is_thai_target(lang_code, parsed.source, parsed.sheet_name) or any(
         has_thai_chars(r.target) or has_thai_chars(r.final) or has_thai_chars(r.changes)
         for r in parsed.rows[:40]
+    )
+
+    sample_targets = [
+        clean_cell_spaces(r.target, preserve_double_spaces=sheet_is_thai)
+        or clean_cell_spaces(r.final, preserve_double_spaces=sheet_is_thai)
+        or clean_cell_spaces(r.changes, preserve_double_spaces=sheet_is_thai)
+        for r in parsed.rows[:40]
+        if (r.target or r.final or r.changes)
+    ]
+    hint_list = [x for x in (parsed.source, parsed.sheet_name, chapter_label) if x]
+    eff_lang = "TH" if sheet_is_thai else detect_effective_lang_code(
+        lang_code=lang_code,
+        path_hints=hint_list,
+        text_samples=sample_targets,
+    )
+    case_check_enabled = (not sheet_is_thai) and is_case_checked_language(
+        lang_code=eff_lang or lang_code,
+        path_hints=hint_list,
+        text_samples=sample_targets,
     )
 
     has_changes_col = ("changes" in parsed.column_indices) and any(
@@ -2499,14 +2529,52 @@ def evaluate_proofread_sheet_rows(
         bool(clean_cell_spaces(r.final, preserve_double_spaces=sheet_is_thai)) for r in parsed.rows
     )
 
+    # Pre-scan row texts & preliminary column-consistent edits so cross-row checks know neighbor state
+    n_rows = len(parsed.rows)
+    row_old_list: List[str] = [""] * n_rows
+    row_fin_list: List[str] = [""] * n_rows
+    row_chg_list: List[str] = [""] * n_rows
+    row_prelim_new: List[str] = [""] * n_rows
+    row_is_divider: List[bool] = [False] * n_rows
+    row_accepted_text: List[str] = [""] * n_rows
+
+    for i_p, r_p in enumerate(parsed.rows):
+        ot = clean_cell_spaces(r_p.target, preserve_double_spaces=sheet_is_thai)
+        ft = clean_cell_spaces(r_p.final, preserve_double_spaces=sheet_is_thai)
+        ct = clean_cell_spaces(r_p.changes, preserve_double_spaces=sheet_is_thai)
+        row_old_list[i_p] = ot
+        row_fin_list[i_p] = ft
+        row_chg_list[i_p] = ct
+        if not ot and not ft and not ct:
+            row_is_divider[i_p] = True
+            row_accepted_text[i_p] = ""
+            continue
+        # Preliminary effective new text if column-consistency passes
+        col_ok = True
+        if ct and ct == ot:
+            col_ok = False
+        elif ct and ft and ct != ft:
+            col_ok = False
+        elif has_changes_col and has_final_col:
+            if (ft and ft != ot and not ct) or (ct and ct != ot and not ft):
+                col_ok = False
+        p_new = ""
+        if col_ok and ot:
+            if ct and ct != ot:
+                p_new = ct
+            elif (not has_changes_col) and ft and ft != ot:
+                p_new = ft
+        row_prelim_new[i_p] = p_new
+        row_accepted_text[i_p] = p_new if p_new else ot
+
     replaceable: List[dict] = []
     blocked_5col_rows: List[List[str]] = []
     ai_candidates: List[Tuple[int, ProofreadRow, str, str]] = []
 
     for idx, r in enumerate(parsed.rows):
-        old_t = clean_cell_spaces(r.target, preserve_double_spaces=sheet_is_thai)
-        fin_t = clean_cell_spaces(r.final, preserve_double_spaces=sheet_is_thai)
-        chg_t = clean_cell_spaces(r.changes, preserve_double_spaces=sheet_is_thai)
+        old_t = row_old_list[idx]
+        fin_t = row_fin_list[idx]
+        chg_t = row_chg_list[idx]
         pos_label = f"{src_prefix} 第{r.row_number}行"
 
         if not old_t and not fin_t and not chg_t:
@@ -2514,6 +2582,7 @@ def evaluate_proofread_sheet_rows(
 
         # Rule 3b: `改动列` non-empty and identical to `改前列` -> report 5 columns, do NOT replace
         if chg_t and chg_t == old_t:
+            row_accepted_text[idx] = old_t
             blocked_5col_rows.append(
                 make_proofread_5col_row(
                     pos_label, "未替换：改动列与改前列内容相同（无实际改动）", r, preserve_double_spaces=sheet_is_thai
@@ -2523,6 +2592,7 @@ def evaluate_proofread_sheet_rows(
 
         # Rule 3a: `改动列` and `定稿列` differ -> CANNOT replace, report 5 columns
         if chg_t and fin_t and chg_t != fin_t:
+            row_accepted_text[idx] = old_t
             blocked_5col_rows.append(
                 make_proofread_5col_row(
                     pos_label, "禁止替换：改动列与定稿列内容不一致", r, preserve_double_spaces=sheet_is_thai
@@ -2532,6 +2602,7 @@ def evaluate_proofread_sheet_rows(
 
         if has_changes_col and has_final_col:
             if fin_t and fin_t != old_t and not chg_t:
+                row_accepted_text[idx] = old_t
                 blocked_5col_rows.append(
                     make_proofread_5col_row(
                         pos_label, "禁止替换：定稿列有改动但改动列为空（改动列与定稿列不一致）", r, preserve_double_spaces=sheet_is_thai
@@ -2539,6 +2610,7 @@ def evaluate_proofread_sheet_rows(
                 )
                 continue
             if chg_t and chg_t != old_t and not fin_t:
+                row_accepted_text[idx] = old_t
                 blocked_5col_rows.append(
                     make_proofread_5col_row(
                         pos_label, "禁止替换：改动列有改动但定稿列为空（改动列与定稿列不一致）", r, preserve_double_spaces=sheet_is_thai
@@ -2552,9 +2624,11 @@ def evaluate_proofread_sheet_rows(
         elif (not has_changes_col) and fin_t and fin_t != old_t:
             eff_new = fin_t
         else:
+            row_accepted_text[idx] = old_t
             continue
 
         if not old_t:
+            row_accepted_text[idx] = ""
             blocked_5col_rows.append(
                 make_proofread_5col_row(
                     pos_label, "禁止替换：改前列为空，无法定位原句", r, preserve_double_spaces=sheet_is_thai
@@ -2562,33 +2636,182 @@ def evaluate_proofread_sheet_rows(
             )
             continue
 
-        # Rule 3c: Compare `改前` vs `改后` on every changed row (half-sentence <-> full-sentence, length, punctuation)
         warnings: List[str] = []
-        old_kind, old_p = _classify_clause_or_sentence_end(old_t)
-        new_kind, new_p = _classify_clause_or_sentence_end(eff_new)
+
+        # ------------------------------------------------------------------
+        # Policy B: Current-Row Self Capitalization Validation (26 cased languages ONLY)
+        #   If the edited row ITSELF has a capitalization mistake, DO NOT replace it; only report!
+        # ------------------------------------------------------------------
+        if case_check_enabled:
+            case_block_reasons: List[str] = []
+            old_lead = extract_leading_case_info(old_t, lang_code=eff_lang)
+            new_lead = extract_leading_case_info(eff_new, lang_code=eff_lang)
+            en_lead = extract_leading_case_info(clean_cell_spaces(r.en), lang_code="EN")
+
+            prev_is_divider_or_start = (idx == 0) or row_is_divider[idx - 1]
+            prev_eff_text = "" if prev_is_divider_or_start else row_accepted_text[idx - 1]
+            prev_was_edited = (not prev_is_divider_or_start) and (row_accepted_text[idx - 1] != row_old_list[idx - 1])
+            prev_kind, prev_p = (
+                ("NONE", "")
+                if prev_is_divider_or_start
+                else _classify_clause_or_sentence_end(prev_eff_text, lang_code=eff_lang)
+            )
+            prev_strict_sent, prev_sent_p = (
+                (False, "")
+                if prev_is_divider_or_start
+                else ends_with_strict_sentence_stop(prev_eff_text, lang_code=eff_lang)
+            )
+
+            # Scenario 3a: Current row starts a sentence, yet `eff_new` begins with a lowercase cased letter
+            if new_lead["kind"] == "LOWER":
+                if prev_is_divider_or_start and (
+                    old_lead["kind"] == "UPPER"
+                    or (old_lead["kind"] != "LOWER" and en_lead["kind"] == "UPPER")
+                ):
+                    case_block_reasons.append(
+                        f"本行句首字母「{new_lead['first_char']}」未大写（首词「{new_lead['first_word']}」）"
+                    )
+                elif (not prev_is_divider_or_start) and prev_strict_sent and (
+                    prev_was_edited
+                    or old_lead["kind"] == "UPPER"
+                    or en_lead["kind"] != "LOWER"
+                    or prev_sent_p != "."
+                ):
+                    case_block_reasons.append(
+                        f"上一行以整句标点「{prev_sent_p}」结尾，本行句首字母「{new_lead['first_char']}」未大写（首词「{new_lead['first_word']}」）"
+                    )
+                elif (
+                    (not prev_is_divider_or_start)
+                    and (not prev_strict_sent)
+                    and prev_kind != "CLAUSE"
+                    and old_lead["kind"] == "UPPER"
+                ):
+                    case_block_reasons.append(
+                        f"本行原为大写句首，改后首字母「{new_lead['first_char']}」误改为小写（首词「{new_lead['first_word']}」）"
+                    )
+
+            # Scenario 3b: Previous row ends with comma/semicolon pause, `old_t` started lowercase,
+            #              and `eff_new` mistakenly capitalized a non-proper-noun continuation word
+            elif (
+                (not prev_is_divider_or_start)
+                and prev_kind == "CLAUSE"
+                and prev_p in (",", ";", "，", "；", "\u0387", "\u00B7", "\u055D", "\u2024")
+                and old_lead["kind"] == "LOWER"
+                and new_lead["kind"] == "UPPER"
+                and (not new_lead["opened_quote"])
+            ):
+                nw = new_lead["first_word"]
+                ow = old_lead["first_word"]
+                is_all_caps_acronym = len(nw) >= 2 and nw.isupper()
+                is_english_pronoun_i = nw == "I" or nw.startswith(("I'", "I’"))
+                if not is_all_caps_acronym and not is_english_pronoun_i:
+                    if nw.lower() == ow.lower():
+                        case_block_reasons.append(
+                            f"上一行末尾为半句标点「{prev_p}」，本行承接半句但首词「{nw}」首字母误改为大写"
+                        )
+                    elif eff_lang != "DE":
+                        # Check if `nw.lower()` appears as a lowercase common word in `old_t` or `eff_new`
+                        # and `nw` did NOT appear capitalized mid-sentence in `old_t`
+                        nw_pat_exact = re.compile(rf"(?<!\w){re.escape(nw)}(?!\w)")
+                        nw_pat_lower = re.compile(rf"(?<!\w){re.escape(nw.lower())}(?!\w)")
+                        seen_cap_in_old = bool(nw_pat_exact.search(old_t[1:]))
+                        seen_lower_as_common = bool(nw_pat_lower.search(old_t) or nw_pat_lower.search(eff_new[len(nw) :]))
+                        if (not seen_cap_in_old) and seen_lower_as_common:
+                            case_block_reasons.append(
+                                f"上一行末尾为半句标点「{prev_p}」，本行承接半句但首词「{nw}」首字母误改为大写"
+                            )
+                        elif (not seen_cap_in_old) and en_lead["kind"] == "LOWER":
+                            warnings.append(
+                                f"【半句首字母大写提醒】上一行末尾为半句标点「{prev_p}」，本行改后首词「{nw}」首字母变为大写，若非专有名词/尊称代词请核查"
+                            )
+
+            # Scenario 4: Intra-row lowercase letter immediately starting a new sentence after `. ? !` (or `;` in GR, `։` in HY)
+            intra_errs = find_intra_row_lowercase_after_sent_end(old_t, eff_new, lang_code=eff_lang)
+            if intra_errs:
+                case_block_reasons.extend(intra_errs)
+
+            if case_block_reasons:
+                row_accepted_text[idx] = old_t
+                blocked_5col_rows.append(
+                    make_proofread_5col_row(
+                        pos_label,
+                        "禁止替换（大小写错误）：" + "；".join(case_block_reasons),
+                        r,
+                        preserve_double_spaces=sheet_is_thai,
+                    )
+                )
+                continue
+
+        # Current row passed Policy B checks -> accept `eff_new` for replacement
+        row_accepted_text[idx] = eff_new
+
+        # ------------------------------------------------------------------
+        # Policy A & Rule 3c: Compare `改前` vs `改后` on valid replaced rows
+        #   (half-sentence <-> full-sentence + next-row capitalization warnings, length, punctuation)
+        # ------------------------------------------------------------------
+        old_kind, old_p = _classify_clause_or_sentence_end(old_t, lang_code=eff_lang)
+        new_kind, new_p = _classify_clause_or_sentence_end(eff_new, lang_code=eff_lang)
+        old_strict_stop, _ = ends_with_strict_sentence_stop(old_t, lang_code=eff_lang)
+        new_strict_stop, _ = ends_with_strict_sentence_stop(eff_new, lang_code=eff_lang)
 
         if old_kind in ("CLAUSE", "NONE") and new_kind == "SENT":
             msg = f"【半句变整句】改前末尾为半句（{f'标点「{old_p}」' if old_p else '无句末标点'}），改后变为整句标点「{new_p}」，请核对是否与中文吻合"
-            if old_kind == "CLAUSE" and idx + 1 < len(parsed.rows):
+            if case_check_enabled and new_strict_stop and idx + 1 < n_rows and (not row_is_divider[idx + 1]):
                 nxt = parsed.rows[idx + 1]
-                nxt_txt = (
-                    clean_cell_spaces(nxt.changes, preserve_double_spaces=sheet_is_thai)
-                    or clean_cell_spaces(nxt.final, preserve_double_spaces=sheet_is_thai)
-                    or clean_cell_spaces(nxt.target, preserve_double_spaces=sheet_is_thai)
-                )
-                m_al = _FIRST_ALPHA_RE.match(nxt_txt)
-                if m_al and m_al.group(1).islower():
-                    msg += f"（且下一行第{nxt.row_number}行首字母「{m_al.group(1)}」仍为小写）"
+                nxt_txt = row_accepted_text[idx + 1]
+                nxt_lead = extract_leading_case_info(nxt_txt, lang_code=eff_lang)
+                if nxt_lead["kind"] == "LOWER":
+                    msg += (
+                        f"（本行已正常替换；但下一行第{nxt.row_number}行句首字母「{nxt_lead['first_char']}」"
+                        f"（首词「{nxt_lead['first_word']}」）仍为小写，请核查修改下一行首字母为大写）"
+                    )
             warnings.append(msg)
+        elif (
+            case_check_enabled
+            and (not old_strict_stop)
+            and new_strict_stop
+            and idx + 1 < n_rows
+            and (not row_is_divider[idx + 1])
+        ):
+            # e.g., trailing `…` changed to `.` while next row still begins with lowercase
+            nxt = parsed.rows[idx + 1]
+            nxt_txt = row_accepted_text[idx + 1]
+            nxt_lead = extract_leading_case_info(nxt_txt, lang_code=eff_lang)
+            if nxt_lead["kind"] == "LOWER":
+                warnings.append(
+                    f"【跨行大小写提醒】本行末尾改为整句标点「{new_p}」（本行已正常替换），"
+                    f"但下一行第{nxt.row_number}行句首字母「{nxt_lead['first_char']}」（首词「{nxt_lead['first_word']}」）仍为小写，请核查下一行首字母"
+                )
         elif old_kind == "SENT" and new_kind in ("CLAUSE", "NONE"):
-            warnings.append(
-                f"【整句变半句】改前为完整句（末尾「{old_p}」），改后变为{f'半句标点「{new_p}」' if new_p else '无末尾标点'}，请核对是否漏译或与中文不符"
+            msg = (
+                f"【整句变半句】改前为完整句（末尾「{old_p}」），"
+                f"改后变为{f'半句标点「{new_p}」' if new_p else '无末尾标点'}，请核对是否漏译或与中文不符"
             )
+            if (
+                case_check_enabled
+                and new_kind == "CLAUSE"
+                and new_p not in (":", "：", "—", "–", "-")
+                and idx + 1 < n_rows
+                and (not row_is_divider[idx + 1])
+            ):
+                nxt = parsed.rows[idx + 1]
+                nxt_txt = row_accepted_text[idx + 1]
+                nxt_lead = extract_leading_case_info(nxt_txt, lang_code=eff_lang)
+                if (
+                    nxt_lead["kind"] == "UPPER"
+                    and (not nxt_lead["opened_quote"])
+                    and nxt_lead["first_word"] != "I"
+                ):
+                    msg += (
+                        f"（本行已正常替换；且下一行第{nxt.row_number}行首词「{nxt_lead['first_word']}」首字母仍为大写，"
+                        f"若非专有名词请核查是否需改为小写）"
+                    )
+            warnings.append(msg)
         elif old_kind == "CLAUSE" and new_kind == "NONE":
             warnings.append(f"【末尾标点丢失】改前末尾有标点「{old_p}」，改后末尾标点缺失")
 
-        old_sc = _count_sentence_stops(old_t)
-        new_sc = _count_sentence_stops(eff_new)
+        old_sc = _count_sentence_stops(old_t, lang_code=eff_lang)
+        new_sc = _count_sentence_stops(eff_new, lang_code=eff_lang)
         if old_sc >= 1 and new_sc >= 1 and old_sc != new_sc and not any("半句" in w for w in warnings):
             warnings.append(f"【句数变化】改前约 {old_sc} 句变为改后 {new_sc} 句，请核对是否与中文一致")
 
@@ -2999,6 +3222,7 @@ def run_library_ingestion_pipeline(
                 model=model,
                 api_mode=api_mode,
                 preserve_double_spaces=is_thai_lib,
+                lang_code=eff_lang_code,
             )
             for it in rep_items:
                 it["matched"] = False
