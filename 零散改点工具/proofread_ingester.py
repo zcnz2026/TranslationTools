@@ -726,7 +726,8 @@ def run_proofread_ingestion_pipeline(
 
         for lib_file in target_lib_files:
             before_copy = docx_xml_utils.safe_join_output_file(before_dir, lib_file.name)
-            after_copy = docx_xml_utils.safe_join_output_file(after_dir, lib_file.name)
+            after_nm = lib_file.name if lib_file.name.startswith("改后_") else f"改后_{lib_file.name}"
+            after_copy = docx_xml_utils.safe_join_output_file(after_dir, after_nm)
             if not before_copy.is_file():
                 docx_xml_utils.slim_docx_file(lib_file, before_copy)
                 if log_fn:

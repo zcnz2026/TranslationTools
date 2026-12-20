@@ -5483,6 +5483,103 @@ def promote_dense_sentence_runs_to_cyan(sents: list, actions: list = None) -> li
     return out_actions
 
 
+def bridge_single_unedited_sentence_in_cyan(sents: list, actions: list, is_cn: bool = False) -> list:
+    """
+    When a single unedited sentence (`actions[k] == 'none'`, not `is_fused_unshaded`) is sandwiched
+    directly between heavy rewrites in the same paragraph:
+      1. `cyan` on both immediate sides (`[cyan, none, cyan]`), OR
+      2. `cyan` on one immediate side and a substantial dense edit (`yellow` with `cw >= 4` / `cu >= 7`
+         or `change_ratio >= 0.14`) on the other immediate side, OR
+      3. Multi-sentence dense rewrite blocks on both sides (`>= 3` substantial edited sentences total
+         meeting the dense-block cyan threshold) separated only by this single unedited sentence,
+    merge that single sandwiched sentence (and any substantial yellow neighbor) into `'cyan'` (`RV`)
+    so the translator receives one cohesive retranslation block instead of fragmented islands.
+    Never bridges across 2+ consecutive unedited sentences or huge unedited sub-paragraphs.
+    """
+    n = len(sents or ())
+    out_actions = list(actions or ())
+    if n < 3 or len(out_actions) != n:
+        return out_actions
+
+    max_single_len = 75 if is_cn else 38
+    min_sub_cw = 7 if is_cn else 4
+    min_dense_cw = 42 if is_cn else 24
+
+    def _cw(s: dict) -> int:
+        return max(int(s.get("del_words", 0)), int(s.get("ins_words", 0)))
+
+    def _is_substantial(idx: int) -> bool:
+        act = out_actions[idx]
+        if act == "cyan":
+            return True
+        if act != "yellow":
+            return False
+        s = sents[idx]
+        if is_cn and int(s.get("eq_words", 0)) == 0 and int(s.get("ins_words", 0)) == 0:
+            return False
+        return _cw(s) >= min_sub_cw or float(s.get("change_ratio", 0.0)) >= 0.14
+
+    bridged_k: set[int] = set()
+    for k in range(1, n - 1):
+        if out_actions[k] != "none":
+            continue
+        sk = sents[k]
+        if sk.get("is_fused_unshaded"):
+            continue
+        nw = int(sk.get("new_words", 0))
+        if nw > max_single_len:
+            continue
+
+        l_act = out_actions[k - 1]
+        r_act = out_actions[k + 1]
+        if l_act not in ("cyan", "yellow") or r_act not in ("cyan", "yellow"):
+            continue
+
+        l_sub = _is_substantial(k - 1)
+        r_sub = _is_substantial(k + 1)
+        if not (l_sub and r_sub):
+            continue
+
+        should_bridge = False
+        span_indices = [k - 1, k, k + 1]
+        if l_act == "cyan" or r_act == "cyan":
+            should_bridge = True
+        else:
+            # Both immediate neighbors are substantial yellow: check if left+right dense runs qualify for cyan together
+            a = k - 1
+            while a - 1 >= 0 and _is_substantial(a - 1):
+                a -= 1
+            b = k + 1
+            while b + 1 < n and _is_substantial(b + 1):
+                b += 1
+            edited_idxs = [x for x in range(a, b + 1) if x != k]
+            if len(edited_idxs) >= 3:
+                tot_cw = sum(_cw(sents[x]) for x in edited_idxs)
+                tot_hunks = sum(int(sents[x].get("edit_hunks", 1)) for x in edited_idxs)
+                tot_new = max(1, sum(int(sents[x].get("new_words", 1)) for x in range(a, b + 1)))
+                if tot_cw >= min_dense_cw and tot_hunks >= 8 and (tot_cw / tot_new) >= 0.22:
+                    should_bridge = True
+                    span_indices = list(range(a, b + 1))
+
+        if should_bridge:
+            for idx_p in span_indices:
+                if not sents[idx_p].get("is_fused_unshaded"):
+                    out_actions[idx_p] = "cyan"
+            bridged_k.add(k)
+
+    if bridged_k:
+        out_actions = (
+            promote_dense_cn_sentence_runs_to_cyan(sents, out_actions)
+            if is_cn
+            else promote_dense_sentence_runs_to_cyan(sents, out_actions)
+        )
+        for k_b in bridged_k:
+            if not sents[k_b].get("is_fused_unshaded"):
+                out_actions[k_b] = "cyan"
+
+    return out_actions
+
+
 def _extract_words_lower(s: str) -> list:
     return [m.group(0).lower() for m in WORD_EXTRACT_RE.finditer(s)]
 
@@ -5930,11 +6027,21 @@ def should_promote_region_to_cyan(sents: list, actions: list = None, max_gap_wor
     if unedited_cnt > 2 or ((total_sents - unedited_cnt) / total_sents) < 0.75:
         return False
 
-    # Never swallow a >= 2-line (>= 20-word) sentence that is unedited or only has a trivial 1-2 word tweak (e.g. Case 2 S[03] `+and`)!
+    # Never swallow a >= 2-line (>= 20-word) sentence that is unedited or only has a trivial 1-2 word tweak,
+    # EXCEPT a single normal-length (<= 38-word) unedited sentence sandwiched directly between two edited sentences!
     for idx_chk, s_chk in enumerate(sents):
         if eff_actions[idx_chk] != "cyan" and int(s_chk.get("new_words", 0)) >= 20:
             cw_chk = max(int(s_chk.get("del_words", 0)), int(s_chk.get("ins_words", 0)))
-            if not s_chk.get("has_edit") or (cw_chk <= 2 and float(s_chk.get("change_ratio", 0.0)) < 0.10):
+            is_sandwiched_single = (
+                not s_chk.get("has_edit")
+                and int(s_chk.get("new_words", 0)) <= 38
+                and 0 < idx_chk < total_sents - 1
+                and eff_actions[idx_chk - 1] in ("cyan", "yellow")
+                and eff_actions[idx_chk + 1] in ("cyan", "yellow")
+            )
+            if not is_sandwiched_single and (
+                not s_chk.get("has_edit") or (cw_chk <= 2 and float(s_chk.get("change_ratio", 0.0)) < 0.10)
+            ):
                 return False
 
     combined_ops = []
@@ -6328,7 +6435,16 @@ def should_promote_cn_region_to_cyan(sents: list, actions: list = None) -> bool:
     for idx_chk, s_chk in enumerate(sents):
         if eff_actions[idx_chk] != "cyan" and int(s_chk.get("new_words", 0)) >= 36:
             cu_chk = max(int(s_chk.get("del_words", 0)), int(s_chk.get("ins_words", 0)))
-            if not s_chk.get("has_edit") or (cu_chk <= 4 and float(s_chk.get("change_ratio", 0.0)) < 0.10):
+            is_sandwiched_single_cn = (
+                not s_chk.get("has_edit")
+                and int(s_chk.get("new_words", 0)) <= 75
+                and 0 < idx_chk < total_sents - 1
+                and eff_actions[idx_chk - 1] in ("cyan", "yellow")
+                and eff_actions[idx_chk + 1] in ("cyan", "yellow")
+            )
+            if not is_sandwiched_single_cn and (
+                not s_chk.get("has_edit") or (cu_chk <= 4 and float(s_chk.get("change_ratio", 0.0)) < 0.10)
+            ):
                 return False
     combined_ops = []
     edited_u = 0

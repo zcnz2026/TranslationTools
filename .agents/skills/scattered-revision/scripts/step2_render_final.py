@@ -149,11 +149,11 @@ def accept_rv_revisions_in_col2(tc2: ET.Element, target_rv_color: str = "cyan"):
             p.append(ch)
 
 
-def row_has_col2_changes(tr: ET.Element, active_hl_vals: set = None) -> bool:
+def row_has_col2_changes(tr: ET.Element, active_hl_vals: set = None, highlights_only: bool = False) -> bool:
     """
     Return True if table row `tr` is non-skipped and has substantive track changes (`<w:ins>`/`<w:del>`,
-    excluding standalone pure `(s)`/`(pl)` tags), active UP/RV highlights in the diff column,
-    OR non-empty source text with missing target-language translation in the target column.
+    excluding standalone pure `(s)`/`(pl)` tags unless `highlights_only=True`), active UP/RV highlights
+    in the diff column, OR non-empty source text with missing target-language translation in the target column.
     """
     if is_skipped_row(tr):
         return False
@@ -162,12 +162,12 @@ def row_has_col2_changes(tr: ET.Element, active_hl_vals: set = None) -> bool:
         return False
     tc_diff = tcs[0] if len(tcs) == 2 else tcs[1]
     tc_tgt = tcs[1] if len(tcs) == 2 else tcs[2]
-    if cell_has_substantive_revisions(tc_diff):
-        return True
     if active_hl_vals:
         for hl in tc_diff.findall(".//w:rPr/w:highlight", NS):
             if hl.attrib.get(f"{W}val") in active_hl_vals:
                 return True
+    if not highlights_only and cell_has_substantive_revisions(tc_diff):
+        return True
     if get_cell_plain_text(tc_diff).strip() and not get_cell_plain_text(tc_tgt).strip():
         return True
     return False
@@ -193,6 +193,7 @@ def filter_tables_in_body(
     keep_changed: bool,
     keep_first_title_row: bool = False,
     no_highlight_colors: bool = False,
+    highlights_only: bool = False,
 ) -> tuple[int, int]:
     """
     Row-level & table-level filtering in `body`:
@@ -240,7 +241,10 @@ def filter_tables_in_body(
                     header_idxs.add(1)
 
             if keep_changed:
-                changed_idxs = {i for i, tr in enumerate(rem_trs) if row_has_col2_changes(tr, active_hl_vals)}
+                changed_idxs = {
+                    i for i, tr in enumerate(rem_trs)
+                    if row_has_col2_changes(tr, active_hl_vals, highlights_only=highlights_only)
+                }
                 if not changed_idxs:
                     should_remove = True
                 else:
@@ -251,7 +255,7 @@ def filter_tables_in_body(
                     should_remove = len(ch.findall("w:tr", NS)) == 0
             else:
                 for tr in rem_trs:
-                    if row_has_col2_changes(tr, active_hl_vals):
+                    if row_has_col2_changes(tr, active_hl_vals, highlights_only=highlights_only):
                         ch.remove(tr)
                 surviving = ch.findall("w:tr", NS)
                 if keep_first_title_row:
@@ -674,6 +678,7 @@ def main():
     parser.add_argument("--no-balance-columns", action="store_true", help="Disable automatic adaptive 3-column width balancing")
     parser.add_argument("--no-header-lines", action="store_true", help="Disable automatic top Blue/Yellow highlight instruction lines")
     parser.add_argument("--exclude-blue-font", action="store_true", help="Exclude Col 2 blue-font words & attached punctuation from word counts")
+    parser.add_argument("--filter-by-highlights-only", action="store_true", help="Filter changed rows strictly by active highlights in Col 2")
     args = parser.parse_args()
 
     cfg = load_config()
@@ -873,6 +878,7 @@ def main():
             keep_changed=False,
             keep_first_title_row=bool(args.keep_first_title_row),
             no_highlight_colors=not use_hl,
+            highlights_only=bool(args.filter_by_highlights_only),
         )
         print(f"Kept {kept_cnt} unchanged tables (removed {removed_cnt} changed/empty tables, {rem_skip} skipped rows).")
     elif args.remove_unchanged_tables:
@@ -883,6 +889,7 @@ def main():
             keep_changed=True,
             keep_first_title_row=bool(args.keep_first_title_row),
             no_highlight_colors=not use_hl,
+            highlights_only=bool(args.filter_by_highlights_only),
         )
         print(f"Kept {kept_cnt} changed tables (removed {removed_cnt} unchanged/empty tables, {rem_skip} skipped rows).")
 

@@ -236,7 +236,7 @@ try:
 except ImportError:
     _updater_mod = None
 
-RAW_APP_VERSION = "2.2.1"
+RAW_APP_VERSION = "2.2.2"
 APP_VERSION = f"v{RAW_APP_VERSION}"
 check_for_updates = getattr(_updater_mod, "check_for_updates", None)
 download_and_apply_update = getattr(_updater_mod, "download_and_apply_update", None)
@@ -2449,7 +2449,7 @@ class ScatteredRevisionApp:
         self.fel_tri_prefix_var = tk.StringVar(value="")
         self.fel_date_var = tk.StringVar(value=datetime.now().strftime("%Y%m%d"))
         self.fel_quote_label_var = tk.StringVar(value=QUOTE_MODES[0][0])
-        self.fel_output_mode_var = tk.StringVar(value="merged_only")
+        self.fel_output_mode_var = tk.StringVar(value="single_only")
         self.fel_lock_lang_var = tk.BooleanVar(value=False)
         self.fel_delete_comments_var = tk.BooleanVar(value=False)
         self.fel_export_monolingual_var = tk.BooleanVar(value=True)
@@ -3139,28 +3139,28 @@ class ScatteredRevisionApp:
         nav_host.bind("<Enter>", _bind_sidebar_wheel)
         nav_host.bind("<Leave>", _unbind_sidebar_wheel)
 
-        self._create_sidebar_group_header("核心改点与查重", first=True)
-        self.nav_btn_main = self._create_sidebar_tab(key="main", title="零散改点整理")
-        self.nav_btn_recolor = self._create_sidebar_tab(key="recolor", title="同步标记目标语颜色")
-        self.nav_btn_fa = self._create_sidebar_tab(key="fa", title="全篇改点整理")
-        self.nav_btn_dd = self._create_sidebar_tab(key="dd", title="改点稿查重")
-        self.nav_btn_ingest = self._create_sidebar_tab(key="ingest", title="改点入库与通读定稿")
+        self._create_sidebar_group_header("核心改点与查重", group_key="core", first=True)
+        self.nav_btn_main = self._create_sidebar_tab(key="main", title="零散改点整理", group_key="core")
+        self.nav_btn_recolor = self._create_sidebar_tab(key="recolor", title="同步标记目标语颜色", group_key="core")
+        self.nav_btn_fa = self._create_sidebar_tab(key="fa", title="全篇改点整理", group_key="core")
+        self.nav_btn_dd = self._create_sidebar_tab(key="dd", title="改点稿查重", group_key="core")
+        self.nav_btn_ingest = self._create_sidebar_tab(key="ingest", title="改点入库与通读定稿", group_key="core")
 
-        self._create_sidebar_group_header("字数与分篇定稿", first=False)
-        self.nav_btn_wc = self._create_sidebar_tab(key="wc", title="英文字数统计")
-        self.nav_btn_fel = self._create_sidebar_tab(key="fel", title="分part稿合并/拆分")
-        self.nav_btn_quote_check = self._create_sidebar_tab(key="quote_check", title="文稿引文排查")
-        self.nav_btn_typeset = self._create_sidebar_tab(key="typeset", title="排版组登记改点")
-        self.nav_btn_book_update = self._create_sidebar_tab(key="book_update", title="书籍改点更新")
+        self._create_sidebar_group_header("字数与分篇定稿", group_key="final", first=False)
+        self.nav_btn_wc = self._create_sidebar_tab(key="wc", title="英文字数统计", group_key="final")
+        self.nav_btn_fel = self._create_sidebar_tab(key="fel", title="分part稿合并/拆分", group_key="final")
+        self.nav_btn_quote_check = self._create_sidebar_tab(key="quote_check", title="文稿引文排查", group_key="final")
+        self.nav_btn_typeset = self._create_sidebar_tab(key="typeset", title="排版组登记改点", group_key="final")
+        self.nav_btn_book_update = self._create_sidebar_tab(key="book_update", title="书籍改点更新", group_key="final")
 
-        self._create_sidebar_group_header("影视诗歌与质检", first=False)
-        self.nav_btn_hymn_rev = self._create_sidebar_tab(key="hymn_rev", title="诗歌改点")
-        self.nav_btn_hymn_ingest = self._create_sidebar_tab(key="hymn_ingest", title="诗歌改底稿")
-        self.nav_btn_movie_suite = self._create_sidebar_tab(key="movie_suite", title="剧本排查与改编稿")
-        self.nav_btn_quality_suite = self._create_sidebar_tab(key="quality_suite", title="术语一致性与防卡顿")
+        self._create_sidebar_group_header("影视诗歌与质检", group_key="media", first=False)
+        self.nav_btn_hymn_rev = self._create_sidebar_tab(key="hymn_rev", title="诗歌改点", group_key="media")
+        self.nav_btn_hymn_ingest = self._create_sidebar_tab(key="hymn_ingest", title="诗歌改底稿", group_key="media")
+        self.nav_btn_movie_suite = self._create_sidebar_tab(key="movie_suite", title="剧本排查与改编稿", group_key="media")
+        self.nav_btn_quality_suite = self._create_sidebar_tab(key="quality_suite", title="术语一致性与防卡顿", group_key="media")
 
-        self._create_sidebar_group_header("全局配置", first=False)
-        self.nav_btn_settings = self._create_sidebar_tab(key="settings", title="系统设置")
+        self._create_sidebar_group_header("全局配置", group_key="config", first=False)
+        self.nav_btn_settings = self._create_sidebar_tab(key="settings", title="系统设置", group_key="config")
 
         # Right Content Area
         self.content_area = ttk.Frame(outer, padding=(12, 8, 12, 10))
@@ -3318,23 +3318,88 @@ class ScatteredRevisionApp:
 
         self._switch_tab("main")
 
-    def _create_sidebar_group_header(self, text: str, first: bool = False):
-        top_pad = 6 if first else 14
-        tk.Label(
+    _SIDEBAR_GROUP_THEMES = {
+        "core": {
+            "hdr_bg": "#dbeafe",
+            "hdr_border": "#bfdbfe",
+            "hdr_bar": "#2563eb",
+            "hdr_fg": "#1e3a8a",
+            "act_bg": "#eff6ff",
+            "act_bar": "#2563eb",
+            "act_fg": "#1d4ed8",
+            "hov_bg": "#e0f2fe",
+            "hov_bar": "#60a5fa",
+            "idle_rail": "#bfdbfe",
+        },
+        "final": {
+            "hdr_bg": "#d1fae5",
+            "hdr_border": "#a7f3d0",
+            "hdr_bar": "#059669",
+            "hdr_fg": "#064e3b",
+            "act_bg": "#ecfdf5",
+            "act_bar": "#059669",
+            "act_fg": "#047857",
+            "hov_bg": "#dcfce7",
+            "hov_bar": "#34d399",
+            "idle_rail": "#a7f3d0",
+        },
+        "media": {
+            "hdr_bg": "#ede9fe",
+            "hdr_border": "#ddd6fe",
+            "hdr_bar": "#7c3aed",
+            "hdr_fg": "#4c1d95",
+            "act_bg": "#f5f3ff",
+            "act_bar": "#7c3aed",
+            "act_fg": "#6d28d9",
+            "hov_bg": "#ede9fe",
+            "hov_bar": "#a78bfa",
+            "idle_rail": "#ddd6fe",
+        },
+        "config": {
+            "hdr_bg": "#fef3c7",
+            "hdr_border": "#fde68a",
+            "hdr_bar": "#d97706",
+            "hdr_fg": "#78350f",
+            "act_bg": "#fffbeb",
+            "act_bar": "#d97706",
+            "act_fg": "#b45309",
+            "hov_bg": "#fef3c7",
+            "hov_bar": "#fbbf24",
+            "idle_rail": "#fde68a",
+        },
+    }
+
+    def _create_sidebar_group_header(self, text: str, group_key: str = "core", first: bool = False):
+        theme = self._SIDEBAR_GROUP_THEMES.get(group_key, self._SIDEBAR_GROUP_THEMES["core"])
+        if not first:
+            sep = tk.Frame(self.nav_inner, bg="#e2e8f0", height=1)
+            sep.pack(fill=tk.X, padx=2, pady=(10, 6))
+        hdr_card = tk.Frame(
             self.nav_inner,
-            text=text,
-            font=("Microsoft YaHei UI", 8, "bold"),
-            fg="#475569",
-            bg="#f8fafc",
+            bg=theme["hdr_bg"],
+            highlightbackground=theme["hdr_border"],
+            highlightthickness=1,
+        )
+        hdr_card.pack(fill=tk.X, pady=(4 if first else 0, 4))
+        hdr_bar = tk.Frame(hdr_card, bg=theme["hdr_bar"], width=4)
+        hdr_bar.pack(side=tk.LEFT, fill=tk.Y)
+        tk.Label(
+            hdr_card,
+            text=f"◆ {text}",
+            font=(UI_FONT_FAMILY, _ui_pt(8), "bold"),
+            fg=theme["hdr_fg"],
+            bg=theme["hdr_bg"],
             anchor=tk.W,
-            padx=10,
-        ).pack(fill=tk.X, pady=(top_pad, 4))
+            padx=8,
+            pady=4,
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-    def _create_sidebar_tab(self, key: str, title: str, subtitle: str = "") -> tk.Frame:
+    def _create_sidebar_tab(self, key: str, title: str, subtitle: str = "", group_key: str = "core") -> tk.Frame:
+        theme = self._SIDEBAR_GROUP_THEMES.get(group_key, self._SIDEBAR_GROUP_THEMES["core"])
         item = tk.Frame(self.nav_inner, bg="#f8fafc", cursor="hand2")
-        item.pack(fill=tk.X, pady=1)
+        item.pack(fill=tk.X, padx=(8, 0), pady=1)
 
-        bar = tk.Frame(item, bg="#f8fafc", width=3)
+        bar = tk.Frame(item, bg=theme["idle_rail"], width=3)
         bar.pack(side=tk.LEFT, fill=tk.Y)
 
         lbl_title = tk.Label(
@@ -3344,8 +3409,8 @@ class ScatteredRevisionApp:
             fg="#334155",
             bg="#f8fafc",
             anchor=tk.W,
-            padx=12,
-            pady=8,
+            padx=10,
+            pady=7,
             cursor="hand2",
         )
         lbl_title.pack(side=tk.LEFT, fill=tk.X, expand=True)
@@ -3354,6 +3419,7 @@ class ScatteredRevisionApp:
             "card": item,
             "bar": bar,
             "title": lbl_title,
+            "theme": theme,
         }
 
         def _on_click(_e=None):
@@ -3361,15 +3427,15 @@ class ScatteredRevisionApp:
 
         def _on_enter(_e=None):
             if self.active_tab_key != key:
-                item.configure(bg="#f1f5f9")
-                lbl_title.configure(bg="#f1f5f9", fg="#0f172a")
-                bar.configure(bg="#cbd5e1")
+                item.configure(bg=theme["hov_bg"])
+                lbl_title.configure(bg=theme["hov_bg"], fg="#0f172a")
+                bar.configure(bg=theme["hov_bar"])
 
         def _on_leave(_e=None):
             if self.active_tab_key != key:
                 item.configure(bg="#f8fafc")
                 lbl_title.configure(bg="#f8fafc", fg="#334155")
-                bar.configure(bg="#f8fafc")
+                bar.configure(bg=theme["idle_rail"])
 
         for w in (item, bar, lbl_title):
             w.bind("<Button-1>", _on_click)
@@ -3582,13 +3648,14 @@ class ScatteredRevisionApp:
 
         for k, parts in self._nav_items.items():
             is_act = k == key
-            bg = "#eff6ff" if is_act else "#f8fafc"
-            bar_c = "#2563eb" if is_act else "#f8fafc"
-            fg_t = "#1d4ed8" if is_act else "#334155"
+            theme = parts.get("theme") or self._SIDEBAR_GROUP_THEMES["core"]
+            bg = theme["act_bg"] if is_act else "#f8fafc"
+            bar_c = theme["act_bar"] if is_act else theme["idle_rail"]
+            fg_t = theme["act_fg"] if is_act else "#334155"
             fnt = (UI_FONT_FAMILY, _ui_pt(9), "bold") if is_act else (UI_FONT_FAMILY, _ui_pt(9))
 
             parts["card"].configure(bg=bg)
-            parts["bar"].configure(bg=bar_c)
+            parts["bar"].configure(bg=bar_c, width=(4 if is_act else 3))
             parts["title"].configure(bg=bg, fg=fg_t, font=fnt)
 
     # ---------------- Auto-Update Banner & Dialog Triggers ----------------
@@ -5078,7 +5145,7 @@ class ScatteredRevisionApp:
         ).pack(side=tk.LEFT, padx=(0, 18))
         ttk.Checkbutton(
             extra_chk_row,
-            text="删除全部批注（不勾选则完整保留原稿批注）",
+            text="强制删除全部批注（默认不勾选：自动删一致批注，保留不一致批注供审查）",
             variable=self.fel_delete_comments_var,
             command=self._save_settings,
         ).pack(side=tk.LEFT)
@@ -10309,8 +10376,8 @@ def _run_frozen_self_test() -> int:
     from ai_client import format_friendly_api_error as _ai_friendly_err
     from ai_client import local_align_col3_spans
 
-    if RAW_APP_VERSION != "2.2.1":
-        raise RuntimeError(f"RAW_APP_VERSION expected '2.2.1', got {RAW_APP_VERSION!r}")
+    if RAW_APP_VERSION != "2.2.2":
+        raise RuntimeError(f"RAW_APP_VERSION expected '2.2.2', got {RAW_APP_VERSION!r}")
 
     is_frozen = bool(getattr(sys, "frozen", False))
     if is_frozen and hasattr(sys, "_MEIPASS"):
@@ -10486,7 +10553,7 @@ def _run_frozen_self_test() -> int:
             raise RuntimeError("pipeline.resolve_sc1_input_docx_list missing in self-test")
 
         upd_ver = str(getattr(_upd_test, "APP_VERSION", "")).lstrip("vV")
-        expected_vers = ("2.2.1",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0", "2.0.1", "2.0.2", "2.0.3", "2.0.4", "2.0.5", "2.0.6", "2.0.7", "2.0.8", "2.0.9", "2.1.0", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.1.9", "2.2.0", "2.2.1")
+        expected_vers = ("2.2.2",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0", "2.0.1", "2.0.2", "2.0.3", "2.0.4", "2.0.5", "2.0.6", "2.0.7", "2.0.8", "2.0.9", "2.1.0", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.1.9", "2.2.0", "2.2.1", "2.2.2")
         if upd_ver not in expected_vers:
             raise RuntimeError(f"updater.APP_VERSION mismatch: {getattr(_upd_test, 'APP_VERSION', None)!r}")
         if is_frozen or (base_d / "typeset_registrar.py").is_file():

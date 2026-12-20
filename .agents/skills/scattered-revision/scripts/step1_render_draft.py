@@ -18,6 +18,7 @@ from docx_xml_utils import (
     append_comment_to_cell,
     apply_full_sentence_highlight,
     balance_trilingual_table_widths,
+    bridge_single_unedited_sentence_in_cyan,
     build_rpr,
     clean_and_migrate_col3_paragraphs,
     clean_col2_ppr,
@@ -647,6 +648,7 @@ def main():
                                 "cyan" if (s.get("has_edit") or s.get("force_rv_missing_target")) else "none"
                                 for s in sents
                             ]
+                        actions = bridge_single_unedited_sentence_in_cyan(sents, actions, is_cn=True)
                     else:
                         actions = promote_dense_sentence_runs_to_cyan(sents, actions)
                         if should_promote_region_to_cyan(sents, actions, max_gap_words=max_gap_words):
@@ -656,6 +658,7 @@ def main():
                                 else "none"
                                 for s in sents
                             ]
+                        actions = bridge_single_unedited_sentence_in_cyan(sents, actions, is_cn=False)
                         actions = ["none" if s.get("is_fused_unshaded") else a for s, a in zip(sents, actions)]
 
                 idx_s = 0

@@ -301,6 +301,13 @@ class RichExcelText:
 
 
 @dataclass
+class ExcelFormula:
+    """SpreadsheetML string-valued formula cell (`<c ... t="str"><f>...</f><v>...</v></c>`)."""
+    formula: str
+    cached: str = ""
+
+
+@dataclass
 class RenderedSegmentPlan:
     """Result of evaluating/merging one `RichSegment`."""
     updated: bool
@@ -312,6 +319,7 @@ class RenderedSegmentPlan:
     matched_ref_id: int = -1  # baseline row_idx (Mode A) or corpus row_id (Mode B)
     in_excerpt_changed: bool = False
     outside_excerpt_skipped: bool = False
+    optional_edit_override: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -502,6 +510,186 @@ def _read_table_rows_any(table_path: Union[str, Path]) -> List[List[str]]:
         else:
             rows_out.append([])
     return rows_out
+
+
+def _parse_xlsx_sheet_rows(sh_root: ET.Element, shared_strings: Sequence[str]) -> List[List[str]]:
+    rows_out: List[List[str]] = []
+    for row_el in sh_root.iter():
+        if _local_name(row_el.tag) != "row":
+            continue
+        row_dict: Dict[int, str] = {}
+        max_col = -1
+        auto_col = 0
+        for c_el in row_el:
+            if _local_name(c_el.tag) != "c":
+                continue
+            ref = c_el.attrib.get("r", "")
+            m_col = _CELL_REF_COL_RE.match(ref)
+            col_idx = _col_letters_to_index(m_col.group(1)) if m_col else auto_col
+            auto_col = col_idx + 1
+            ctype = c_el.attrib.get("t", "")
+            val_str = ""
+            if ctype == "inlineStr":
+                val_str = "".join(el.text or "" for el in c_el.iter() if _local_name(el.tag) == "t")
+            else:
+                v_el = next((ch for ch in c_el if _local_name(ch.tag) == "v"), None)
+                raw_v = (v_el.text or "") if v_el is not None else ""
+                if ctype == "s":
+                    try:
+                        s_i = int(raw_v)
+                        val_str = shared_strings[s_i] if 0 <= s_i < len(shared_strings) else ""
+                    except ValueError:
+                        val_str = ""
+                elif ctype == "b":
+                    val_str = "TRUE" if raw_v == "1" else "FALSE"
+                else:
+                    val_str = raw_v
+            row_dict[col_idx] = val_str
+            if col_idx > max_col:
+                max_col = col_idx
+        if max_col >= 0:
+            rows_out.append([row_dict.get(i, "") for i in range(max_col + 1)])
+        else:
+            rows_out.append([])
+    return rows_out
+
+
+def _read_all_sheets_rows_any(table_path: Union[str, Path]) -> List[Tuple[str, List[List[str]]]]:
+    """Read `[(sheet_name, rows), ...]` from `.csv` or multi-sheet `.xlsx`."""
+    p = Path(table_path).resolve()
+    suf = p.suffix.lower()
+    if suf == ".csv":
+        return [(p.stem, _read_table_rows_any(p))]
+    if suf != ".xlsx":
+        raise ValueError(f"不支持的表格格式（仅支持 .csv / .xlsx）：{p.name}")
+
+    out_sheets: List[Tuple[str, List[List[str]]]] = []
+    with zipfile.ZipFile(p, "r") as zf:
+        _validate_zip_safe(zf)
+        names_set = set(zf.namelist())
+        shared_strings: List[str] = []
+        if "xl/sharedStrings.xml" in names_set:
+            ss_root = _parse_xml_bytes_safe(_read_zip_member_safe(zf, "xl/sharedStrings.xml"))
+            for si in ss_root:
+                if _local_name(si.tag) != "si":
+                    continue
+                shared_strings.append("".join(el.text or "" for el in si.iter() if _local_name(el.tag) == "t"))
+
+        wb_root = _parse_xml_bytes_safe(_read_zip_member_safe(zf, "xl/workbook.xml"))
+        rels_map: Dict[str, str] = {}
+        if "xl/_rels/workbook.xml.rels" in names_set:
+            rels_root = _parse_xml_bytes_safe(_read_zip_member_safe(zf, "xl/_rels/workbook.xml.rels"))
+            for rel in rels_root:
+                if _local_name(rel.tag) == "Relationship":
+                    rid = rel.attrib.get("Id", "")
+                    tgt = rel.attrib.get("Target", "")
+                    if rid and tgt:
+                        rels_map[rid] = tgt.lstrip("/")
+
+        for idx_s, sh in enumerate(wb_root.iter()):
+            if _local_name(sh.tag) != "sheet":
+                continue
+            nm = sh.attrib.get("name", f"Sheet{idx_s + 1}")
+            rid = ""
+            for k, v in sh.attrib.items():
+                if k.endswith("}id") or k == "r:id":
+                    rid = v
+                    break
+            target = rels_map.get(rid, f"worksheets/sheet{idx_s + 1}.xml")
+            if not target.startswith("xl/"):
+                target = "xl/" + target.lstrip("/")
+            if target in names_set:
+                sh_root = _parse_xml_bytes_safe(_read_zip_member_safe(zf, target))
+                out_sheets.append((nm, _parse_xlsx_sheet_rows(sh_root, shared_strings)))
+    return out_sheets
+
+
+def _detect_before_after_cols_in_rows(rows: Sequence[Sequence[str]]) -> Optional[Tuple[int, int, int]]:
+    """
+    Scan top 12 rows for explicit `改前` and `改后` column headers.
+    Returns `(header_row_idx, before_col_idx, after_col_idx)` or `None`.
+    """
+    before_keys = ("改前", "修改前", "替换前", "原文本", "原文改前", "旧文本", "旧译文", "before")
+    after_keys = ("改后", "修改后", "替换后", "定稿", "新文本", "新译文", "after")
+    for r_idx, row in enumerate(rows[:12]):
+        b_col = -1
+        a_col = -1
+        for c_idx, raw_c in enumerate(row):
+            h = re.sub(r"[\s:：()（）【】\[\]·•]+", "", str(raw_c or "")).lower()
+            if not h:
+                continue
+            if b_col < 0 and "改后" not in h and "修改后" not in h and "替换后" not in h and "after" not in h:
+                if any(k in h for k in before_keys):
+                    b_col = c_idx
+                    continue
+            if a_col < 0 and "改前" not in h and "修改前" not in h and "替换前" not in h and "before" not in h:
+                if any(k in h for k in after_keys):
+                    a_col = c_idx
+                    continue
+        if b_col >= 0 and a_col >= 0 and b_col != a_col:
+            return (r_idx, b_col, a_col)
+    return None
+
+
+def is_optional_edits_table(table_path: Union[str, Path]) -> bool:
+    """Return True if `table_path` (.xlsx / .csv) contains `改前` and `改后` columns (and is not a generated report)."""
+    p = Path(table_path)
+    if not p.is_file() or p.suffix.lower() not in (".xlsx", ".csv"):
+        return False
+    if p.name.startswith(("~$", *_SKIP_XLSX_PREFIXES)):
+        return False
+    try:
+        for _sh_nm, rows in _read_all_sheets_rows_any(p):
+            if _detect_before_after_cols_in_rows(rows) is not None:
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def _clean_optional_edit_cell_text(val: str) -> str:
+    s = str(val or "").replace("\r\n", "\n").replace("\r", "\n").replace("\u00A0", " ")
+    # Trim leading/trailing blank lines or outer spaces while keeping internal spaces/newlines intact
+    return s.strip()
+
+
+def _load_optional_edits_pairs(table_path: Union[str, Path]) -> List[Tuple[str, str, str]]:
+    """
+    Parse all `(before_text, after_text, source_pos)` pairs from an optional edits `.xlsx` / `.csv` file.
+    Raises ValueError if no sheet has recognizable `改前` / `改后` column headers.
+    """
+    p = Path(table_path).resolve()
+    sheets = _read_all_sheets_rows_any(p)
+    found_any_header = False
+    raw_pairs: List[Tuple[str, str, str]] = []
+    seen_before: Dict[str, Tuple[str, str]] = {}
+
+    for sh_nm, rows in sheets:
+        hdr_info = _detect_before_after_cols_in_rows(rows)
+        if hdr_info is None:
+            continue
+        found_any_header = True
+        hdr_r, b_col, a_col = hdr_info
+        for offset_r, row in enumerate(rows[hdr_r + 1:], start=hdr_r + 2):
+            b_raw = row[b_col] if b_col < len(row) else ""
+            a_raw = row[a_col] if a_col < len(row) else ""
+            b_txt = _clean_optional_edit_cell_text(b_raw)
+            a_txt = _clean_optional_edit_cell_text(a_raw)
+            if not b_txt or b_txt == a_txt:
+                continue
+            pos_lbl = f"{sh_nm} 第{offset_r}行"
+            if b_txt in seen_before:
+                continue
+            seen_before[b_txt] = (a_txt, pos_lbl)
+            raw_pairs.append((b_txt, a_txt, pos_lbl))
+
+    if not found_any_header:
+        raise ValueError(
+            f"未能在可选改点表《{p.name}》的表头中识别到「改前」和「改后」列，请检查表头列名。"
+        )
+    # Sort longest `改前` first so longer specific phrases/sentences always win over shorter substrings
+    raw_pairs.sort(key=lambda item: len(item[0]), reverse=True)
+    return raw_pairs
 
 
 _BAD_GROUP_HEADER_SET = frozenset({
@@ -960,6 +1148,7 @@ def smart_detect_book_update_inputs(dropped_paths: Sequence[Union[str, Path]]) -
         "corpus_dir": "",
         "baseline_file": "",
         "template_file": "",
+        "optional_edits_file": "",
         "lang_hint": "",
     }
     if not dropped_paths:
@@ -1010,14 +1199,19 @@ def smart_detect_book_update_inputs(dropped_paths: Sequence[Union[str, Path]]) -
             elif rp.is_file() and not rp.name.startswith("~$"):
                 cand_files.append(rp)
 
-    # 1. Separate bilingual template `.xlsx` vs trilingual baseline `.csv` / `.xlsx`
+    # 1. Separate optional edits `.xlsx`/`.csv`, bilingual template `.xlsx`, vs trilingual baseline `.csv`/`.xlsx`
     baseline_candidates: List[Tuple[int, Path]] = []
     template_candidates: List[Tuple[int, Path]] = []
+    opt_edits_candidates: List[Tuple[int, Path]] = []
     for cf in cand_files:
         if cf.suffix.lower() in (".csv", ".xlsx") and not cf.name.startswith(_SKIP_XLSX_PREFIXES):
             if is_bilingual_template_table(cf):
                 t_score = 20 + (10 if "模板" in cf.name else 0)
                 template_candidates.append((t_score, cf))
+                continue
+            if is_optional_edits_table(cf):
+                o_score = 20 + (10 if "改点" in cf.name else 0)
+                opt_edits_candidates.append((o_score, cf))
                 continue
             score = 0
             if any(k in cf.name for k in ("旧稿", "旧版", "历史")):
@@ -1042,6 +1236,9 @@ def smart_detect_book_update_inputs(dropped_paths: Sequence[Union[str, Path]]) -
     if template_candidates:
         template_candidates.sort(key=lambda x: (x[0], x[1].stat().st_mtime), reverse=True)
         result["template_file"] = str(template_candidates[0][1])
+    if opt_edits_candidates:
+        opt_edits_candidates.sort(key=lambda x: (x[0], x[1].stat().st_mtime), reverse=True)
+        result["optional_edits_file"] = str(opt_edits_candidates[0][1])
 
     # 2. Classify candidate directories into `book_dir` vs `corpus_dir` (and optional old `.docx` corpus dir!)
     book_dir_candidates: List[Tuple[int, Path]] = []
@@ -4040,6 +4237,209 @@ def _surgically_replace_paragraph_runs(
             p_el.append(bm)
 
 
+def _build_optional_edits_matcher(
+    opt_pairs: Sequence[Tuple[str, str, str]],
+) -> Optional[Tuple[re.Pattern[str], List[Tuple[str, str, str]]]]:
+    """
+    Compile a single-pass longest-first regex matching any `改前` in `opt_pairs`
+    (allowing normal space `' '` and non-breaking space `'\\u00A0'` interchangeably).
+    """
+    if not opt_pairs:
+        return None
+    sub_pats: List[str] = []
+    for idx, (old_s, _new_s, _pos) in enumerate(opt_pairs):
+        # Escape literal characters, then make horizontal space match `[ \u00A0]`
+        esc = re.escape(old_s)
+        esc = esc.replace(r"\ ", "[ \u00A0]")
+        sub_pats.append(f"(?P<g{idx}>{esc})")
+    master_re = re.compile("|".join(sub_pats))
+    return master_re, list(opt_pairs)
+
+
+def _replace_optional_edits_in_paragraph_xml(
+    p_el: ET.Element,
+    matcher: Tuple[re.Pattern[str], List[Tuple[str, str, str]]],
+    highlight_mode: bool,
+) -> List[Tuple[str, str, str]]:
+    """
+    Search and replace all `可选改点表` (`改前` -> `改后`) occurrences in ANY Word `<w:p>`
+    (headings, citations `摘自`, scripture verses, body text, table cells, footnotes),
+    preserving `<w:pPr>`, bookmarks, existing `<w:rPr>` (including existing yellow highlights on `hl_root`),
+    and superscript footnote `<w:r>` elements (`[1]`, `<w:footnoteReference>`).
+    Returns `[(matched_before, replaced_after, source_pos), ...]`.
+    """
+    master_re, opt_pairs = matcher
+    chars: List[str] = []
+    char_rprs: List[Optional[ET.Element]] = []
+    fn_atoms: List[FootnoteAtom] = []
+    base_rpr: Optional[ET.Element] = None
+
+    def _walk(container: ET.Element, in_del: bool = False) -> None:
+        nonlocal base_rpr
+        for ch in container:
+            loc = _local_name(ch.tag)
+            if loc == "del":
+                continue
+            if loc == "r":
+                if in_del or ch.find(f"{W}commentReference") is not None:
+                    continue
+                is_fn, fn_txt = _is_footnote_run(ch)
+                if is_fn:
+                    fn_atoms.append(FootnoteAtom(
+                        offset=len(chars),
+                        marker_text=fn_txt,
+                        run_el=copy.deepcopy(ch),
+                    ))
+                    continue
+                orig_rpr = ch.find(f"{W}rPr")
+                rpr_copy = copy.deepcopy(orig_rpr) if orig_rpr is not None else None
+                for sub in ch:
+                    sloc = _local_name(sub.tag)
+                    if sloc == "t" and sub.text:
+                        if base_rpr is None and sub.text.strip():
+                            base_rpr = copy.deepcopy(rpr_copy) if rpr_copy is not None else None
+                        for c_ch in sub.text:
+                            chars.append(c_ch)
+                            char_rprs.append(rpr_copy)
+                    elif sloc == "tab":
+                        chars.append("\t")
+                        char_rprs.append(rpr_copy)
+                    elif sloc in ("br", "cr"):
+                        chars.append("\n")
+                        char_rprs.append(rpr_copy)
+            elif loc not in ("pPr", "proofErr", "bookmarkStart", "bookmarkEnd", "commentRangeStart", "commentRangeEnd"):
+                _walk(ch, in_del=in_del)
+
+    _walk(p_el, in_del=False)
+    full_txt = "".join(chars)
+    if not full_txt:
+        return []
+
+    matches: List[Tuple[int, int, str, str, str]] = []
+    for m in master_re.finditer(full_txt):
+        lg = m.lastgroup
+        if not lg or not lg.startswith("g"):
+            continue
+        p_idx = int(lg[1:])
+        _old_cfg, new_rep, src_pos = opt_pairs[p_idx]
+        matches.append((m.start(), m.end(), m.group(0), new_rep, src_pos))
+
+    if not matches:
+        return []
+
+    ppr = p_el.find(f"{W}pPr")
+    ppr_copy = copy.deepcopy(ppr) if ppr is not None else None
+    bookmarks = [
+        copy.deepcopy(ch)
+        for ch in p_el
+        if _local_name(ch.tag) in ("bookmarkStart", "bookmarkEnd")
+    ]
+    comment_anchors_start = [
+        copy.deepcopy(ch) for ch in p_el if _local_name(ch.tag) == "commentRangeStart"
+    ]
+    comment_anchors_end = [
+        copy.deepcopy(ch)
+        for ch in p_el
+        if _local_name(ch.tag) == "commentRangeEnd"
+        or (_local_name(ch.tag) == "r" and ch.find(f"{W}commentReference") is not None)
+    ]
+
+    p_el.clear()
+    if ppr_copy is not None:
+        p_el.append(ppr_copy)
+    for bm in bookmarks:
+        if _local_name(bm.tag) == "bookmarkStart":
+            p_el.append(bm)
+    for cs in comment_anchors_start:
+        p_el.append(cs)
+
+    fn_by_off: Dict[int, List[FootnoteAtom]] = defaultdict(list)
+    for fa in fn_atoms:
+        fn_by_off[max(0, min(len(full_txt), fa.offset))].append(fa)
+
+    def _make_raw_runs_keep_existing_rpr(txt_chunk: str, rpr_el: Optional[ET.Element]) -> List[ET.Element]:
+        if not txt_chunk:
+            return []
+        out_r: List[ET.Element] = []
+        for ch_s in re.split(r"([\t\n])", txt_chunk):
+            if not ch_s:
+                continue
+            r_node = ET.Element(f"{W}r")
+            if rpr_el is not None:
+                r_node.append(copy.deepcopy(rpr_el))
+            if ch_s == "\t":
+                ET.SubElement(r_node, f"{W}tab")
+            elif ch_s == "\n":
+                ET.SubElement(r_node, f"{W}br")
+            else:
+                t_node = ET.SubElement(r_node, f"{W}t")
+                if ch_s[0].isspace() or ch_s[-1].isspace() or "  " in ch_s:
+                    t_node.set(XML_SPACE, "preserve")
+                t_node.text = ch_s
+            out_r.append(r_node)
+        return out_r
+
+    def _emit_untouched_slice(s_pos: int, e_pos: int, emit_end_fns: bool) -> None:
+        cur_c: List[str] = []
+        cur_rpr: Optional[ET.Element] = None
+        cur_sig: Optional[bytes] = None
+
+        def _flush_c() -> None:
+            nonlocal cur_c, cur_rpr, cur_sig
+            if cur_c:
+                for rn in _make_raw_runs_keep_existing_rpr("".join(cur_c), cur_rpr):
+                    p_el.append(rn)
+                cur_c = []
+                cur_sig = None
+
+        end_lim = e_pos + 1 if emit_end_fns else e_pos
+        for k in range(s_pos, end_lim):
+            if k in fn_by_off:
+                _flush_c()
+                for fa in fn_by_off[k]:
+                    p_el.append(copy.deepcopy(fa.run_el))
+            if k >= e_pos:
+                break
+            rp_k = char_rprs[k] if k < len(char_rprs) else base_rpr
+            sig_k = ET.tostring(rp_k, encoding="utf-8") if rp_k is not None else b""
+            if cur_c and sig_k == cur_sig:
+                cur_c.append(full_txt[k])
+            else:
+                _flush_c()
+                cur_c = [full_txt[k]]
+                cur_rpr = rp_k
+                cur_sig = sig_k
+        _flush_c()
+
+    prev_e = 0
+    hits_out: List[Tuple[str, str, str]] = []
+    for m_s, m_e, old_hit, new_rep, src_pos in matches:
+        # Emit untouched text `[prev_e, m_s)` AND any footnote sitting right at `m_s`
+        _emit_untouched_slice(prev_e, m_s, emit_end_fns=True)
+        ref_rpr = char_rprs[m_s] if m_s < len(char_rprs) else base_rpr
+        for rn in _make_text_runs_from_str(new_rep, ref_rpr, highlight_yellow=highlight_mode):
+            p_el.append(rn)
+        # Preserve any footnote that sat strictly inside `(m_s, m_e]` right after the replacement!
+        for k_in in range(m_s + 1, m_e + 1):
+            if k_in in fn_by_off:
+                for fa in fn_by_off[k_in]:
+                    p_el.append(copy.deepcopy(fa.run_el))
+        # Clear `m_e` footnotes from `fn_by_off` so the next slice starting at `m_e` doesn't duplicate them
+        if m_e in fn_by_off:
+            fn_by_off.pop(m_e, None)
+        hits_out.append((old_hit, new_rep, src_pos))
+        prev_e = m_e
+
+    _emit_untouched_slice(prev_e, len(full_txt), emit_end_fns=True)
+
+    for ce in comment_anchors_end:
+        p_el.append(ce)
+    for bm in bookmarks:
+        if _local_name(bm.tag) == "bookmarkEnd":
+            p_el.append(bm)
+    return hits_out
+
+
 def _serialize_doc_xml(doc_root: ET.Element, members: Optional[Dict[str, bytes]] = None) -> bytes:
     if docx_xml_utils is not None and hasattr(docx_xml_utils, "serialize_document_xml_with_standard_ns"):
         src_ns_pairs = ()
@@ -4864,7 +5264,19 @@ def _build_word_diff_rich_pair(
     return _coalesce_runs(runs_a), _coalesce_runs(runs_b)
 
 
-def _render_cell_inline_str_xml(c_ref: str, st_id: int, val: Union[str, RichExcelText]) -> str:
+def _render_cell_inline_str_xml(c_ref: str, st_id: int, val: Union[str, RichExcelText, ExcelFormula]) -> str:
+    if isinstance(val, ExcelFormula):
+        f_clean = (val.formula or "").strip()
+        if f_clean.startswith("="):
+            f_clean = f_clean[1:].strip()
+        esc_f = (
+            re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", f_clean)
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+        )
+        esc_v = _xml_escape_cell(val.cached)
+        return f'<c r="{c_ref}" s="{st_id}" t="str"><f>{esc_f}</f><v>{esc_v}</v></c>'
     if isinstance(val, RichExcelText):
         if not val.runs:
             return f'<c r="{c_ref}" s="{st_id}" t="inlineStr"><is><t xml:space="preserve"></t></is></c>'
@@ -5172,9 +5584,45 @@ def _export_post_update_verification_xlsx(
         (
             "序号", "所属分册", "段落序号", "子段号", "摘自出处",
             "回搜最新总库结果", "本次是否自动替换", "更新后单语稿引文片段", "匹配总库来源文件",
+            "截取对应内容", "所在完整内容",
         ),
         1,
     )]
+
+    def _extract_matched_slice_from_latest_tgt(cur_seg_txt: str, full_latest_txt: str) -> str:
+        """Locate the exact or closest corresponding substring slice inside `full_latest_txt` for `cur_seg_txt`."""
+        c_ws = _norm_ws_only(cur_seg_txt)
+        f_ws = _norm_ws_only(full_latest_txt)
+        if not c_ws or not f_ws:
+            return ""
+        idx_ex = f_ws.find(c_ws)
+        if idx_ex >= 0:
+            return f_ws[idx_ex : idx_ex + len(c_ws)]
+        f_low = f_ws.lower()
+        idx_ci = f_low.find(c_ws.lower())
+        if idx_ci >= 0:
+            return f_ws[idx_ci : idx_ci + len(c_ws)]
+        c_strip = _strip_terminal_balancing_quote_norm(c_ws)
+        if c_strip:
+            idx_st = f_ws.find(c_strip)
+            if idx_st >= 0:
+                return f_ws[idx_st : idx_st + len(c_strip)]
+            idx_st_ci = f_low.find(c_strip.lower())
+            if idx_st_ci >= 0:
+                return f_ws[idx_st_ci : idx_st_ci + len(c_strip)]
+            f_dash_low = _normalize_dashes_for_probe(f_ws).lower()
+            c_dash_low = _normalize_dashes_for_probe(c_strip).lower()
+            if len(f_dash_low) == len(f_ws):
+                idx_d = f_dash_low.find(c_dash_low)
+                if idx_d >= 0:
+                    return f_ws[idx_d : idx_d + len(c_dash_low)]
+        c_toks_sl = _tokenize_plain_with_footnotes(full_latest_txt)
+        b_toks_sl = _tokenize_plain_with_footnotes(cur_seg_txt)
+        if c_toks_sl and b_toks_sl:
+            s0_i, s1_i = _locate_excerpt_slice_in_tokens(c_toks_sl, b_toks_sl)
+            if 0 <= s0_i < s1_i <= len(c_toks_sl):
+                return _tokens_slice_surface(c_toks_sl[s0_i:s1_i]).strip()
+        return f_ws
 
     cnt_exact = 0
     cnt_case_or_quote = 0
@@ -5238,14 +5686,17 @@ def _export_post_update_verification_xlsx(
 
                 # Resolve latest target paragraph & source label
                 latest_norm = ""
+                latest_full_tgt = ""
                 src_label = ""
                 zh_ref_txt = ""
                 if be is not None and be.matched_corpus:
                     latest_norm = be.latest_tgt_norm
+                    latest_full_tgt = be.latest_tgt
                     src_label = f"{be.src_file}（底表第{be.sheet_row_num}行）" if be.src_file else f"底表第{be.sheet_row_num}行"
                     zh_ref_txt = be.latest_zh or be.old_zh
                 elif cr is not None:
                     latest_norm = cr.tgt_norm
+                    latest_full_tgt = cr.tgt
                     src_label = cr.src_file
                     zh_ref_txt = cr.zh
 
@@ -5254,9 +5705,15 @@ def _export_post_update_verification_xlsx(
                 if exact_cids:
                     cnt_exact += 1
                     best_c_src = src_label or corpus_rows[exact_cids[0]].src_file
+                    full_ex_tgt = (
+                        latest_full_tgt
+                        if (latest_full_tgt and ns_after in latest_norm)
+                        else corpus_rows[exact_cids[0]].tgt
+                    )
+                    slice_ex_tgt = _extract_matched_slice_from_latest_tgt(cur_text, full_ex_tgt)
                     all_audit_rows.append(((
                         str(audit_seq), orig_bf.name, f"P{qp.para_idx}", sub_lbl, qp.citation_text,
-                        "Match (完全匹配)", rep_lbl, cur_text, best_c_src,
+                        "Match (完全匹配)", rep_lbl, cur_text, best_c_src, slice_ex_tgt, full_ex_tgt,
                     ), 0))
                     continue
 
@@ -5267,24 +5724,27 @@ def _export_post_update_verification_xlsx(
                     if c_best_i >= 0 and c_best_sc >= 0.58:
                         cr = corpus_rows[c_best_i]
                         latest_norm = cr.tgt_norm
+                        latest_full_tgt = cr.tgt
                         src_label = cr.src_file
                         zh_ref_txt = cr.zh
 
                 seg_tier = _check_segment_against_latest_norm(ns_after, latest_norm)
                 if seg_tier == "EXACT":
                     cnt_exact += 1
+                    slice_t = _extract_matched_slice_from_latest_tgt(cur_text, latest_full_tgt)
                     all_audit_rows.append(((
                         str(audit_seq), orig_bf.name, f"P{qp.para_idx}", sub_lbl, qp.citation_text,
-                        "Match (完全匹配)", rep_lbl, cur_text, src_label,
+                        "Match (完全匹配)", rep_lbl, cur_text, src_label, slice_t, latest_full_tgt,
                     ), 0))
                     continue
 
                 if seg_tier in ("INIT_CASE", "QUOTE_OR_DASH"):
                     cnt_case_or_quote += 1
                     st_desc = "仅首字母大小写差异（无需修改）" if seg_tier == "INIT_CASE" else "仅末尾闭合引号/破折号微调（无需修改）"
+                    slice_t = _extract_matched_slice_from_latest_tgt(cur_text, latest_full_tgt)
                     all_audit_rows.append(((
                         str(audit_seq), orig_bf.name, f"P{qp.para_idx}", sub_lbl, qp.citation_text,
-                        st_desc, rep_lbl, cur_text, src_label,
+                        st_desc, rep_lbl, cur_text, src_label, slice_t, latest_full_tgt,
                     ), 0))
                     continue
 
@@ -5301,7 +5761,7 @@ def _export_post_update_verification_xlsx(
                     ), 3))
                     all_audit_rows.append(((
                         str(audit_seq), orig_bf.name, f"P{qp.para_idx}", sub_lbl, qp.citation_text,
-                        "⚠️ 未匹配总库（需人工核查）", rep_lbl, cur_text, "未匹配",
+                        "⚠️ 未匹配总库（需人工核查）", rep_lbl, cur_text, "未匹配", "", "",
                     ), 3))
                     continue
 
@@ -5342,9 +5802,10 @@ def _export_post_update_verification_xlsx(
                                 rich_bk, rich_cp, src_label,
                             ), 0))
                         cnt_benign_edit += 1
+                        slice_t = _extract_matched_slice_from_latest_tgt(cur_text, be.latest_tgt)
                         all_audit_rows.append(((
                             str(audit_seq), orig_bf.name, f"P{qp.para_idx}", sub_lbl, qp.citation_text,
-                            "近似匹配（原书微调 · 本段无改点）", rep_lbl, cur_text, src_label,
+                            "近似匹配（原书微调 · 本段无改点）", rep_lbl, cur_text, src_label, slice_t, be.latest_tgt,
                         ), 0))
                         continue
 
@@ -5398,17 +5859,18 @@ def _export_post_update_verification_xlsx(
                                 rich_bk, rich_cp, src_label,
                             ), 0))
 
+                    slice_be_t = _extract_matched_slice_from_latest_tgt(cur_text, be.latest_tgt)
                     if has_unreplaced_changed_sent:
                         cnt_focus_human += 1
                         all_audit_rows.append(((
                             str(audit_seq), orig_bf.name, f"P{qp.para_idx}", sub_lbl, qp.citation_text,
-                            "⚠️ 近似匹配（本句有新改点未硬替 · 需核对）", rep_lbl, cur_text, src_label,
+                            "⚠️ 近似匹配（本句有新改点未硬替 · 需核对）", rep_lbl, cur_text, src_label, slice_be_t, be.latest_tgt,
                         ), 3))
                     else:
                         cnt_benign_edit += 1
                         all_audit_rows.append(((
                             str(audit_seq), orig_bf.name, f"P{qp.para_idx}", sub_lbl, qp.citation_text,
-                            "近似匹配（原书微调 · 本句无改点）", rep_lbl, cur_text, src_label,
+                            "近似匹配（原书微调 · 本句无改点）", rep_lbl, cur_text, src_label, slice_be_t, be.latest_tgt,
                         ), 0))
                 else:
                     # Mode B fallback (no old baseline provided): show diff against closest sentence in `cr`
@@ -5430,9 +5892,11 @@ def _export_post_update_verification_xlsx(
                             zh_ref_txt[:600], src_label,
                         ), 3))
                     cnt_focus_human += 1
+                    full_cr_t = cr.tgt if cr is not None else latest_full_tgt
+                    slice_cr_t = _extract_matched_slice_from_latest_tgt(cur_text, full_cr_t)
                     all_audit_rows.append(((
                         str(audit_seq), orig_bf.name, f"P{qp.para_idx}", sub_lbl, qp.citation_text,
-                        "近似匹配（请核对）", rep_lbl, cur_text, src_label,
+                        "近似匹配（请核对）", rep_lbl, cur_text, src_label, slice_cr_t, full_cr_t,
                     ), 3))
 
     if focus_seq == 0:
@@ -5458,7 +5922,7 @@ def _export_post_update_verification_xlsx(
             (
                 "全书引文回搜总表",
                 all_audit_rows,
-                (8.0, 26.0, 10.0, 9.0, 32.0, 30.0, 18.0, 58.0, 30.0),
+                (8.0, 26.0, 10.0, 9.0, 32.0, 30.0, 18.0, 54.0, 30.0, 54.0, 62.0),
             ),
         ],
     )
@@ -5548,11 +6012,13 @@ def _run_closed_loop_self_check(
                     mismatches.append(f"P{qp.para_idx} 导出文本与合并预期不一致")
                     continue
 
-                if plan.updated and plan.manual_review_item is None:
+                if plan.updated and plan.manual_review_item is None and not getattr(plan, "optional_edit_override", False):
                     updated_verified += 1
                     _, conf = corpus_index.find_best(_norm_compare_text(gen_seg.clean_text))
                     if conf < 0.75:
                         mismatches.append(f"P{qp.para_idx} 更新后文本与最新总库对齐度偏低 ({conf:.2f})")
+                elif plan.updated and getattr(plan, "optional_edit_override", False):
+                    updated_verified += 1
 
         passed = (len(mismatches) == 0)
         if not passed:
@@ -5650,6 +6116,7 @@ def run_book_update_pipeline(
     baseline_table_path: Optional[Union[str, Path]] = None,
     baseline_group_label: str = "auto",
     template_xlsx_path: Optional[Union[str, Path]] = None,
+    optional_edits_table_path: Optional[Union[str, Path]] = None,
     date_suffix: str = "",
     export_highlight_copy: bool = True,
     export_baseline_snapshot: bool = True,
@@ -5707,28 +6174,35 @@ def run_book_update_pipeline(
     eff_date = raw_dt or datetime.now().strftime("%Y%m%d")
     snap_mmdd = eff_date[4:8] if re.fullmatch(r"20\d{6}", eff_date) else eff_date
 
-    # Smart safeguard: if user placed a bilingual template `.xlsx` into `baseline_table_path`,
-    # automatically reroute it to `template_xlsx_path` instead of failing header detection!
+    # Smart safeguard: if user placed an optional edits table or bilingual template into `baseline_table_path`,
+    # automatically reroute it to `optional_edits_table_path` / `template_xlsx_path` instead of failing header detection!
     eff_baseline_path: Optional[Path] = Path(baseline_table_path).resolve() if (baseline_table_path and str(baseline_table_path).strip()) else None
     eff_template_path: Optional[Path] = Path(template_xlsx_path).resolve() if (template_xlsx_path and str(template_xlsx_path).strip()) else None
-    if eff_baseline_path is not None and eff_baseline_path.is_file() and is_bilingual_template_table(eff_baseline_path):
-        if eff_template_path is None:
-            eff_template_path = eff_baseline_path
-            _log(f"ℹ️ 识别到所选底表 `{eff_baseline_path.name}` 为《中英摘编模板》，已自动切换为中英模板辅助定位模式。")
-        eff_baseline_path = None
+    eff_opt_edits_path: Optional[Path] = (
+        Path(optional_edits_table_path).resolve()
+        if (optional_edits_table_path and str(optional_edits_table_path).strip())
+        else None
+    )
+    if eff_baseline_path is not None and eff_baseline_path.is_file():
+        if is_optional_edits_table(eff_baseline_path) and not inspect_baseline_table_groups(eff_baseline_path):
+            if eff_opt_edits_path is None:
+                eff_opt_edits_path = eff_baseline_path
+                _log(f"ℹ️ 识别到所选表格 `{eff_baseline_path.name}` 为《可选改点表（改前/改后）》，已自动切换为全文改点替换表。")
+            eff_baseline_path = None
+        elif is_bilingual_template_table(eff_baseline_path):
+            if eff_template_path is None:
+                eff_template_path = eff_baseline_path
+                _log(f"ℹ️ 识别到所选底表 `{eff_baseline_path.name}` 为《中英摘编模板》，已自动切换为中英模板辅助定位模式。")
+            eff_baseline_path = None
 
-    # Auto-discover sibling `*模板*.xlsx` next to book folder if none explicitly specified
-    if eff_template_path is None:
-        search_roots = {book_files[0].parent, book_files[0].parent.parent, corp_p.parent}
-        for sr in search_roots:
-            if sr and sr.is_dir():
-                for cand_x in sorted(sr.glob("*.xlsx")):
-                    if not cand_x.name.startswith(("~$", *_SKIP_XLSX_PREFIXES)) and is_bilingual_template_table(cand_x):
-                        eff_template_path = cand_x.resolve()
-                        _log(f"📐 自动发现同目录《中英摘编参考模板》：{eff_template_path.name}")
-                        break
-            if eff_template_path is not None:
-                break
+    opt_edit_pairs: List[Tuple[str, str, str]] = []
+    opt_edits_matcher: Optional[Tuple[re.Pattern[str], List[Tuple[str, str, str]]]] = None
+    if eff_opt_edits_path is not None:
+        if not eff_opt_edits_path.is_file():
+            raise FileNotFoundError(f"可选改点表文件不存在：{eff_opt_edits_path}")
+        opt_edit_pairs = _load_optional_edits_pairs(eff_opt_edits_path)
+        opt_edits_matcher = _build_optional_edits_matcher(opt_edit_pairs)
+        _log(f"📝 已载入《可选改点表》：{eff_opt_edits_path.name}（有效改前→改后规则 {len(opt_edit_pairs)} 条，将在全书范围搜索替换）")
 
     # Normalize `api_key_pool` to support any number of keys (`1..N`)
     eff_pool: Optional[ApiKeyPool] = None
@@ -5807,6 +6281,7 @@ def run_book_update_pipeline(
     baseline_raw_rows: List[List[str]] = []
     baseline_entries: List[BaselineEntry] = []
     baseline_groups: List[Dict[str, Any]] = []
+    selected_old_tgt_col_in_raw: int = -1
 
     if mode_name == "baseline_exact_sentence":
         base_p = eff_baseline_path  # type: ignore[assignment]
@@ -5843,6 +6318,7 @@ def run_book_update_pipeline(
                 )
             selected_baseline_label = str(chosen_grp["label"])
             zc, ec, tc = int(chosen_grp["zh_col"]), int(chosen_grp["en_col"]), int(chosen_grp["tgt_col"])
+            selected_old_tgt_col_in_raw = tc
             _log(f"🎯 旧版底表基准列已选定：【{selected_baseline_label}】（外文位于第 {tc + 1} 列）")
 
             # Match every baseline row to latest trilingual corpus
@@ -6364,8 +6840,9 @@ def run_book_update_pipeline(
     #    and optional yellow-highlighted `.docx` (`更新黄底审阅稿/`)
     _prog(78.0, "正在外科手术式写入《更新后单语稿》" + ("与《更新黄底审阅稿》..." if export_highlight_copy else "..."))
     total_comments_injected = 0
+    optional_edits_replaced_count = 0
     for b_idx, (bf, members, doc_root, _q_paras_orig, _fn_notes) in enumerate(parsed_books):
-        q_paras, book_plans_2d, _ = per_book_plans[b_idx]
+        q_paras, book_plans_2d, fn_notes_map = per_book_plans[b_idx]
         any_para_updated = any(
             plan.updated
             for p_plans in book_plans_2d
@@ -6376,17 +6853,17 @@ def run_book_update_pipeline(
             for p_plans in book_plans_2d
             for plan in p_plans
         ))
-        if not any_para_updated and not has_review_comments:
+        if not any_para_updated and not has_review_comments and opt_edits_matcher is None:
             _write_docx_members(updated_books_dir / bf.name, members, members["word/document.xml"])
             if export_highlight_copy:
                 _write_docx_members(highlight_books_dir / bf.name, members, members["word/document.xml"])
             continue
 
-        if export_highlight_copy:
-            hl_root = copy.deepcopy(doc_root)
+        hl_root: Optional[ET.Element] = copy.deepcopy(doc_root) if export_highlight_copy else None
+        hl_comments: List[Tuple[ET.Element, Dict[str, Any]]] = []
+        if hl_root is not None:
             hl_body = hl_root.find(f"{W}body")
             hl_p_list = hl_body.findall(f"{W}p") if hl_body is not None else []
-            hl_comments: List[Tuple[ET.Element, Dict[str, Any]]] = []
             for q_i, qp in enumerate(q_paras):
                 if any(pl.updated for pl in book_plans_2d[q_i]):
                     _surgically_replace_paragraph_runs(
@@ -6400,8 +6877,6 @@ def run_book_update_pipeline(
                         if pl.manual_review_item is not None and qp.para_idx < len(hl_p_list):
                             hl_comments.append((hl_p_list[qp.para_idx], pl.manual_review_item))
                             break
-            hl_members = _inject_word_comments_into_docx(members, hl_root, hl_comments) if hl_comments else members
-            _write_docx_members(highlight_books_dir / bf.name, hl_members, _serialize_doc_xml(hl_root, hl_members))
 
         # Mutate `doc_root` for clean `更新后单语稿/`
         clean_comments: List[Tuple[ET.Element, Dict[str, Any]]] = []
@@ -6418,9 +6893,125 @@ def run_book_update_pipeline(
                     if pl.manual_review_item is not None:
                         clean_comments.append((qp.p_el, pl.manual_review_item))
                         break
+
+        # Full-document search & replace from `可选改点表` (covering titles, `摘自` citations, scripture verses, body text, tables, footnotes)
+        book_opt_hits = 0
+        extra_clean_parts: Dict[str, bytes] = {}
+        extra_hl_parts: Dict[str, bytes] = {}
+        if opt_edits_matcher is not None:
+            body_clean = doc_root.find(f"{W}body")
+            body_p_clean = body_clean.findall(f"{W}p") if body_clean is not None else []
+            body_p_idx_map = {id(p_node): idx_p for idx_p, p_node in enumerate(body_p_clean)}
+            qp_by_para_idx = {qp.para_idx: (q_i, qp) for q_i, qp in enumerate(q_paras)}
+            touched_body_p_indices: Set[int] = set()
+
+            all_clean_ps = doc_root.findall(f".//{W}p")
+            all_hl_ps = hl_root.findall(f".//{W}p") if hl_root is not None else []
+
+            for p_pos_i, p_node_c in enumerate(all_clean_ps):
+                p_hits = _replace_optional_edits_in_paragraph_xml(p_node_c, opt_edits_matcher, highlight_mode=False)
+                if hl_root is not None and p_pos_i < len(all_hl_ps):
+                    _replace_optional_edits_in_paragraph_xml(all_hl_ps[p_pos_i], opt_edits_matcher, highlight_mode=True)
+                if not p_hits:
+                    continue
+                book_opt_hits += len(p_hits)
+                b_pi = body_p_idx_map.get(id(p_node_c), -1)
+                if b_pi >= 0:
+                    touched_body_p_indices.add(b_pi)
+                para_lbl = f"P{b_pi}" if b_pi >= 0 else "表格/文本框"
+                cite_lbl = qp_by_para_idx[b_pi][1].citation_text if b_pi in qp_by_para_idx else "全文替换(标题/摘自/经文/正文)"
+                for old_h, new_h, pos_src in p_hits:
+                    raw_sentence_diffs.append({
+                        "book_name": bf.name,
+                        "para_label": para_lbl,
+                        "citation": cite_lbl,
+                        "before_sent": old_h,
+                        "after_sent": new_h,
+                        "align_mode": "可选改点表替换",
+                        "status": "可选改点表替换",
+                        "remark": f"来自可选改点表（{pos_src}）",
+                    })
+
+            # Also apply `可选改点表` inside `word/footnotes.xml` and `word/endnotes.xml` if present
+            for note_part in ("word/footnotes.xml", "word/endnotes.xml"):
+                if note_part in members:
+                    n_root_c = _parse_xml_bytes_safe(members[note_part])
+                    n_root_h = copy.deepcopy(n_root_c) if hl_root is not None else None
+                    n_ps_c = n_root_c.findall(f".//{W}p")
+                    n_ps_h = n_root_h.findall(f".//{W}p") if n_root_h is not None else []
+                    part_changed = False
+                    for np_i, np_c in enumerate(n_ps_c):
+                        nh = _replace_optional_edits_in_paragraph_xml(np_c, opt_edits_matcher, highlight_mode=False)
+                        if n_root_h is not None and np_i < len(n_ps_h):
+                            _replace_optional_edits_in_paragraph_xml(n_ps_h[np_i], opt_edits_matcher, highlight_mode=True)
+                        if nh:
+                            part_changed = True
+                            book_opt_hits += len(nh)
+                            for old_h, new_h, pos_src in nh:
+                                raw_sentence_diffs.append({
+                                    "book_name": bf.name,
+                                    "para_label": "页下注/尾注",
+                                    "citation": "全文替换(脚注/尾注)",
+                                    "before_sent": old_h,
+                                    "after_sent": new_h,
+                                    "align_mode": "可选改点表替换",
+                                    "status": "可选改点表替换",
+                                    "remark": f"来自可选改点表（{pos_src}）",
+                                })
+                    if part_changed:
+                        ET.register_namespace("w", W_URI)
+                        ET.register_namespace("r", R_URI)
+                        extra_clean_parts[note_part] = ET.tostring(n_root_c, encoding="utf-8", xml_declaration=True)
+                        if n_root_h is not None:
+                            extra_hl_parts[note_part] = ET.tostring(n_root_h, encoding="utf-8", xml_declaration=True)
+
+            # Sync touched footnote explanation paragraphs & quote segment expectations for closed-loop self-check & verification report
+            if touched_body_p_indices:
+                for f_pi in list(fn_notes_map.keys()):
+                    if f_pi in touched_body_p_indices and f_pi < len(body_p_clean):
+                        fn_notes_map[f_pi] = "".join(
+                            t.text or "" for t in body_p_clean[f_pi].findall(f".//{W}t")
+                        ).strip()
+                for qp_c in q_paras:
+                    if qp_c.citation_para_idx in touched_body_p_indices and 0 <= qp_c.citation_para_idx < len(body_p_clean):
+                        qp_c.citation_text = "".join(
+                            t.text or "" for t in body_p_clean[qp_c.citation_para_idx].findall(f".//{W}t")
+                        ).strip()
+                for t_pi in touched_body_p_indices:
+                    if t_pi in qp_by_para_idx:
+                        q_i_t, qp_t = qp_by_para_idx[t_pi]
+                        _, post_segs, _ = _parse_paragraph_rich_segments(qp_t.p_el)
+                        if len(post_segs) == len(qp_t.segments):
+                            for s_i_t, p_seg in enumerate(post_segs):
+                                pl_t = book_plans_2d[q_i_t][s_i_t]
+                                prev_exp = pl_t.merged_clean_text if pl_t.updated else qp_t.segments[s_i_t].clean_text
+                                if _norm_ws_only(p_seg.clean_text) != _norm_ws_only(prev_exp):
+                                    pl_t.merged_clean_text = p_seg.clean_text
+                                    pl_t.updated = True
+                                    pl_t.optional_edit_override = True
+
+        optional_edits_replaced_count += book_opt_hits
+
+        if not any_para_updated and not has_review_comments and book_opt_hits == 0:
+            _write_docx_members(updated_books_dir / bf.name, members, members["word/document.xml"])
+            if export_highlight_copy:
+                _write_docx_members(highlight_books_dir / bf.name, members, members["word/document.xml"])
+            continue
+
+        if hl_root is not None:
+            hl_base_members = dict(members)
+            hl_base_members.update(extra_hl_parts)
+            hl_members = _inject_word_comments_into_docx(hl_base_members, hl_root, hl_comments) if hl_comments else hl_base_members
+            _write_docx_members(highlight_books_dir / bf.name, hl_members, _serialize_doc_xml(hl_root, hl_members))
+
         total_comments_injected += len(clean_comments)
-        clean_members = _inject_word_comments_into_docx(members, doc_root, clean_comments) if clean_comments else members
+        clean_base_members = dict(members)
+        clean_base_members.update(extra_clean_parts)
+        clean_members = _inject_word_comments_into_docx(clean_base_members, doc_root, clean_comments) if clean_comments else clean_base_members
         _write_docx_members(updated_books_dir / bf.name, clean_members, _serialize_doc_xml(doc_root, clean_members))
+
+    if opt_edits_matcher is not None:
+        _log(f"📝 《可选改点表》全书范围搜索替换完成：共命中并替换 {optional_edits_replaced_count} 处。")
 
     comment_note = f"（已为 {total_comments_injected} 处需人工核对段落插入 Word 批注）" if total_comments_injected else ""
     _log(f"📄 已导出纯净版《更新后单语稿》：{len(book_files)} 册 -> {updated_books_dir.name}/ {comment_note}")
@@ -6555,7 +7146,7 @@ def run_book_update_pipeline(
         (("涉及总库改动段落数", f"{changed_corpus_paras_count} 段"), 0),
         (("总库他句有改但本处未摘取跳过", f"{outside_excerpt_skipped_count} 处"), 0),
         (("实际精准替换引文片段数", f"{updated_quotes_count} 处"), 0),
-        (("实际精准替换完整句条数", f"{updated_sentences_count} 句"), 0),
+        (("实际精准替换完整句条数", f"{updated_sentences_count} 条（其中可选改点表全文替换 {optional_edits_replaced_count} 处）" if opt_edits_matcher is not None else f"{updated_sentences_count} 句"), 0),
         (("回搜最新总库 · 完全匹配 (Match)", f"{ver_stats['exact_match_count']} 处"), 0),
         (("回搜最新总库 · 仅首字母大小写/闭合引号微调", f"{ver_stats['case_or_quote_only_count']} 处（无需修改）"), 0),
         (("回搜最新总库 · 原书改主语/删连词（本句本次无改点）", f"{ver_stats['benign_book_edit_no_change_count']} 处（无需修改）"), 0),
@@ -6604,15 +7195,22 @@ def run_book_update_pipeline(
     updated_baseline_xlsx_str = ""
     if export_baseline_snapshot:
         snap_rows: List[List[str]] = []
+        snap_new_tgt_col = -1
+        snap_old_tgt_col = -1
         if has_baseline_table and baseline_raw_rows:
             existing_same = next(
-                (g for g in baseline_groups if not g.get("single_col") and str(g.get("label") or "").strip() == snap_mmdd),
+                (
+                    g for g in baseline_groups
+                    if not g.get("single_col")
+                    and str(g.get("label") or "").strip() == snap_mmdd
+                    and int(g.get("tgt_col", -1)) != selected_old_tgt_col_in_raw
+                ),
                 None,
             )
             r0_orig = list(baseline_raw_rows[0])
             if existing_same is not None:
                 ez, ee, et = int(existing_same["zh_col"]), int(existing_same["en_col"]), int(existing_same["tgt_col"])
-                need_len = max(len(r0_orig), et + 1)
+                need_len = max(len(r0_orig), et + 1, selected_old_tgt_col_in_raw + 1)
                 r0_new = r0_orig + [""] * (need_len - len(r0_orig))
                 r0_new[ez], r0_new[ee], r0_new[et] = snap_mmdd, snap_mmdd, snap_mmdd
                 snap_rows.append(r0_new)
@@ -6624,29 +7222,66 @@ def run_book_update_pipeline(
                     orig_r[ee] = be.latest_en
                     orig_r[et] = be.latest_tgt
                     snap_rows.append(orig_r)
+                snap_new_tgt_col = et
+                snap_old_tgt_col = selected_old_tgt_col_in_raw
             else:
                 snap_rows.append([snap_mmdd, snap_mmdd, snap_mmdd] + r0_orig)
                 for idx_e, be in enumerate(baseline_entries):
                     orig_r = list(baseline_raw_rows[idx_e + 1]) if idx_e + 1 < len(baseline_raw_rows) else []
                     snap_rows.append([be.latest_zh, be.latest_en, be.latest_tgt] + orig_r)
-        else:
-            # If old baseline was a full 9000-row Word corpus folder, snapshot only the cited/changed rows or all matched rows cleanly
-            cited_rows_set = set(ref_books_by_row.keys()) if has_baseline_dir else set()
+                snap_new_tgt_col = 2
+                if selected_old_tgt_col_in_raw >= 0:
+                    snap_old_tgt_col = 3 + selected_old_tgt_col_in_raw
+        elif has_baseline_dir:
+            # Old baseline was a Word corpus folder: include both latest snapshot (A-C) and old baseline (D-F) so Match/No formula works!
+            cited_rows_set = set(ref_books_by_row.keys())
             snap_source = (
                 [be for be in baseline_entries if be.row_idx in cited_rows_set or be.changed]
-                if (has_baseline_dir and len(baseline_entries) > 2500 and cited_rows_set)
+                if (len(baseline_entries) > 2500 and cited_rows_set)
                 else list(baseline_entries)
             )
-            snap_rows.append([snap_mmdd, snap_mmdd, snap_mmdd])
+            old_lbl = selected_baseline_label or "旧版"
+            snap_rows.append([snap_mmdd, snap_mmdd, snap_mmdd, old_lbl, old_lbl, old_lbl])
             for be in snap_source:
+                snap_rows.append([be.latest_zh, be.latest_en, be.latest_tgt, be.old_zh, be.old_en, be.old_tgt])
+            snap_new_tgt_col = 2
+            snap_old_tgt_col = 5
+        else:
+            snap_rows.append([snap_mmdd, snap_mmdd, snap_mmdd])
+            for be in baseline_entries:
                 snap_rows.append([be.latest_zh, be.latest_en, be.latest_tgt])
 
         saved_csv = _write_csv_utf8_bom(out_p / f"引文段落检查底表_最新快照_{eff_date}.csv", snap_rows)
-        snap_xlsx_rows: List[Tuple[Sequence[Union[str, RichExcelText]], int]] = []
-        max_snap_cols = max((len(r) for r in snap_rows), default=3)
+        snap_xlsx_rows: List[Tuple[Sequence[Union[str, RichExcelText, ExcelFormula]], int]] = []
+        base_snap_cols = max((len(r) for r in snap_rows), default=3)
+        add_match_formula = (
+            snap_new_tgt_col >= 0
+            and snap_old_tgt_col >= 0
+            and snap_new_tgt_col != snap_old_tgt_col
+            and snap_new_tgt_col < base_snap_cols
+            and snap_old_tgt_col < base_snap_cols
+        )
+        new_col_let = _col_letter_1based(snap_new_tgt_col + 1) if add_match_formula else ""
+        old_col_let = _col_letter_1based(snap_old_tgt_col + 1) if add_match_formula else ""
+
         for r_i, sr in enumerate(snap_rows):
-            snap_xlsx_rows.append((sr, 1 if r_i == 0 else 0))
-        snap_widths = [44.0 if (c_i % 3 in (0, 1, 2) and c_i < 6) else 28.0 for c_i in range(max_snap_cols)]
+            padded_r: List[Union[str, RichExcelText, ExcelFormula]] = list(sr) + [""] * max(0, base_snap_cols - len(sr))
+            if add_match_formula:
+                if r_i == 0:
+                    padded_r.append("对比结果")
+                else:
+                    excel_row_num = r_i + 1
+                    nv_s = str(padded_r[snap_new_tgt_col] or "")
+                    ov_s = str(padded_r[snap_old_tgt_col] or "")
+                    padded_r.append(ExcelFormula(
+                        formula=f'IF(EXACT({new_col_let}{excel_row_num},{old_col_let}{excel_row_num}),"Match","No")',
+                        cached="Match" if nv_s == ov_s else "No",
+                    ))
+            snap_xlsx_rows.append((padded_r, 1 if r_i == 0 else 0))
+
+        snap_widths = [44.0 if (c_i % 3 in (0, 1, 2) and c_i < 6) else 28.0 for c_i in range(base_snap_cols)]
+        if add_match_formula:
+            snap_widths.append(14.0)
         saved_snap_xlsx = _write_multi_sheet_xlsx(
             out_p / f"引文段落检查底表_最新快照_{eff_date}.xlsx",
             sheets=[("引文段落快照", snap_xlsx_rows, snap_widths)],
@@ -6667,6 +7302,8 @@ def run_book_update_pipeline(
         "mode": mode_name,
         "selected_baseline_label": selected_baseline_label,
         "template_used": str(eff_template_path) if eff_template_path is not None else "",
+        "optional_edits_used": str(eff_opt_edits_path) if eff_opt_edits_path is not None else "",
+        "optional_edits_replaced_count": optional_edits_replaced_count,
         "book_count": len(book_files),
         "total_quotes_scanned": total_quotes_scanned,
         "exact_unchanged_count": exact_unchanged_count,

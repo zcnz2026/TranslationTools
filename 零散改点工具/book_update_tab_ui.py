@@ -52,13 +52,13 @@ from corpus_tokens import ctok  # noqa: E402
 try:
     from book_updater import (
         inspect_baseline_table_groups,
-        is_bilingual_template_table,
+        is_optional_edits_table,
         run_book_update_pipeline,
         smart_detect_book_update_inputs,
     )
 except ImportError:
     inspect_baseline_table_groups = None  # type: ignore[assignment]
-    is_bilingual_template_table = None  # type: ignore[assignment]
+    is_optional_edits_table = None  # type: ignore[assignment]
     run_book_update_pipeline = None  # type: ignore[assignment]
     smart_detect_book_update_inputs = None  # type: ignore[assignment]
 
@@ -72,7 +72,7 @@ AUTO_BASELINE_LABEL = "自动识别 (推荐)"
 
 def _ensure_book_updater_loaded() -> bool:
     """Ensure `book_updater` symbols are imported into module globals."""
-    global inspect_baseline_table_groups, is_bilingual_template_table, run_book_update_pipeline, smart_detect_book_update_inputs
+    global inspect_baseline_table_groups, is_optional_edits_table, run_book_update_pipeline, smart_detect_book_update_inputs
     if (
         callable(inspect_baseline_table_groups)
         and callable(smart_detect_book_update_inputs)
@@ -82,7 +82,7 @@ def _ensure_book_updater_loaded() -> bool:
     try:
         mod = importlib.import_module("book_updater")
         inspect_baseline_table_groups = getattr(mod, "inspect_baseline_table_groups", None)
-        is_bilingual_template_table = getattr(mod, "is_bilingual_template_table", None)
+        is_optional_edits_table = getattr(mod, "is_optional_edits_table", None)
         smart_detect_book_update_inputs = getattr(mod, "smart_detect_book_update_inputs", None)
         run_book_update_pipeline = getattr(mod, "run_book_update_pipeline", None)
         return callable(run_book_update_pipeline)
@@ -213,7 +213,7 @@ class BookUpdateTabPanel:
         self.corpus_dir_var = tk.StringVar(value="")
         self.baseline_file_var = tk.StringVar(value="")
         self.baseline_group_var = tk.StringVar(value=AUTO_BASELINE_LABEL)
-        self.template_file_var = tk.StringVar(value="")
+        self.optional_edits_file_var = tk.StringVar(value="")
         self.output_dir_var = tk.StringVar(value="")
 
         # Options (non-path toggles persisted in settings)
@@ -242,7 +242,7 @@ class BookUpdateTabPanel:
         self.corpus_dir_var.trace_add("write", self._schedule_summary_refresh)
         self.baseline_file_var.trace_add("write", self._on_baseline_path_changed)
         self.baseline_group_var.trace_add("write", self._schedule_summary_refresh)
-        self.template_file_var.trace_add("write", self._schedule_summary_refresh)
+        self.optional_edits_file_var.trace_add("write", self._schedule_summary_refresh)
 
         app_dnd = getattr(app, "dnd", None)
         if app_dnd is not None or callable(getattr(_win_dnd_mod, "register_drop_target", None)):
@@ -473,24 +473,24 @@ class BookUpdateTabPanel:
             command=self._clear_baseline_file,
         ).pack(side=tk.LEFT)
 
-        # Row 3: 中英摘编模板（可选，如《中英摘编英文模板+批注改点.xlsx》）
-        self.lbl_template_file = ttk.Label(paths_grid, text="中英摘编模板（可选）：")
-        self.lbl_template_file.grid(row=3, column=0, sticky=tk.W, pady=2)
-        self.ent_template_file = ttk.Entry(paths_grid, textvariable=self.template_file_var)
-        self.ent_template_file.grid(row=3, column=1, sticky=tk.EW, pady=2, padx=(4, 6))
-        tpl_btns = ttk.Frame(paths_grid)
-        tpl_btns.grid(row=3, column=2, sticky=tk.W, pady=2)
+        # Row 3: 可选改点表（识别改前/改后列，在整本书范围搜索替换标题、摘自、经文与正文）
+        self.lbl_optional_edits_file = ttk.Label(paths_grid, text="可选改点表：")
+        self.lbl_optional_edits_file.grid(row=3, column=0, sticky=tk.W, pady=2)
+        self.ent_optional_edits_file = ttk.Entry(paths_grid, textvariable=self.optional_edits_file_var)
+        self.ent_optional_edits_file.grid(row=3, column=1, sticky=tk.EW, pady=2, padx=(4, 6))
+        opt_ed_btns = ttk.Frame(paths_grid)
+        opt_ed_btns.grid(row=3, column=2, sticky=tk.W, pady=2)
         ttk.Button(
-            tpl_btns,
-            text="选模板.xlsx",
+            opt_ed_btns,
+            text="选改点表(.xlsx/.csv)",
             style="Compact.TButton",
-            command=self._browse_template_file,
+            command=self._browse_optional_edits_file,
         ).pack(side=tk.LEFT, padx=(0, 4))
         ttk.Button(
-            tpl_btns,
+            opt_ed_btns,
             text="清空",
             style="Compact.TButton",
-            command=self._clear_template_file,
+            command=self._clear_optional_edits_file,
         ).pack(side=tk.LEFT)
 
         # Row 4: 输出保存目录
@@ -683,8 +683,8 @@ class BookUpdateTabPanel:
             (self.ent_corpus_dir, self._on_drop_corpus_dir),
             (self.lbl_baseline_file, self._on_drop_baseline_file),
             (self.ent_baseline_file, self._on_drop_baseline_file),
-            (self.lbl_template_file, self._on_drop_template_file),
-            (self.ent_template_file, self._on_drop_template_file),
+            (self.lbl_optional_edits_file, self._on_drop_optional_edits_file),
+            (self.ent_optional_edits_file, self._on_drop_optional_edits_file),
             (self.lbl_output_dir, self._on_drop_output_dir),
             (self.ent_output_dir, self._on_drop_output_dir),
         ]
@@ -743,7 +743,7 @@ class BookUpdateTabPanel:
         book_files = [str(x).strip() for x in (detected.get("book_files") or []) if str(x).strip()]
         corpus_dir = str(detected.get("corpus_dir") or "").strip()
         baseline_file = str(detected.get("baseline_file") or "").strip()
-        template_file = str(detected.get("template_file") or "").strip()
+        opt_edits_file = str(detected.get("optional_edits_file") or "").strip()
         lang_hint = str(detected.get("lang_hint") or "").strip()
 
         if book_dir and Path(book_dir).is_dir():
@@ -774,12 +774,12 @@ class BookUpdateTabPanel:
             if ref_parent is None:
                 ref_parent = bfp.parent
 
-        if template_file and Path(template_file).is_file():
-            tfp = Path(template_file).resolve()
-            self.template_file_var.set(str(tfp))
-            applied_parts.append(f"中英模板={tfp.name}")
+        if opt_edits_file and Path(opt_edits_file).is_file():
+            ofp = Path(opt_edits_file).resolve()
+            self.optional_edits_file_var.set(str(ofp))
+            applied_parts.append(f"可选改点表={ofp.name}")
             if ref_parent is None:
-                ref_parent = tfp.parent
+                ref_parent = ofp.parent
 
         if lang_hint:
             self._apply_lang_hint(lang_hint)
@@ -887,13 +887,14 @@ class BookUpdateTabPanel:
                 self._append_log(f"📥 已填入【旧版 Word 引文库目录】：{rp.name}")
                 return
             if rp.is_file() and rp.suffix.lower() in (".csv", ".xlsx"):
-                if callable(is_bilingual_template_table):
+                if callable(is_optional_edits_table):
                     try:
-                        if is_bilingual_template_table(rp):
-                            self.template_file_var.set(str(rp))
+                        has_grps = bool(callable(inspect_baseline_table_groups) and inspect_baseline_table_groups(rp))
+                        if not has_grps and is_optional_edits_table(rp):
+                            self.optional_edits_file_var.set(str(rp))
                             self._auto_default_output_dir(rp.parent)
                             self._refresh_summary_now()
-                            self._append_log(f"📥 检测到中英摘编模板，已自动填入【中英摘编模板】：{rp.name}")
+                            self._append_log(f"📥 检测到改前/改后列，已自动填入【可选改点表】：{rp.name}")
                             return
                     except Exception:
                         pass
@@ -906,19 +907,19 @@ class BookUpdateTabPanel:
                 return
         messagebox.showwarning("提示", "请拖入 .csv / .xlsx 格式的《旧版引文段落底表》，或包含旧版 .docx 的旧版总库文件夹。")
 
-    def _on_drop_template_file(self, paths: Sequence[Path]) -> None:
+    def _on_drop_optional_edits_file(self, paths: Sequence[Path]) -> None:
         if not paths:
             return
         self._consume_autoclear()
         for p in paths:
             rp = p.resolve()
             if rp.is_file() and rp.suffix.lower() in (".xlsx", ".csv"):
-                self.template_file_var.set(str(rp))
+                self.optional_edits_file_var.set(str(rp))
                 self._auto_default_output_dir(rp.parent)
                 self._refresh_summary_now()
-                self._append_log(f"📥 已填入【中英摘编模板】：{rp.name}")
+                self._append_log(f"📥 已填入【可选改点表】：{rp.name}")
                 return
-        messagebox.showwarning("提示", "请拖入 .xlsx 或 .csv 格式的中英摘编模板。")
+        messagebox.showwarning("提示", "请拖入包含「改前」「改后」列的 .xlsx 或 .csv 改点表文件。")
 
     def _on_drop_output_dir(self, paths: Sequence[Path]) -> None:
         if not paths:
@@ -993,13 +994,14 @@ class BookUpdateTabPanel:
             self._consume_autoclear()
             fp = Path(f).resolve()
             _ensure_book_updater_loaded()
-            if callable(is_bilingual_template_table):
+            if callable(is_optional_edits_table):
                 try:
-                    if is_bilingual_template_table(fp):
-                        self.template_file_var.set(str(fp))
+                    has_grps = bool(callable(inspect_baseline_table_groups) and inspect_baseline_table_groups(fp))
+                    if not has_grps and is_optional_edits_table(fp):
+                        self.optional_edits_file_var.set(str(fp))
                         self._auto_default_output_dir(fp.parent)
                         self._refresh_summary_now()
-                        self._append_log(f"📊 检测到中英摘编模板，已自动载入至【中英摘编模板】：{fp.name}")
+                        self._append_log(f"📝 检测到改前/改后列，已自动载入至【可选改点表】：{fp.name}")
                         return
                 except Exception:
                     pass
@@ -1022,24 +1024,24 @@ class BookUpdateTabPanel:
             self._refresh_summary_now()
             self._append_log(f"📂 已载入【旧版 Word 引文库目录】：{dp}")
 
-    def _browse_template_file(self) -> None:
+    def _browse_optional_edits_file(self) -> None:
         f = filedialog.askopenfilename(
-            title="选择中英摘编模板 (.xlsx / .csv)",
+            title="选择可选改点表 (.xlsx / .csv，自动识别「改前」「改后」列进行全书替换)",
             filetypes=[("Excel / CSV 表格", "*.xlsx *.csv"), ("Excel 表格", "*.xlsx"), ("CSV 表格", "*.csv")],
         )
         if f:
             self._consume_autoclear()
             fp = Path(f).resolve()
-            self.template_file_var.set(str(fp))
+            self.optional_edits_file_var.set(str(fp))
             self._auto_default_output_dir(fp.parent)
             self._refresh_summary_now()
-            self._append_log(f"📐 已载入【中英摘编模板】：{fp.name}")
+            self._append_log(f"📝 已载入【可选改点表】：{fp.name}")
 
-    def _clear_template_file(self) -> None:
+    def _clear_optional_edits_file(self) -> None:
         self._consume_autoclear()
-        self.template_file_var.set("")
+        self.optional_edits_file_var.set("")
         self._refresh_summary_now()
-        self._append_log("ℹ️ 已清空中英摘编模板。")
+        self._append_log("ℹ️ 已清空可选改点表。")
 
     def _clear_baseline_file(self) -> None:
         self._consume_autoclear()
@@ -1221,9 +1223,9 @@ class BookUpdateTabPanel:
         _, docx_files, book_src = self._parse_book_inputs_and_files(self.book_input_var.get())
         corpus_raw = self.corpus_dir_var.get().strip()
         base_raw = self.baseline_file_var.get().strip()
-        tpl_raw = self.template_file_var.get().strip()
+        opt_raw = self.optional_edits_file_var.get().strip()
 
-        if not docx_files and not corpus_raw and not base_raw and not tpl_raw:
+        if not docx_files and not corpus_raw and not base_raw and not opt_raw:
             self.summary_var.set(
                 "当前尚未选入单语书与总库  ｜  支持拖入「书籍更新」上级总目录一键自动识别全部路径"
             )
@@ -1267,8 +1269,8 @@ class BookUpdateTabPanel:
         else:
             mode_part = "无旧版底表·总库直连检索模式"
 
-        if tpl_raw and Path(tpl_raw).is_file():
-            mode_part += f" + 中英模板定位 ({Path(tpl_raw).name})"
+        if opt_raw and Path(opt_raw).is_file():
+            mode_part += f" + 可选改点表 ({Path(opt_raw).name})"
 
         self.summary_var.set(f"{book_part}  ｜  {corpus_part}  ｜  {mode_part}")
 
@@ -1284,7 +1286,7 @@ class BookUpdateTabPanel:
         self.corpus_dir_var.set("")
         self.baseline_file_var.set("")
         self.baseline_group_var.set(AUTO_BASELINE_LABEL)
-        self.template_file_var.set("")
+        self.optional_edits_file_var.set("")
         self.output_dir_var.set("")
         self.lang_var.set(AUTO_COMBO_LABEL)
         self.date_var.set(datetime.now().strftime("%Y%m%d"))
@@ -1396,7 +1398,7 @@ class BookUpdateTabPanel:
         book_inputs, docx_files, _ = self._parse_book_inputs_and_files(self.book_input_var.get())
         corpus_raw = self.corpus_dir_var.get().strip()
         base_raw = self.baseline_file_var.get().strip()
-        tpl_raw = self.template_file_var.get().strip()
+        opt_raw = self.optional_edits_file_var.get().strip()
         out_raw = self.output_dir_var.get().strip()
 
         if not book_inputs or not docx_files:
@@ -1414,10 +1416,10 @@ class BookUpdateTabPanel:
                 "所填写的【旧版引文底表/旧库】不存在！请重新选择有效的 .csv / .xlsx 文件或旧版 Word 库文件夹，或点击「清空」。",
             )
             return
-        if tpl_raw and not Path(tpl_raw).is_file():
+        if opt_raw and not Path(opt_raw).is_file():
             messagebox.showwarning(
                 "提示",
-                "所填写的【中英摘编模板】文件不存在！请重新选择有效的 .xlsx / .csv 模板文件，或点击「清空」。",
+                "所填写的【可选改点表】文件不存在！请重新选择有效的 .xlsx / .csv 改点表文件，或点击「清空」。",
             )
             return
 
@@ -1444,7 +1446,7 @@ class BookUpdateTabPanel:
                 return
 
         baseline_p: Optional[Path] = Path(base_raw).resolve() if base_raw else None
-        template_p: Optional[Path] = Path(tpl_raw).resolve() if tpl_raw else None
+        opt_edits_p: Optional[Path] = Path(opt_raw).resolve() if opt_raw else None
         baseline_label = self._resolve_baseline_group_arg() if baseline_p is not None else "auto"
         date_s = self.date_var.get().strip() or datetime.now().strftime("%Y%m%d")
         export_hl = bool(self.export_highlight_var.get())
@@ -1464,8 +1466,8 @@ class BookUpdateTabPanel:
             if baseline_p is not None
             else "无旧版底表·总库直连检索模式（自动导出最新快照底表与复查表）"
         )
-        if template_p is not None:
-            mode_banner += f" + 中英模板参考（{template_p.name}）"
+        if opt_edits_p is not None:
+            mode_banner += f" + 可选改点表全文替换（{opt_edits_p.name}）"
         self._append_log("=" * 70)
         self._append_log(f"🚀 启动【书籍改点更新】 ｜ 单语书 {len(docx_files)} 篇 ｜ {mode_banner}")
         if use_ai and pool is not None:
@@ -1483,7 +1485,7 @@ class BookUpdateTabPanel:
                     output_dir=out_p,
                     baseline_table_path=baseline_p,
                     baseline_group_label=baseline_label,
-                    template_xlsx_path=template_p,
+                    optional_edits_table_path=opt_edits_p,
                     date_suffix=date_s,
                     export_highlight_copy=export_hl,
                     export_baseline_snapshot=export_snap,
@@ -1518,6 +1520,8 @@ class BookUpdateTabPanel:
         outside_skip = int(res.get("outside_excerpt_skipped_count") or 0)
         upd_quotes = int(res.get("updated_quotes_count") or 0)
         upd_sents = int(res.get("updated_sentences_count") or 0)
+        opt_rep_cnt = int(res.get("optional_edits_replaced_count") or 0)
+        opt_used_str = str(res.get("optional_edits_used") or "").strip()
         preserved_edits = int(res.get("preserved_book_edits_count") or 0)
         manual_rev = int(res.get("manual_review_count") or 0)
         injected_cmts = int(res.get("injected_comments_count") or 0)
@@ -1569,8 +1573,9 @@ class BookUpdateTabPanel:
             f"────────────────────────────────────\n"
             f"• 新旧总库一致直接跳过：{unchanged_cnt} 处（100% 保护原书一切微调）\n"
             f"• 总库他句有改但本处未摘取跳过：{outside_skip} 处（涉及总库改动段 {changed_paras} 段）\n"
-            f"• 锁定段落原句精准替换：{upd_quotes} 处（共替换 {upd_sents} 句）\n"
-            f"────────────────────────────────────\n"
+            f"• 锁定段落原句精准替换：{upd_quotes} 处（共替换 {upd_sents} 条）\n"
+            + (f"• 可选改点表全文搜索替换：{opt_rep_cnt} 处\n" if opt_used_str else "")
+            + f"────────────────────────────────────\n"
             f"🔎 更新后全书引文回搜最新总库核对：\n"
             f"• 完全匹配 (Match)：{v_exact} 处\n"
             f"• 仅首字母大小写 / 闭合引号微调：{v_case} 处（无需修改）\n"

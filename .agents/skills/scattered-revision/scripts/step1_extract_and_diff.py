@@ -14,6 +14,7 @@ from docx_xml_utils import (
     cn_sentence_unit_stats,
     count_msword_cn_units,
     count_msword_en_words,
+    bridge_single_unedited_sentence_in_cyan,
     diff_cn_tokens,
     diff_tokens,
     encode_inline_style_spans,
@@ -1811,6 +1812,7 @@ def main():
                             "cyan" if (si.get("has_edit") or si.get("force_rv_missing_target")) else "none"
                             for si in sent_items
                         ]
+                    prom_acts = bridge_single_unedited_sentence_in_cyan(sent_items, prom_acts, is_cn=True)
                     for si, pa in zip(sent_items, prom_acts):
                         si["suggested_action"] = pa
 
@@ -1920,6 +1922,7 @@ def main():
                                     else "none"
                                     for si in sent_items
                                 ]
+                            prom_acts = bridge_single_unedited_sentence_in_cyan(sent_items, prom_acts, is_cn=False)
                             for si, pa in zip(sent_items, prom_acts):
                                 si["suggested_action"] = "none" if si.get("is_fused_unshaded") else pa
 

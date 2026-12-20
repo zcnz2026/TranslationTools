@@ -1074,12 +1074,27 @@ def _is_duplicate_header_row_in_subsequent_part(cand_tr: ET.Element, part1_heade
 
 
 def strip_staggered_grid_props_from_table(tbl: ET.Element) -> int:
-    """Strip <w:gridSpan>, <w:gridBefore>, <w:gridAfter>, <w:wBefore>, <w:wAfter>, <w:vMerge>, <w:hMerge>
-    and row-level <w:tblPrEx> on 3-cell rows so merged/normalized tables never exhibit staircase borders.
+    """Normalize staggered-border 3-column tables (including 4+ cell rows where Word inserted empty
+    margin/spacer `<w:tc>` cells due to misaligned left/right borders), and strip `<w:gridSpan>`,
+    `<w:gridBefore>`, `<w:gridAfter>`, `<w:wBefore>`, `<w:wAfter>`, `<w:vMerge>`, `<w:hMerge>`, and `<w:tblPrEx>`
+    so merged/normalized tables never exhibit staircase borders or column shifts.
     """
     BAD_TCPR_TAGS = {"gridSpan", "gridBefore", "gridAfter", "wBefore", "wAfter", "vMerge", "hMerge"}
     BAD_TRPR_TAGS = {"gridBefore", "gridAfter", "wBefore", "wAfter"}
     removed = 0
+
+    def _tc_is_empty(tc_el: ET.Element) -> bool:
+        ps = tc_el.findall(f"{W}p")
+        return (not ps) or all(_is_effectively_empty_paragraph(p) for p in ps)
+
+    def _move_tc_markers(src_tc: ET.Element, dst_tc: ET.Element, at_start: bool) -> None:
+        dst_ps = dst_tc.findall(f"{W}p")
+        if not dst_ps:
+            dst_p = ET.SubElement(dst_tc, f"{W}p")
+        else:
+            dst_p = dst_ps[0] if at_start else dst_ps[-1]
+        for sp in src_tc.findall(f"{W}p"):
+            _relocate_markers_before_removing_empty_p(sp, dst_p, at_start=at_start)
 
     for tr in tbl.findall(f"{W}tr"):
         for tbl_pr_ex in list(tr.findall(f"{W}tblPrEx")):
@@ -1093,6 +1108,35 @@ def strip_staggered_grid_props_from_table(tbl: ET.Element) -> int:
                     removed += 1
 
         tcs = tr.findall(f"{W}tc")
+        if len(tcs) > 3:
+            if _is_all_empty_row(tr):
+                for extra_tc in tcs[3:]:
+                    _move_tc_markers(extra_tc, tcs[2], at_start=False)
+                    tr.remove(extra_tc)
+                    removed += 1
+                tcs = tr.findall(f"{W}tc")
+            else:
+                # Prune empty border-stagger spacer `<w:tc>` cells (left, right, or interior) down to 3 logical columns
+                while len(tcs) > 3:
+                    non_empty_cnt = sum(1 for c in tcs if not _tc_is_empty(c))
+                    if _tc_is_empty(tcs[0]) and non_empty_cnt >= 1:
+                        _move_tc_markers(tcs[0], tcs[1], at_start=True)
+                        tr.remove(tcs[0])
+                        removed += 1
+                    elif _tc_is_empty(tcs[-1]) and non_empty_cnt >= 1:
+                        _move_tc_markers(tcs[-1], tcs[-2], at_start=False)
+                        tr.remove(tcs[-1])
+                        removed += 1
+                    else:
+                        empty_mid = next((idx for idx in range(1, len(tcs) - 1) if _tc_is_empty(tcs[idx])), None)
+                        if empty_mid is not None and non_empty_cnt <= 3:
+                            _move_tc_markers(tcs[empty_mid], tcs[empty_mid - 1], at_start=False)
+                            tr.remove(tcs[empty_mid])
+                            removed += 1
+                        else:
+                            break
+                    tcs = tr.findall(f"{W}tc")
+
         if len(tcs) == 3:
             for tc in tcs:
                 tcPr = tc.find(f"{W}tcPr")
@@ -1101,6 +1145,19 @@ def strip_staggered_grid_props_from_table(tbl: ET.Element) -> int:
                         if _local_tag(ch) in BAD_TCPR_TAGS:
                             tcPr.remove(ch)
                             removed += 1
+
+    # Ensure <w:tblGrid> matches 3 columns when all non-empty rows are 3-column rows
+    all_trs = tbl.findall(f"{W}tr")
+    if all_trs and all(len(r.findall(f"{W}tc")) == 3 for r in all_trs):
+        tbl_grid = tbl.find(f"{W}tblGrid")
+        if tbl_grid is not None:
+            gcols = tbl_grid.findall(f"{W}gridCol")
+            if len(gcols) != 3:
+                for gc in list(gcols):
+                    tbl_grid.remove(gc)
+                for _ in range(3):
+                    ET.SubElement(tbl_grid, f"{W}gridCol", {f"{W}w": "4850"})
+                removed += 1
     return removed
 
 
@@ -1595,10 +1652,64 @@ def normalize_nonbreaking_spaces_in_root(root: Optional[ET.Element], lang_code: 
     return replaced_cnt
 
 
-def clean_table_trailing_spaces_and_empty_paragraphs(tbl: Optional[ET.Element]) -> Tuple[int, int]:
-    """In every non-empty table cell: strip trailing spaces on each paragraph, and thoroughly remove all
-    leading, trailing, and internal empty <w:p>s (including '\\u00a0', '\\u3000', '\\u200b', '\\ufeff' blank
-    paragraphs), while keeping intentional whole-row blank separator rows (['', '', '']) with 1 clean <w:p> per cell.
+def collapse_consecutive_spaces_in_paragraph(p: ET.Element, preserve_double_spaces: bool = False) -> int:
+    """Collapse internal consecutive ASCII spaces (`' '`) across all `<w:t>` nodes of `<w:p>`
+    (e.g. Khmer `     ` -> `' '`; when `preserve_double_spaces=True` for Thai, `3+` -> `'  '`),
+    and strip leading ASCII spaces before the first visible character of each line,
+    without touching full-width CJK `\\u3000` or run formatting/comment markers.
+    """
+    removed = 0
+    at_line_start = True
+    space_streak = 0
+    max_keep = 2 if preserve_double_spaces else 1
+
+    for r in p.findall(f"{W}r"):
+        if _is_zero_width_marker_run(r):
+            continue
+        for ch_el in list(r):
+            lt = _local_tag(ch_el)
+            if lt in ("br", "cr"):
+                at_line_start = True
+                space_streak = 0
+            elif lt == "tab":
+                at_line_start = False
+                space_streak = 0
+            elif lt == "t" and ch_el.text:
+                src = ch_el.text
+                buf: List[str] = []
+                for c in src:
+                    if c == " ":
+                        if at_line_start:
+                            removed += 1
+                            continue
+                        space_streak += 1
+                        if space_streak <= max_keep:
+                            buf.append(c)
+                        else:
+                            removed += 1
+                    elif c in "\r\n":
+                        buf.append(c)
+                        at_line_start = True
+                        space_streak = 0
+                    else:
+                        buf.append(c)
+                        at_line_start = False
+                        space_streak = 0
+                new_t = "".join(buf)
+                if new_t != src:
+                    ch_el.text = new_t
+                    if new_t and (new_t.startswith(" ") or new_t.endswith(" ") or "  " in new_t):
+                        ch_el.attrib[XML_SPACE] = "preserve"
+    return removed
+
+
+def clean_table_trailing_spaces_and_empty_paragraphs(
+    tbl: Optional[ET.Element],
+    preserve_double_spaces: bool = False,
+) -> Tuple[int, int]:
+    """In every non-empty table cell: strip trailing spaces and collapse consecutive ASCII spaces on each paragraph,
+    and thoroughly remove all leading, trailing, and internal empty <w:p>s (including '\\u00a0', '\\u3000', '\\u200b', '\\ufeff'
+    blank paragraphs), while keeping intentional whole-row blank separator rows (['', '', '']) with 1 clean <w:p> per cell.
     """
     if tbl is None:
         return 0, 0
@@ -1622,13 +1733,17 @@ def clean_table_trailing_spaces_and_empty_paragraphs(tbl: Optional[ET.Element]) 
                 _clear_empty_paragraph_runs(keep_p)
             continue
 
-        for tc in tcs:
+        for ci, tc in enumerate(tcs):
             ps = tc.findall(f"{W}p")
             if not ps:
                 ET.SubElement(tc, f"{W}p")
                 continue
+            keep_dbl_col = bool(preserve_double_spaces and ci == 2)
             for p in ps:
-                if strip_trailing_spaces_in_paragraph(p) > 0:
+                c_tr = strip_trailing_spaces_in_paragraph(p)
+                c_in = collapse_consecutive_spaces_in_paragraph(p, preserve_double_spaces=keep_dbl_col)
+                c_tr2 = strip_trailing_spaces_in_paragraph(p) if c_in > 0 else 0
+                if (c_tr + c_in + c_tr2) > 0:
                     stripped_p_cnt += 1
 
             non_empty_idxs = [idx for idx, p in enumerate(ps) if not _is_effectively_empty_paragraph(p)]
@@ -1729,6 +1844,9 @@ def _unwrap_inline_wrappers_in_p(p: ET.Element):
 def _normalize_single_t_per_run(p: ET.Element):
     _unwrap_inline_wrappers_in_p(p)
     for r in list(p.findall(f"{W}r")):
+        # Strip transient Word pagination cache `<w:lastRenderedPageBreak/>` so it never blocks run splitting!
+        for lrpb in list(r.findall(f"{W}lastRenderedPageBreak")):
+            r.remove(lrpb)
         non_rpr = [c for c in r if _local_tag(c) != "rPr"]
         if len(non_rpr) > 1 and all(_local_tag(c) == "t" for c in non_rpr):
             combined = "".join(c.text or "" for c in non_rpr)
@@ -1738,6 +1856,42 @@ def _normalize_single_t_per_run(p: ET.Element):
             first_t.text = combined
             if combined.startswith(" ") or combined.endswith(" "):
                 first_t.attrib[XML_SPACE] = "preserve"
+        elif len(non_rpr) > 1 and any(_local_tag(c) == "t" for c in non_rpr):
+            # Split mixed `<w:br/>` / `<w:tab/>` + `<w:t>` runs into atomic sibling `<w:r>` runs
+            idx_in_p = list(p).index(r)
+            rpr = r.find(f"{W}rPr")
+            p.remove(r)
+            ins_off = 0
+            t_buf: List[str] = []
+
+            def _flush_t_buf() -> None:
+                nonlocal ins_off, t_buf
+                if not t_buf:
+                    return
+                comb = "".join(t_buf)
+                t_buf = []
+                nr = ET.Element(f"{W}r")
+                if rpr is not None:
+                    nr.append(copy.deepcopy(rpr))
+                nt = ET.SubElement(nr, f"{W}t")
+                if comb.startswith(" ") or comb.endswith(" ") or "  " in comb:
+                    nt.attrib[XML_SPACE] = "preserve"
+                nt.text = comb
+                p.insert(idx_in_p + ins_off, nr)
+                ins_off += 1
+
+            for sub_c in non_rpr:
+                if _local_tag(sub_c) == "t":
+                    t_buf.append(sub_c.text or "")
+                else:
+                    _flush_t_buf()
+                    nr_o = ET.Element(f"{W}r")
+                    if rpr is not None:
+                        nr_o.append(copy.deepcopy(rpr))
+                    nr_o.append(copy.deepcopy(sub_c))
+                    p.insert(idx_in_p + ins_off, nr_o)
+                    ins_off += 1
+            _flush_t_buf()
 
 
 def split_paragraph_runs_at_offsets(p: ET.Element, cut_offsets: Set[int]) -> List[Tuple[int, int, ET.Element]]:
@@ -2030,8 +2184,16 @@ def _is_valid_citation_inner(inner_text: str) -> bool:
     s = inner_text.strip()
     if len(s) < 2 or len(s) > 220:
         return False
-    # A multi-quote block containing speech + nested source brackets `(Speaker says: “...” (Vol. ...))` is NEVER a single citation!
-    if any(ch in s for ch in ("(", ")", "（", "）")) and sum(1 for ch in s if ch in ALL_OUTER_QUOTE_CHARS) >= 2:
+    # A multi-quote block containing speech + nested source brackets `(Speaker says: “...” (Vol. ...))` is NEVER a single citation,
+    # EXCEPT short parenthesized volume/section numbers like Burmese `အတွဲ (၃)` / `(3)` / `(I)` inside a genuine book citation!
+    s_no_short_num_parens = re.sub(
+        rf"[（(]\s*(?:[{_MULTI_DIGIT_CLASS}IVXLCDM一二三四五六七八九十]{{1,5}})\s*[)）]",
+        "",
+        s,
+    )
+    if any(ch in s_no_short_num_parens for ch in ("(", ")", "（", "）")) and sum(
+        1 for ch in s if ch in ALL_OUTER_QUOTE_CHARS
+    ) >= 2:
         return False
     if _SHORT_RESPONSE_EXCLUSION_RE.match(s):
         return False
@@ -2454,9 +2616,15 @@ def _is_followed_by_post_quote_citation(text: str, after_idx: int) -> bool:
     return False
 
 
-def find_top_level_quotes(text: str, start: int = 0) -> List[Tuple[int, int, int, int]]:
+def find_top_level_quotes(
+    text: str,
+    start: int = 0,
+    exclude_citation_quotes: bool = True,
+) -> List[Tuple[int, int, int, int]]:
     """Find top-level quotation spans in `text[start:]` -> `[(open_idx, inner_start, inner_end, close_end), ...]`.
     Supports “...”, «...», „...“ / „...”, 「...」, and nested straight "..." (including Arabic merged end-quotes before citations).
+    When `exclude_citation_quotes=True` (default), excludes book/article title quotes nested strictly inside post-quote
+    source citation brackets like Greek `(«Ο Λόγος», τόμ. 1: «Η εμφάνιση...»)` or Burmese `(နှုတ်ကပတ်တော်၊ အတွဲ (၃)၊ “...”)`.
     """
     QUOTE_OPEN_TO_CLOSERS = {
         "“": ("”",),
@@ -2529,6 +2697,14 @@ def find_top_level_quotes(text: str, start: int = 0) -> List[Tuple[int, int, int
                         i = fb_close + 1
                         continue
         i += 1
+
+    if exclude_citation_quotes and spans:
+        cit_spans = find_post_quote_citation_spans(text)
+        if cit_spans:
+            spans = [
+                q for q in spans
+                if not any(cs < q[0] and q[3] <= ce for cs, ce in cit_spans)
+            ]
     return spans
 
 
@@ -2580,30 +2756,39 @@ def _detect_leading_styled_prefix(
     if i_end >= n_en:
         return None  # Whole paragraph styled -> handled by whole-paragraph branch
 
-    # Verify plain text immediately follows the prefix in Col 2
+    # Verify a distinct style (plain or differently styled body, e.g. `<BL>Question 1:</BL> <BD>When we...</BD>`) follows the prefix in Col 2
     probe = i_end
     while probe < n_en and en_txt[probe].isspace():
         probe += 1
-    if probe >= n_en or (en_colors[probe], en_bolds[probe]) != ("none", False):
+    if probe >= n_en or (en_colors[probe], en_bolds[probe]) == (c0, b0):
         return None
 
     pfx_str = en_txt[i0:i_end].strip()
     if not pfx_str or len(pfx_str) > 48:
         return None
 
-    # Pattern A: Colon prefix ('Question 10:', 'Q10:', 'Answer:', 'Item 1:', etc.)
-    if pfx_str.endswith((":", "：")) or re.match(r"^(?:Question|Q|Answer|A|Problem|Item)\s*\d+\s*[.:：]?$", pfx_str, re.I):
+    # Pattern A: Colon prefix ('Question 10:', 'Q10:', 'Answer:', 'Item 1:', etc. — including Burmese hyphen-colon `အဖြေ- ` / `မေးခွန်း ၁၁- `)
+    if pfx_str.endswith((":", "：")) or re.match(r"^(?:Question|Q|Answer|A|Problem|Item)\s*\d*\s*[.:：\-–—]?$", pfx_str, re.I):
         m_fl_colon = re.match(r"^(\s*[^:：\n]{1,60}[:：])", fl_txt)
         if m_fl_colon:
             return i_end, m_fl_colon.end(1), c0, b0
-        m_fl_num_dot = re.match(r"^(\s*[^\d\n]{0,35}\d+\s*[.．])", fl_txt)
+        m_fl_dash = re.match(
+            r"^(\s*[^\n:：\-–—]{1,36}(?:[-–—](?=\s)|(?<=[\u1000-\u109f\u1780-\u17ff])[-–—]))",
+            fl_txt,
+        )
+        if m_fl_dash:
+            return i_end, m_fl_dash.end(1), c0, b0
+        m_fl_num_dot = re.match(rf"^(\s*[^\d\n]{{0,35}}[{_MULTI_DIGIT_CLASS}]+\s*[.．])", fl_txt)
         if m_fl_num_dot:
             return i_end, m_fl_num_dot.end(1), c0, b0
         return None
 
     # Pattern B: Bare numbered / Roman / parenthesized subheading marker ('1.', 'I.', '(1)', '（一）')
     if re.match(r"^(?:[IVXLCDM]+\.|[0-9]+[.)]|[（(][0-9一二三四五六七八九十]+[)）])$", pfx_str):
-        m_fl_mk = re.match(r"^(\s*(?:[IVXLCDM]+[．.]|[0-9]+[．.)]|[（(][^()（）\n]{1,8}[)）]))", fl_txt)
+        m_fl_mk = re.match(
+            rf"^(\s*(?:[IVXLCDM]+[．.]|[{_MULTI_DIGIT_CLASS}]+[．.)]|[（(][^()（）\n]{{1,8}}[)）]))",
+            fl_txt,
+        )
         if m_fl_mk:
             return i_end, m_fl_mk.end(1), c0, b0
 
@@ -2674,8 +2859,8 @@ def _apply_fl_pre_quote_introducer(
     while body_end > 0 and gap_sub[body_end - 1] in ":：—–-,， ":
         body_end -= 1
 
-    # Prefer last sentence/clause boundary before the introducer (e.g. `,` in `अनुग्रह के युग में, प्रभु यीशु ने कहा था :`)
-    boundary_chars = "।.?!;।？！；。，,\n"
+    # Prefer last sentence/clause boundary before the introducer (e.g. `,` / Greek `;`/`;`/`·` / Myanmar `။`/`၊` / Khmer `។`)
+    boundary_chars = "।.?!;;··।？！；。，,)）။၊។៕\n"
     last_brk = -1
     for idx in range(body_end - 1, -1, -1):
         if gap_sub[idx] in boundary_chars:
@@ -2707,7 +2892,7 @@ def _apply_fl_pre_quote_introducer(
 
 
 def _is_word_char(ch: str) -> bool:
-    return ch.isalnum() or unicodedata.category(ch).startswith("L")
+    return bool(ch) and (ch.isalnum() or unicodedata.category(ch)[0] in ("L", "M", "N"))
 
 
 def _find_all_post_quote_citations_inclusive(
@@ -4504,6 +4689,29 @@ def sync_table_col3_blue_and_bold(
                 tier1_synced += 1
                 continue
 
+            # If Col 2 remainder after a leading prefix (e.g. `<BL>Question 1:</BL> <BD>Entire question...</BD>`)
+            # has 100% uniform style across all words, apply that uniform style deterministically to Col 3 remainder!
+            rem_word_styles = {(en_cols[i], en_bds[i]) for i in active_en_idxs}
+            if en_rem_start > 0 and fl_rem_start > 0 and len(rem_word_styles) == 1:
+                r_col, r_bd = next(iter(rem_word_styles))
+                r_bs, r_be = fl_rem_start, n_fl
+                while r_bs < r_be and fl_txt[r_bs].isspace():
+                    r_bs += 1
+                while r_be > r_bs and fl_txt[r_be - 1].isspace():
+                    r_be -= 1
+                fl_cits_rem = find_post_quote_citation_spans(fl_txt) if r_bd else []
+                for k in range(fl_rem_start, n_fl):
+                    if r_col == "none" and not sync_red and preserve_fl_red[k]:
+                        work_cols[k] = "red"
+                    else:
+                        work_cols[k] = r_col
+                    is_outer_q = fl_txt[k] in ALL_OUTER_QUOTE_CHARS
+                    is_in_cit = any(cs <= k < ce for cs, ce in fl_cits_rem)
+                    work_bds[k] = bool(r_bd and (r_bs <= k < r_be) and not is_outer_q and not is_in_cit)
+                _write_char_styles_to_paragraph(p_fl, work_cols, work_bds)
+                tier1_synced += 1
+                continue
+
             # 3. Strict Decoupling Guards on Col 3 remainder
             if not en_rem_has_bold:
                 for k in range(fl_rem_start, n_fl):
@@ -5483,11 +5691,17 @@ _ALL_QUOTE_GLYPHS_RE = re.compile(r'[„“”«»"‟‹›‚‘’\']')
 _NORM_WS_RE = re.compile(r"[\s\u00a0\u3000]+")
 
 
+def _norm_myanmar_visual_order(s: str) -> str:
+    t = unicodedata.normalize("NFC", s)
+    return t.replace("\u103a\u1037", "\u1037\u103a")
+
+
 def _norm_quote_neutral_str(s: str) -> str:
-    """Normalize quote glyphs, dashes, and whitespace while keeping every word and internal punctuation intact."""
+    """Normalize Unicode NFC/Myanmar diacritics, quote glyphs, dashes, and whitespace while keeping every word intact."""
     if not s:
         return ""
-    t = s.replace("–", "-").replace("—", "-").replace("−", "-")
+    t = _norm_myanmar_visual_order(s)
+    t = t.replace("–", "-").replace("—", "-").replace("−", "-")
     t = re.sub(r'[„“”«»"‟]', '"', t)
     t = re.sub(r"[‚‘’]", "'", t)
     t = _NORM_WS_RE.sub(" ", t).strip()
@@ -5498,7 +5712,7 @@ def _norm_inner_quote_cmp(s: str) -> str:
     """Normalize inner quote text (stripping outer quotes and outer sentence-final period/whitespace) for exact word matching."""
     t = _norm_quote_neutral_str(s)
     t = t.strip(' "\'').strip()
-    t = t.rstrip(".。").strip()
+    t = t.rstrip(".。။។").strip()
     return t
 
 
@@ -5693,16 +5907,23 @@ def _check_fl_span_matches_expected_color(
 
 
 def _find_quote_neutral_span(haystack: str, needle: str, start_pos: int = 0) -> Optional[Tuple[int, int]]:
-    """Find `needle` inside `haystack` normalizing quote styles (`„“` / `“”` / `«»` / `""`) and dashes, but requiring exact words!"""
-    if not needle or not needle.strip():
+    """Find `needle` inside `haystack` normalizing quote styles (`„“` / `“”` / `«»` / `""`), NFC/Myanmar order, and dashes, requiring exact words!"""
+    if not needle or not needle.strip() or not haystack:
         return None
-    n_clean = _norm_quote_neutral_str(needle).rstrip(".。").strip()
+    n_clean = _norm_quote_neutral_str(needle).rstrip(".。။។").strip()
     if not n_clean:
         return None
 
-    # Build regex from `n_clean` where quote chars match any quote glyph, dashes match any dash, spaces match \s+
+    # Build regex from `n_clean` where quote chars match any quote glyph, dashes match any dash, spaces match \s+,
+    # and Myanmar `\u1037\u103a` matches either `\u1037\u103a` or `\u103a\u1037` directly on original `haystack` indices!
     pat_parts: List[str] = []
-    for ch in n_clean:
+    idx_n = 0
+    while idx_n < len(n_clean):
+        if n_clean[idx_n : idx_n + 2] == "\u1037\u103a":
+            pat_parts.append(r"(?:\u1037\u103a|\u103a\u1037)")
+            idx_n += 2
+            continue
+        ch = n_clean[idx_n]
         if ch == '"':
             pat_parts.append(r'[„“”«»"‟]')
         elif ch == "'":
@@ -5710,9 +5931,10 @@ def _find_quote_neutral_span(haystack: str, needle: str, start_pos: int = 0) -> 
         elif ch == "-":
             pat_parts.append(r"[-–—−]")
         elif ch == " ":
-            pat_parts.append(r"[\s\u00a0\u3000]+")
+            pat_parts.append(r"[\s\u00a0\u200b\u3000]+")
         else:
             pat_parts.append(re.escape(ch))
+        idx_n += 1
     rx = re.compile("".join(pat_parts))
     m = rx.search(haystack, max(0, start_pos))
     if m is not None:
@@ -6332,6 +6554,8 @@ def inspect_fellowship_docx_quick(docx_path: Path) -> Dict:
         root = _parse_safe_xml_bytes(_read_zip_member_bounded(zf, "word/document.xml"))
     body = root.find(f"{W}body")
     tbls = body.findall(f"{W}tbl") if body is not None else []
+    for t_q in tbls:
+        strip_staggered_grid_props_from_table(t_q)
     row_cnt = sum(len(t.findall(f"{W}tr")) for t in tbls)
 
     raw_title = ""
@@ -6685,6 +6909,9 @@ def run_fellowship_pipeline(
         rev_n, _ = accept_revisions_and_strip_comments(doc_root, strip_comments=False)
         # 2.5 Replace 100% of non-breaking spaces (`\u00A0`, `\u202F`, `\u2007`) with normal ASCII spaces (`' '`)
         nbsp_n = normalize_nonbreaking_spaces_in_root(doc_root)
+        # 2.6 Normalize any staggered-border 4+ cell rows in every `<w:tbl>` to clean 3-column rows BEFORE header/merge/style steps!
+        for _tbl_pre in doc_root.findall(f".//{W}tbl"):
+            strip_staggered_grid_props_from_table(_tbl_pre)
         # 3. Single-doc multi-part detection & internal table merge (Feedback #3)
         was_internally_merged, merged_extra_tbls = merge_internal_part_tables_in_body(
             doc_root, output_mode=output_mode
@@ -6701,8 +6928,29 @@ def run_fellowship_pipeline(
         body = doc_root.find(f"{W}body")
         tbl = body.find(f"{W}tbl")
 
-        # 6. Strip trailing spaces & trailing empty paragraphs at bottom of non-empty cells (Feedback #6)
-        clean_table_trailing_spaces_and_empty_paragraphs(tbl)
+        # Resolve effective language per file early so consecutive-space normalization & typography know `doc_lang_code`
+        doc_lang_code = (lang_code or "AUTO").strip().upper()
+        if doc_lang_code == "AUTO":
+            det_f = detect_lang_code_from_hint(f"{src_p.parent.name} {src_p.name}", langs)
+            if det_f:
+                doc_lang_code = det_f
+            elif tbl is not None:
+                c3_s = "".join(
+                    _get_tc_text(tr.findall(f"{W}tc")[2])[:400]
+                    for tr in tbl.findall(f"{W}tr")[:6]
+                    if len(tr.findall(f"{W}tc")) >= 3
+                )
+                det_sc = detect_lang_code_from_col3_script(c3_s)
+                if det_sc:
+                    doc_lang_code = det_sc
+        if doc_lang_code == "AUTO":
+            doc_lang_code = resolved_code
+        doc_lang_typo = get_lang_typography(doc_lang_code, langs)
+        doc_tri_prefix = (tri_prefix_override or "").strip().rstrip("_") or get_tri_prefix(doc_lang_code, langs)
+        is_thai_doc = (doc_lang_code == "TH")
+
+        # 6. Strip trailing spaces, collapse consecutive mid-paragraph spaces (e.g. Khmer), & remove empty paragraphs
+        clean_table_trailing_spaces_and_empty_paragraphs(tbl, preserve_double_spaces=is_thai_doc)
 
         # 6.5 Extract structured comment records on merged/cleaned `tbl`, then strip raw comment markers before run styling
         extracted_cmts = extract_table_comment_records(tbl, raw_comments_dict)
@@ -6742,26 +6990,6 @@ def run_fellowship_pipeline(
         if sync_stats.get("failed_rows"):
             ai_failed_items.append(f"{src_p.name}（第 {sync_stats['failed_rows']} 行）")
 
-        # Resolve effective language per file when `lang_code == "AUTO"` (so mixed-language folders still get exact fonts/prefixes!)
-        doc_lang_code = (lang_code or "AUTO").strip().upper()
-        if doc_lang_code == "AUTO":
-            det_f = detect_lang_code_from_hint(f"{src_p.parent.name} {src_p.name}", langs)
-            if det_f:
-                doc_lang_code = det_f
-            elif tbl is not None:
-                c3_s = "".join(
-                    _get_tc_text(tr.findall(f"{W}tc")[2])[:400]
-                    for tr in tbl.findall(f"{W}tr")[:6]
-                    if len(tr.findall(f"{W}tc")) >= 3
-                )
-                det_sc = detect_lang_code_from_col3_script(c3_s)
-                if det_sc:
-                    doc_lang_code = det_sc
-        if doc_lang_code == "AUTO":
-            doc_lang_code = resolved_code
-        doc_lang_typo = get_lang_typography(doc_lang_code, langs)
-        doc_tri_prefix = (tri_prefix_override or "").strip().rstrip("_") or get_tri_prefix(doc_lang_code, langs)
-
         # 10. Standard fonts + Thai/default sizes + multi-script & source citations + exact 20pt spacing
         cit_cnt = enforce_table_spacing_and_typography(
             tbl=tbl,
@@ -6770,7 +6998,8 @@ def run_fellowship_pipeline(
             citation_hints_map=cit_hints_map,
         )
 
-        # 10.5 Optional comment deletion (`delete_comments=True` strips 100%; `False` preserves all original comments intact)
+        # 10.5 Smart Comment Verification (`delete_comments=True` strips 100%; `False` auto-deletes verified matching
+        #      God's-word/scripture quote comments and retains ONLY mismatched/editorial comments for human review!)
         if delete_comments:
             retained_cmts_root = None
             verified_del_cnt = len(extracted_cmts)
@@ -6789,17 +7018,24 @@ def run_fellowship_pipeline(
                 comment_records=extracted_cmts,
                 prior_doc_para_pairs=prior_para_pairs,
                 next_cid_start=global_next_cid,
-                retain_all=True,
+                retain_all=False,
             )
+            if retained_rows_1b:
+                retained_comment_summary.append(
+                    f"{src_p.name}（保留 {retained_cmt_cnt} 条不一致/提示批注，位于第 {retained_rows_1b} 行）"
+                )
 
-        # 11. Final cell empty-paragraph & trailing-whitespace sweep + strip staggered gridSpan props & balance 3-column widths
-        clean_table_trailing_spaces_and_empty_paragraphs(tbl)
+        # 11. Final cell empty-paragraph & whitespace sweep + strip staggered gridSpan props & balance 3-column widths
+        clean_table_trailing_spaces_and_empty_paragraphs(tbl, preserve_double_spaces=is_thai_doc)
         w_tuple = balance_three_column_widths(doc_root, tbl, lang_typo=doc_lang_typo)
 
         merge_note = f" | 文档内合并 {merged_extra_tbls + 1} 个part表" if was_internally_merged else ""
         font_note = f" | 外文字体 {doc_lang_typo['font']}" if doc_lang_typo.get("font") else ""
         if extracted_cmts:
-            cmt_note = f"已删除批注 {verified_del_cnt} 条" if delete_comments else f"保留批注 {retained_cmt_cnt} 条"
+            if delete_comments:
+                cmt_note = f"已强制删除批注 {verified_del_cnt} 条"
+            else:
+                cmt_note = f"核对批注(一致已删 {verified_del_cnt} 条, 留审 {retained_cmt_cnt} 条)"
         else:
             cmt_note = f"清修订 {rev_n} 处"
         nbsp_note = f" | 净化不间断空格 {nbsp_n} 处" if nbsp_n > 0 else ""
@@ -6923,7 +7159,7 @@ def run_fellowship_pipeline(
             if merged_comments_root is not None and len(merged_comments_root.findall(f"{W}comment")) == 0:
                 merged_comments_root = None
 
-            clean_table_trailing_spaces_and_empty_paragraphs(merged_tbl)
+            clean_table_trailing_spaces_and_empty_paragraphs(merged_tbl, preserve_double_spaces=(grp_code == "TH"))
             merged_widths = balance_three_column_widths(merged_root, merged_tbl, lang_typo=grp_typo)
             total_merged_rows = len(merged_tbl.findall(f"{W}tr"))
 

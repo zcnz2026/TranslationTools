@@ -546,14 +546,14 @@ def _smart_complete_col2_highlights_in_cell(
     is_cn_2col: bool = False,
 ) -> None:
     """
-    100% preserve Col 2 text & `<w:ins>`/`<w:del>` revisions while smartly normalizing highlights:
+    100% strictly preserve Col 2 text, `<w:ins>`/`<w:del>` revisions, AND the human's manually
+    edited yellow/cyan highlights in Col 2 (NEVER re-highlighting unhighlighted revisions,
+    NEVER expanding punctuation islands, and NEVER bridging unhighlighted word gaps in Col 2):
       - Normalize RV highlight aliases (`blue`/`darkCyan` -> `rv_color`).
       - Strip isolated pure-whitespace-only highlight islands (0 visible/deleted non-space chars).
-      - Auto-highlight any unhighlighted substantive `<w:ins>`/`<w:del>` run (`rv_color` if directly
-        inside a cyan span, else `up_color`).
-      - Expand punctuation-only `yellow` islands to ~3 surrounding English words.
-      - Bridge unhighlighted gaps of `<= yellow_gap_words` words between two `yellow` spans in the same `<w:p>`.
+      - Bridge pure whitespace (0 words) ONLY between two already-identically-highlighted adjacent runs.
     """
+    _ = yellow_gap_words, is_cn_2col
     skip_meta = {"rPrChange", "pPrChange", "tblPrChange", "trPrChange", "tcPrChange"}
 
     for p_el in tc_diff.findall("w:p", NS):
@@ -622,52 +622,7 @@ def _smart_complete_col2_highlights_in_cell(
             else:
                 idx += 1
 
-        # 2. Auto-highlight unhighlighted substantive `<w:ins>` / `<w:del>` runs
-        parent_text_cache: Dict[int, str] = {}
-        for i_rec, rec in enumerate(records):
-            if rec["rev_kind"] not in ("ins", "del") or rec["hl"] is not None:
-                continue
-            if not rec["text"].strip():
-                continue
-            rp = rec["rev_parent"]
-            if rp is not None:
-                pid = id(rp)
-                if pid not in parent_text_cache:
-                    is_d_p = rec["rev_kind"] == "del"
-                    parent_text_cache[pid] = "".join(
-                        _get_run_text(sub_r, is_del=is_d_p) for sub_r in rp.findall(".//w:r", NS)
-                    )
-                full_rev_txt = parent_text_cache[pid]
-            else:
-                full_rev_txt = rec["text"]
-
-            if not is_cn_2col and docx_xml_utils.is_pure_pronoun_tag_op(rec["rev_kind"], full_rev_txt):
-                continue
-
-            # Determine if directly sandwiched inside an RV (`cyan`) sentence
-            prev_hl = None
-            for p_i in range(i_rec - 1, -1, -1):
-                if records[p_i]["text"].strip():
-                    prev_hl = records[p_i]["hl"]
-                    break
-            next_hl = None
-            for n_i in range(i_rec + 1, len(records)):
-                if records[n_i]["text"].strip():
-                    next_hl = records[n_i]["hl"]
-                    break
-
-            chosen_hl = rv_color if (prev_hl == rv_color and next_hl == rv_color) else up_color
-            rec["hl"] = chosen_hl
-            _set_run_highlight(rec["r"], chosen_hl)
-
-        # 3. Expand punctuation-only yellow islands onto ~3 surrounding English words
-        if not is_cn_2col:
-            _expand_punct_only_yellow_islands_in_para(p_el, up_color=up_color, target_words=3)
-            # Re-collect records after any plain `<w:r>` boundary splits
-            records.clear()
-            _collect_runs(p_el)
-
-        # 4. Bridge pure whitespace between identically highlighted runs & `<= yellow_gap_words` between yellow spans
+        # 2. Bridge pure whitespace (0 words) ONLY between two already identically highlighted adjacent runs
         for i_rec in range(1, len(records) - 1):
             if records[i_rec]["hl"] is None and not records[i_rec]["text"].strip():
                 h_l = records[i_rec - 1]["hl"]
@@ -675,36 +630,6 @@ def _smart_complete_col2_highlights_in_cell(
                 if h_l is not None and h_l == h_r:
                     records[i_rec]["hl"] = h_l
                     _set_run_highlight(records[i_rec]["r"], h_l)
-
-        clamped_gap = max(0, int(yellow_gap_words if yellow_gap_words is not None else 3))
-        if clamped_gap > 0:
-            i_g = 0
-            while i_g < len(records):
-                if records[i_g]["hl"] == up_color:
-                    j_g = i_g + 1
-                    has_rv_between = False
-                    vis_gap_parts: List[str] = []
-                    while j_g < len(records) and records[j_g]["hl"] != up_color:
-                        if records[j_g]["hl"] == rv_color:
-                            has_rv_between = True
-                            break
-                        if records[j_g]["rev_kind"] != "del":
-                            vis_gap_parts.append(records[j_g]["text"])
-                        j_g += 1
-                    if not has_rv_between and j_g < len(records) and j_g > i_g + 1:
-                        gap_str = "".join(vis_gap_parts)
-                        gap_wc = (
-                            len(re.findall(r"[\u4e00-\u9fff]|[A-Za-z0-9]+", gap_str))
-                            if is_cn_2col
-                            else docx_xml_utils.count_msword_en_words(gap_str)
-                        )
-                        if gap_wc <= clamped_gap:
-                            for k_g in range(i_g + 1, j_g):
-                                records[k_g]["hl"] = up_color
-                                _set_run_highlight(records[k_g]["r"], up_color)
-                            i_g = j_g
-                            continue
-                i_g += 1
 
 
 def _strip_old_col1_marks_in_cell(tc_cn: ET.Element, strip_underlines: bool = True) -> None:
@@ -873,6 +798,7 @@ def run_recolor_sync(
     supports_no_col1 = _script_supports_cli_flag(step2_render_final, "--no-col1-highlights")
     supports_preserve_col1 = _script_supports_cli_flag(step2_render_final, "--preserve-col1-marks")
     supports_excl_blue = _script_supports_cli_flag(step2_render_final, "--exclude-blue-font")
+    supports_hl_only_filter = _script_supports_cli_flag(step2_render_final, "--filter-by-highlights-only")
     step2_native_v17 = supports_no_bal and callable(getattr(docx_xml_utils, "format_up_rv_count_tag", None))
 
     total_docs = len(input_files)
@@ -1026,6 +952,8 @@ def run_recolor_sync(
                 ]
                 if filter_flag:
                     argv2b.append(filter_flag)
+                    if supports_hl_only_filter:
+                        argv2b.append("--filter-by-highlights-only")
                 if not balance_columns and supports_no_bal:
                     argv2b.append("--no-balance-columns")
                 if not use_hl and supports_no_hl2:

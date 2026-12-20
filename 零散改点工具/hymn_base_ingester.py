@@ -2370,7 +2370,8 @@ def run_hymn_base_ingestion_pipeline(
             progress_fn(pct, f"正在双通道安全回写 [{f_idx + 1}/{len(sorted_lib_files)}]：{lib_file.name}")
 
         before_copy = docx_xml_utils.safe_join_output_file(before_dir, lib_file.name)
-        after_copy = docx_xml_utils.safe_join_output_file(after_dir, lib_file.name)
+        after_nm = lib_file.name if lib_file.name.startswith("改后_") else f"改后_{lib_file.name}"
+        after_copy = docx_xml_utils.safe_join_output_file(after_dir, after_nm)
         docx_xml_utils.slim_docx_file(lib_file, before_copy)
         before_files.append(str(before_copy))
 

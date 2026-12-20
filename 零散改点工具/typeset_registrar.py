@@ -940,12 +940,104 @@ def find_sentence_cut_offsets(text: str, start: int, end: int) -> List[int]:
     return cuts
 
 
+_SHORT_CITATION_MAX_CHARS = 180
+_SHORT_CITATION_HINT_RE = re.compile(
+    r"(?:摘自|选自|引自|《|》|Vol\.?|Bd\.?|Tome|Tomo|kötet|τόμ\.?|том|เล่ม|खंड|အတွဲ|[IVXLCDM]+\.\s|[:：–—]|\d)",
+    re.IGNORECASE,
+)
+_OPEN_TO_CLOSE_CITE_BR = {"(": ")", "（": "）", "〔": "〕", "[": "]"}
+_CLOSE_TO_OPEN_CITE_BR = {v: k for k, v in _OPEN_TO_CLOSE_CITE_BR.items()}
+
+
+def _span_has_uniform_font(
+    txt: str,
+    szs: Sequence[str],
+    s: int,
+    e: int,
+    fmts: Optional[Sequence[RichFmtTuple]] = None,
+) -> bool:
+    """Return True if all non-whitespace characters in `txt[s:e]` share the exact same font family and font size."""
+    seen = set()
+    for k in range(max(0, s), min(len(txt), e)):
+        if txt[k].isspace():
+            continue
+        if fmts is not None and k < len(fmts):
+            f = fmts[k]
+            seen.add((f[0].lower(), f[1].lower(), f[2]))
+        elif k < len(szs):
+            seen.add(("", "", szs[k]))
+        if len(seen) > 1:
+            return False
+    return len(seen) == 1
+
+
+def _looks_like_standalone_short_citation_line(txt_slice: str, is_all_wuhao: bool) -> bool:
+    s = txt_slice.strip()
+    if not s or len(s) > _SHORT_CITATION_MAX_CHARS:
+        return False
+    s_no_dot = s.rstrip(".。 ")
+    if not s_no_dot:
+        return False
+    is_bracket_wrapped = (
+        (s_no_dot[0] in _OPEN_TO_CLOSE_CITE_BR and s_no_dot[-1] == _OPEN_TO_CLOSE_CITE_BR[s_no_dot[0]])
+        or (s_no_dot.startswith(("——", "—", "--", "摘自", "选自", "引自", "《")) and (s_no_dot.endswith(("》", ")", "）", "〕", "]")) or "摘自" in s_no_dot))
+    )
+    if is_all_wuhao and (is_bracket_wrapped or _SHORT_CITATION_HINT_RE.search(s_no_dot)):
+        return True
+    if is_bracket_wrapped and _SHORT_CITATION_HINT_RE.search(s_no_dot):
+        return True
+    return False
+
+
+def _find_trailing_balanced_short_citation(
+    txt: str,
+    szs: Sequence[str],
+    fmts: Optional[Sequence[RichFmtTuple]] = None,
+) -> Optional[Tuple[int, int]]:
+    """If `txt` ends with a short (`<= 180` chars), uniform-font balanced bracketed citation `(...)`/`（...）`/`〔...〕`, return `(s0, s1)`."""
+    r_end = len(txt.rstrip())
+    if r_end < 4:
+        return None
+    probe_end = r_end
+    if txt[probe_end - 1] in ".。" and probe_end >= 5 and txt[probe_end - 2] in _CLOSE_TO_OPEN_CITE_BR:
+        close_pos = probe_end - 2
+    elif txt[probe_end - 1] in _CLOSE_TO_OPEN_CITE_BR:
+        close_pos = probe_end - 1
+    else:
+        return None
+
+    close_ch = txt[close_pos]
+    open_ch = _CLOSE_TO_OPEN_CITE_BR[close_ch]
+    depth = 1
+    idx = close_pos - 1
+    while idx >= 0 and depth > 0:
+        if txt[idx] == close_ch:
+            depth += 1
+        elif txt[idx] == open_ch:
+            depth -= 1
+        idx -= 1
+    if depth != 0:
+        return None
+    open_pos = idx + 1
+    span_end = r_end
+    if (span_end - open_pos) > _SHORT_CITATION_MAX_CHARS:
+        return None
+    inner = txt[open_pos + 1 : close_pos].strip()
+    if len(inner) < 3 or not _SHORT_CITATION_HINT_RE.search(inner):
+        return None
+    if not _span_has_uniform_font(txt, szs, open_pos, span_end, fmts=fmts):
+        return None
+    return (open_pos, span_end)
+
+
 def compute_paragraph_units_and_candidates(
     b_text: str,
     b_szs: Sequence[str],
     a_text: str,
     a_szs: Sequence[str],
     is_footnote: bool = False,
+    b_fmts: Optional[Sequence[RichFmtTuple]] = None,
+    a_fmts: Optional[Sequence[RichFmtTuple]] = None,
 ) -> Tuple[List[Tuple[str, int, int, int, int]], List[List], List[Tuple[int, int, int, int, Set[str], List[int]]]]:
     """
     Returns `(char_ops, sentence_units, candidate_groups)`:
@@ -1110,7 +1202,37 @@ def compute_paragraph_units_and_candidates(
         else:
             merged_groups.append([nxt_i])
 
-    results: List[Tuple[int, int, int, int, Set[str], List[int]]] = []
+    raw_results: List[Tuple[int, int, int, int, Set[str], List[int]]] = []
+    b_l_all = len(b_text) - len(b_text.lstrip())
+    b_r_all = len(b_text.rstrip())
+    a_l_all = len(a_text) - len(a_text.lstrip())
+    a_r_all = len(a_text.rstrip())
+    non_ws_unit_idxs = [u_i for u_i, u in enumerate(units) if not u[6]]
+
+    # Pre-check whole-paragraph short uniform-font citation line (e.g. `(Az Ige, I. kötet – ... Előszó -> Bevezető szavak)`)
+    is_whole_short_cite = False
+    if (
+        not is_footnote
+        and b_r_all > b_l_all
+        and a_r_all > a_l_all
+        and max(b_r_all - b_l_all, a_r_all - a_l_all) <= _SHORT_CITATION_MAX_CHARS
+        and _span_has_uniform_font(b_text, b_szs, b_l_all, b_r_all, fmts=b_fmts)
+        and _span_has_uniform_font(a_text, a_szs, a_l_all, a_r_all, fmts=a_fmts)
+    ):
+        para_fset = _get_font_set(b_l_all, b_r_all, a_l_all, a_r_all)
+        all_wh = (para_fset == {"wuhao"})
+        if _looks_like_standalone_short_citation_line(b_text[b_l_all:b_r_all], all_wh) or _looks_like_standalone_short_citation_line(
+            a_text[a_l_all:a_r_all], all_wh
+        ):
+            is_whole_short_cite = True
+
+    if is_whole_short_cite:
+        fset_whole = _get_font_set(b_l_all, b_r_all, a_l_all, a_r_all)
+        return char_ops, units, [(b_l_all, b_r_all, a_l_all, a_r_all, fset_whole, non_ws_unit_idxs or [0])]
+
+    trail_b_cite = _find_trailing_balanced_short_citation(b_text, b_szs, fmts=b_fmts) if not is_footnote else None
+    trail_a_cite = _find_trailing_balanced_short_citation(a_text, a_szs, fmts=a_fmts) if not is_footnote else None
+
     for grp in merged_groups:
         bs, be = units[grp[0]][0], units[grp[-1]][1]
         as_, ae = units[grp[0]][2], units[grp[-1]][3]
@@ -1119,7 +1241,70 @@ def compute_paragraph_units_and_candidates(
         if not is_footnote:
             for gi in grp:
                 fset_all |= units[gi][5]
-        results.append((bs, be, as_, ae, fset_all, grp))
+        grp_out = list(grp)
+
+        if not is_footnote:
+            # 1. Contiguous `wuhao` (五号字) short citation block expansion: expand to the entire uniform-font `wuhao` citation!
+            if "wuhao" in fset_all:
+                wh_positions = [gi for gi in grp_out if units[gi][5] == {"wuhao"}]
+                if wh_positions:
+                    w0 = min(wh_positions)
+                    w1 = max(wh_positions)
+                    while w0 - 1 >= 0 and (units[w0 - 1][5] == {"wuhao"} or (units[w0 - 1][6] and w0 - 2 >= 0 and units[w0 - 2][5] == {"wuhao"})):
+                        w0 -= 1
+                    while w1 + 1 < len(units) and (units[w1 + 1][5] == {"wuhao"} or (units[w1 + 1][6] and w1 + 2 < len(units) and units[w1 + 2][5] == {"wuhao"})):
+                        w1 += 1
+                    while w0 <= w1 and units[w0][6]:
+                        w0 += 1
+                    while w1 >= w0 and units[w1][6]:
+                        w1 -= 1
+                    if w0 <= w1:
+                        wb_s, wb_e, wa_s, wa_e = _sync_trim_ws_span(
+                            b_text, a_text, units[w0][0], units[w1][1], units[w0][2], units[w1][3]
+                        )
+                        if (
+                            max(wb_e - wb_s, wa_e - wa_s) <= _SHORT_CITATION_MAX_CHARS
+                            and _span_has_uniform_font(b_text, b_szs, wb_s, wb_e, fmts=b_fmts)
+                            and _span_has_uniform_font(a_text, a_szs, wa_s, wa_e, fmts=a_fmts)
+                        ):
+                            if fset_all == {"wuhao"}:
+                                bs, be, as_, ae = wb_s, wb_e, wa_s, wa_e
+                                grp_out = list(range(w0, w1 + 1))
+                            else:
+                                # `有摘自`: preserve start of body change, ensure trailing short citation isn't cut in half
+                                if wb_e > be or wa_e > ae:
+                                    be = max(be, wb_e)
+                                    ae = max(ae, wa_e)
+                                    grp_out = list(range(min(grp_out[0], w0), max(grp_out[-1], w1) + 1))
+
+            # 2. Trailing balanced bracketed short citation `(...)` with uniform font (even when non-wuhao)
+            if trail_b_cite is not None and trail_a_cite is not None:
+                tb_s, tb_e = trail_b_cite
+                ta_s, ta_e = trail_a_cite
+                if bs >= tb_s and be <= tb_e and as_ >= ta_s and ae <= ta_e:
+                    bs, be, as_, ae = tb_s, tb_e, ta_s, ta_e
+                    cov_u = [
+                        u_i for u_i, u in enumerate(units)
+                        if not u[6] and u[1] > tb_s and u[0] < tb_e
+                    ]
+                    if cov_u:
+                        grp_out = cov_u
+                    fset_all = _get_font_set(bs, be, as_, ae)
+
+        raw_results.append((bs, be, as_, ae, fset_all, grp_out))
+
+    # Coalesce any expanded candidate groups that now overlap or touch identically
+    results: List[Tuple[int, int, int, int, Set[str], List[int]]] = []
+    for item_r in raw_results:
+        bs, be, as_, ae, fset_r, grp_r = item_r
+        if results and bs <= results[-1][1] and as_ <= results[-1][3]:
+            p_bs, p_be, p_as, p_ae, p_fs, p_grp = results[-1]
+            m_bs, m_be = min(p_bs, bs), max(p_be, be)
+            m_as, m_ae = min(p_as, as_), max(p_ae, ae)
+            m_grp = sorted(set(p_grp) | set(grp_r))
+            results[-1] = (m_bs, m_be, m_as, m_ae, p_fs | fset_r, m_grp)
+        else:
+            results.append(item_r)
 
     return char_ops, units, results
 
@@ -2911,7 +3096,13 @@ def run_typeset_registration_pipeline(
                     continue
                 is_fn = bool(bu["is_footnote"] or au["is_footnote"])
                 char_ops, p_units, cands = compute_paragraph_units_and_candidates(
-                    bu["text"], bu["szs"], au["text"], au["szs"], is_footnote=is_fn
+                    bu["text"],
+                    bu["szs"],
+                    au["text"],
+                    au["szs"],
+                    is_footnote=is_fn,
+                    b_fmts=bu.get("fmts"),
+                    a_fmts=au.get("fmts"),
                 )
                 if not cands:
                     continue

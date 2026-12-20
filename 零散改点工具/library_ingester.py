@@ -601,6 +601,12 @@ def _norm_cn_key(s: str) -> str:
     return re.sub(r"[\s\u3000\u00A0]+", "", (s or "").strip())
 
 
+def _make_after_prefixed_filename(name: str) -> str:
+    """Ensure every output file under `改后/` is prefixed with `改后_` while avoiding double-prefixing."""
+    nm = (name or "").strip()
+    return nm if nm.startswith("改后_") else f"改后_{nm}"
+
+
 def extract_col1_shading_spans(tc1: ET.Element) -> Tuple[Optional[str], List[Tuple[str, str]]]:
     """
     Extract non-marker Col 1 Chinese shading colors from `回稿`:
@@ -985,6 +991,8 @@ def merge_keep_library_text(sent_rejected: str, lib_current: str, returned_clean
       - `lib_current` has changes made in the library since dispatch -> KEEP these!
       - `returned_clean` has the translator's edits -> APPLY where they don't collide with `lib_current`.
     """
+    if not (sent_rejected or "").strip():
+        return returned_clean if (returned_clean or "").strip() else lib_current
     base_t = _TOKEN_RE.findall(sent_rejected or "")
     lib_t = _TOKEN_RE.findall(lib_current or "")
     ret_t = _TOKEN_RE.findall(returned_clean or "")
@@ -1136,6 +1144,162 @@ def render_diff_track_changes_into_cell(
                             )
                         )
         new_paras.append(p_el)
+
+    tcPr = tc.find("w:tcPr", NS)
+    for ch in list(tc):
+        if ch is not tcPr:
+            tc.remove(ch)
+    for p_el in new_paras:
+        tc.append(p_el)
+    return True
+
+
+_CELL_DIFF_TOK_RE = re.compile(
+    r"\n|[\u3400-\u4dbf\u4e00-\u9fff]|[^\W_]+(?:'[^\W_]+)*|[ \t]+|.",
+    re.UNICODE | re.DOTALL,
+)
+
+
+def render_diff_on_rejected_sent_cell_preserving_rpr(
+    tc: ET.Element,
+    target_text: str,
+    author: str = "改前对比",
+    date_iso: str = "",
+    rev_id_counter: Optional[List[int]] = None,
+) -> bool:
+    """
+    Compare `tc` (already rejected of old revisions on `发稿`) against `target_text` (`改前` library text)
+    directly ON `发稿`, strictly preserving `发稿`'s per-character `<w:rPr>` formatting
+    (yellow/cyan `<w:highlight>`, gray `<w:shd>`, blue/red `<w:color>`, bold, fonts) on all equal & deleted runs.
+    Returns True if any diff exists.
+    """
+    if not date_iso:
+        date_iso = datetime.now().strftime("%Y-%m-%dT%H:%M:%SZ")
+    if rev_id_counter is None:
+        rev_id_counter = [100]
+
+    paras = tc.findall("w:p", NS)
+    cur_chars: List[str] = []
+    char_rprs: List[Optional[ET.Element]] = []
+    for p_i, p in enumerate(paras):
+        if p_i > 0:
+            cur_chars.append("\n")
+            char_rprs.append(None)
+        for r in p.findall(".//w:r", NS):
+            r_pr = r.find("w:rPr", NS)
+            r_txt = "".join(t.text or "" for t in r.findall("w:t", NS))
+            r_txt = r_txt.replace("\r\n", "\n").replace("\r", "\n")
+            for ch_c in r_txt:
+                cur_chars.append(ch_c)
+                char_rprs.append(r_pr)
+
+    old_norm = "".join(cur_chars)
+    new_norm = (target_text or "").replace("\r\n", "\n").replace("\r", "\n")
+    if old_norm == new_norm:
+        return False
+
+    tpl_pPr = docx_xml_utils.get_cell_template_ppr(tc)
+    raw_tpl_rPr = docx_xml_utils.get_first_run_rpr(tc)
+    clean_ins_rPr = copy.deepcopy(raw_tpl_rPr) if raw_tpl_rPr is not None else None
+    if clean_ins_rPr is not None:
+        for tag_rm in ("highlight", "shd"):
+            for el_rm in list(clean_ins_rPr.findall(f"w:{tag_rm}", NS)):
+                clean_ins_rPr.remove(el_rm)
+
+    o_matches = list(_CELL_DIFF_TOK_RE.finditer(old_norm))
+    o_toks = [m.group(0) for m in o_matches]
+    o_spans = [(m.start(), m.end()) for m in o_matches]
+    n_toks = _CELL_DIFF_TOK_RE.findall(new_norm)
+
+    new_paras: List[ET.Element] = []
+
+    def _new_p() -> ET.Element:
+        p_el = ET.Element(f"{W}p")
+        if tpl_pPr is not None:
+            p_el.append(copy.deepcopy(tpl_pPr))
+        new_paras.append(p_el)
+        return p_el
+
+    def _emit_styled_range(parent_el: ET.Element, c_s: int, c_e: int, is_del: bool) -> None:
+        if c_s >= c_e:
+            return
+        seg_chars: List[str] = [old_norm[c_s]]
+        seg_rpr = char_rprs[c_s]
+        for idx_c in range(c_s + 1, c_e):
+            rp_c = char_rprs[idx_c]
+            if rp_c is seg_rpr:
+                seg_chars.append(old_norm[idx_c])
+            else:
+                parent_el.append(docx_xml_utils.make_run("".join(seg_chars), base_rPr=seg_rpr, is_del=is_del))
+                seg_chars = [old_norm[idx_c]]
+                seg_rpr = rp_c
+        parent_el.append(docx_xml_utils.make_run("".join(seg_chars), base_rPr=seg_rpr, is_del=is_del))
+
+    cur_p = _new_p()
+
+    def _emit_delete_tokens(i1: int, i2: int) -> None:
+        if i1 >= i2:
+            return
+        c_start = o_spans[i1][0]
+        c_end = o_spans[i2 - 1][1]
+        sub_s = c_start
+        del_chunks: List[Tuple[int, int]] = []
+        for k in range(c_start, c_end):
+            if old_norm[k] == "\n":
+                if sub_s < k:
+                    del_chunks.append((sub_s, k))
+                sub_s = k + 1
+        if sub_s < c_end:
+            del_chunks.append((sub_s, c_end))
+        for ds, de in del_chunks:
+            rev_id_counter[0] += 1
+            del_el = ET.Element(
+                f"{W}del",
+                {f"{W}id": str(rev_id_counter[0]), f"{W}author": author, f"{W}date": date_iso},
+            )
+            _emit_styled_range(del_el, ds, de, is_del=True)
+            cur_p.append(del_el)
+
+    def _emit_insert_tokens(j1: int, j2: int) -> None:
+        nonlocal cur_p
+        if j1 >= j2:
+            return
+        s_ins = "".join(n_toks[j1:j2])
+        ins_lines = s_ins.split("\n")
+        for li_ins, part_ins in enumerate(ins_lines):
+            if li_ins > 0:
+                cur_p = _new_p()
+            if part_ins:
+                rev_id_counter[0] += 1
+                cur_p.append(
+                    docx_xml_utils.make_track_el(
+                        "ins",
+                        rev_id_counter[0],
+                        author,
+                        date_iso,
+                        docx_xml_utils.make_run(part_ins, base_rPr=clean_ins_rPr),
+                    )
+                )
+
+    sm = difflib.SequenceMatcher(None, o_toks, n_toks, autojunk=False)
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal" and i1 < i2:
+            c_start = o_spans[i1][0]
+            c_end = o_spans[i2 - 1][1]
+            sub_s = c_start
+            for k in range(c_start, c_end):
+                if old_norm[k] == "\n":
+                    _emit_styled_range(cur_p, sub_s, k, is_del=False)
+                    cur_p = _new_p()
+                    sub_s = k + 1
+            _emit_styled_range(cur_p, sub_s, c_end, is_del=False)
+        elif tag == "delete":
+            _emit_delete_tokens(i1, i2)
+        elif tag == "insert":
+            _emit_insert_tokens(j1, j2)
+        elif tag == "replace":
+            _emit_delete_tokens(i1, i2)
+            _emit_insert_tokens(j1, j2)
 
     tcPr = tc.find("w:tcPr", NS)
     for ch in list(tc):
@@ -3020,6 +3184,8 @@ def _write_simple_report_docx(
 def _merge_revision_docs(
     rev_doc_paths: Sequence[Tuple[str, Path]],
     out_path: Path,
+    disable_track_revisions: bool = False,
+    lang_code: str = "",
 ) -> Path:
     """
     Merge multiple revision `.docx` documents into one combined `.docx` preserving all `<w:ins>`/`<w:del>`
@@ -3087,8 +3253,13 @@ def _merge_revision_docs(
 
     if sect_pr is not None:
         base_body.append(sect_pr)
-    ensure_xml_space_preserve_in_element(base_root)
-    docx_xml_utils.save_docx_xml(first_p, out_path, base_root, ns_pairs, comments_root=None)
+    if disable_track_revisions:
+        save_docx_without_track_revisions_flag(
+            first_p, out_path, base_root, ns_pairs, comments_root=None, lang_code=lang_code
+        )
+    else:
+        ensure_xml_space_preserve_in_element(base_root)
+        docx_xml_utils.save_docx_xml(first_p, out_path, base_root, ns_pairs, comments_root=None)
     return out_path
 
 
@@ -3255,6 +3426,10 @@ def run_library_ingestion_pipeline(
     step1b_anomalies: List[dict] = []
     neighbor_anomalies: List[dict] = []
     saved_reports: List[str] = []
+    pre_extract_files: List[str] = []
+    sent_vs_before_rev_files: List[str] = []
+    per_pair_pre_ext_docs: List[Tuple[str, Path]] = []
+    per_pair_pre_cmp_docs: List[Tuple[str, Path]] = []
     proofread_applied_total = 0
 
     for p_idx, (sf, rf) in enumerate(pairs):
@@ -3463,6 +3638,7 @@ def run_library_ingestion_pipeline(
                         break
 
         ai_neighbor_queue: List[dict] = []
+        sent_row_lib_match: Dict[int, dict] = {}
 
         for ctx in pair_row_contexts:
             r_i = ctx["r_i"]
@@ -3568,13 +3744,20 @@ def run_library_ingestion_pipeline(
                         )
 
                         # Step 1A Foreign col: treat isolated RV blank-line splits (`\n\n`) identically to single/Thai-double spaces!
-                        norm_s3_flat = _norm_compare_flat_ws(s_c3_rej, preserve_double_spaces=is_thai_row)
-                        norm_l3_flat = _norm_compare_flat_ws(lib_c3_text, preserve_double_spaces=is_thai_row)
-                        s_c3_aligned = _align_sent_text_breaks_to_library(
-                            s_c3_rej, lib_c3_text, preserve_double_spaces=is_thai_row
-                        )
-                        c3_is_excerpt = bool(norm_s3_flat and norm_s3_flat != norm_l3_flat and norm_s3_flat in norm_l3_flat)
-                        f_diff = (s_c3_aligned != lib_c3_text and norm_s3_flat != norm_l3_flat) and not c3_is_excerpt
+                        # Special case: full-paragraph retranslation where `发稿` Col 3 was intentionally cleared (`""`) while `回稿` provides the new translation.
+                        sent_col3_was_blank = (not s_c3_rej.strip()) and bool(r_c3_clean.strip())
+                        if sent_col3_was_blank:
+                            s_c3_aligned = lib_c3_text
+                            c3_is_excerpt = False
+                            f_diff = False
+                        else:
+                            norm_s3_flat = _norm_compare_flat_ws(s_c3_rej, preserve_double_spaces=is_thai_row)
+                            norm_l3_flat = _norm_compare_flat_ws(lib_c3_text, preserve_double_spaces=is_thai_row)
+                            s_c3_aligned = _align_sent_text_breaks_to_library(
+                                s_c3_rej, lib_c3_text, preserve_double_spaces=is_thai_row
+                            )
+                            c3_is_excerpt = bool(norm_s3_flat and norm_s3_flat != norm_l3_flat and norm_s3_flat in norm_l3_flat)
+                            f_diff = (s_c3_aligned != lib_c3_text and norm_s3_flat != norm_l3_flat) and not c3_is_excerpt
 
                         norm_s1 = _norm_cn_key(s_c1_rej_text)
                         norm_r1 = _norm_cn_key(r_c1_clean_text)
@@ -3795,6 +3978,14 @@ def run_library_ingestion_pipeline(
                         "issues": " | ".join(issue_briefs),
                     })
 
+            sent_row_lib_match[r_i] = {
+                "matched": bool(lib_file_p is not None and lib_row_idx >= 0),
+                "lib_c1": lib_c1_text,
+                "lib_c2": lib_c2_text,
+                "lib_c3": lib_c3_text,
+                "is_2col": is_2col_row,
+            }
+
             # Queue Step 3 write-back update if matched in library
             if lib_file_p is not None and lib_row_idx >= 0:
                 if is_mismatch and conflict_policy == "skip_paragraph":
@@ -3899,6 +4090,179 @@ def run_library_ingestion_pipeline(
             ensure_xml_space_preserve_in_element(mism_root)
             docx_xml_utils.save_docx_xml(sf, mism_out, mism_root, s_ns)
             saved_reports.append(str(mism_out))
+
+        # Generate Pre-Ingestion `改前按发稿提取稿` & `发稿与改前对比修订稿` (diff rendered directly on `发稿` preserving `发稿` highlights!)
+        pre_ext_root = copy.deepcopy(s_root)
+        pre_cmp_root = copy.deepcopy(s_root)
+        pair_lang_pre = eff_lang_code or detect_effective_lang_code("", [sf.name, rf.name])
+        for tr_pe in pre_ext_root.findall(".//w:tbl/w:tr", NS):
+            tcs_pe = tr_pe.findall("w:tc", NS)
+            for ci_pe, tc_pe in enumerate(tcs_pe):
+                is_last_pe = (ci_pe == len(tcs_pe) - 1)
+                clean_col23_highlights_and_artifacts(
+                    tc_pe,
+                    preserve_double_spaces=(is_thai_pair and is_last_pe),
+                    lang_code=(pair_lang_pre if is_last_pe else ("EN" if ci_pe == 1 else "")),
+                )
+                tc_pr_pe = tc_pe.find("w:tcPr", NS)
+                if tc_pr_pe is not None:
+                    for shd_pe in list(tc_pr_pe.findall("w:shd", NS)):
+                        fv_pe = (shd_pe.attrib.get(f"{W}fill") or "").strip().upper()
+                        if fv_pe in STRIP_COL23_SHD_FILLS:
+                            tc_pr_pe.remove(shd_pe)
+                strip_comments_in_cell(tc_pe)
+        for _tc_pc in pre_cmp_root.findall(".//w:tbl/w:tr/w:tc", NS):
+            reject_all_revisions_in_cell(_tc_pc)
+            strip_comments_in_cell(_tc_pc)
+
+        pre_ext_rows = [tr for tr in pre_ext_root.findall(".//w:tbl/w:tr", NS) if len(tr.findall("w:tc", NS)) >= 2]
+        pre_cmp_rows = [tr for tr in pre_cmp_root.findall(".//w:tbl/w:tr", NS) if len(tr.findall("w:tc", NS)) >= 2]
+        pre_cmp_rev_ctr = [300]
+
+        for r_i_pre, (row_title_pre, s_tr_pre) in enumerate(s_titled_rows):
+            if r_i_pre >= len(pre_ext_rows) or r_i_pre >= len(pre_cmp_rows):
+                break
+            pe_tcs = pre_ext_rows[r_i_pre].findall("w:tc", NS)
+            pc_tcs = pre_cmp_rows[r_i_pre].findall("w:tc", NS)
+            s_tcs_pre = s_tr_pre.findall("w:tc", NS)
+            row_2c_pre = len(s_tcs_pre) == 2
+
+            s_c1_pre = copy.deepcopy(s_tcs_pre[0])
+            reject_all_revisions_in_cell(s_c1_pre)
+            cn_pre_txt = docx_xml_utils.get_cell_plain_text(s_c1_pre).strip()
+            if not _norm_cn_key(cn_pre_txt):
+                continue
+
+            m_info_pre = sent_row_lib_match.get(r_i_pre)
+            if m_info_pre is None:
+                # Fallback library lookup for any row in `发稿` that was not paired in `pair_row_contexts`
+                s_c2_pre = s_c1_pre if row_2c_pre else copy.deepcopy(s_tcs_pre[1])
+                if not row_2c_pre:
+                    reject_all_revisions_in_cell(s_c2_pre)
+                inp_en_pre = "" if row_2c_pre else docx_xml_utils.get_cell_plain_text(s_c2_pre)
+                mr_pre, _, _ = step1_extract_and_diff.search_library_row_5stage(
+                    cur_title=row_title_pre,
+                    tc1=s_c1_pre,
+                    tc2=s_tcs_pre[1] if not row_2c_pre else s_c1_pre,
+                    inp_cn=cn_pre_txt,
+                    inp_en=inp_en_pre,
+                    lib_index=lib_index,
+                )
+                if mr_pre is None and row_title_pre:
+                    mr_pre, _, _ = step1_extract_and_diff.search_library_row_5stage(
+                        cur_title="",
+                        tc1=s_c1_pre,
+                        tc2=s_tcs_pre[1] if not row_2c_pre else s_c1_pre,
+                        inp_cn=cn_pre_txt,
+                        inp_en=inp_en_pre,
+                        lib_index=lib_index,
+                    )
+                m_info_pre = {"matched": False, "lib_c1": "", "lib_c2": "", "lib_c3": "", "is_2col": row_2c_pre}
+                if mr_pre is not None:
+                    lf_pre = lib_index.resolve_file_path(mr_pre["rel_path"]).resolve()
+                    lri_pre = int(mr_pre["row_idx"])
+                    ltrs_pre = _get_lib_rows(lf_pre)
+                    if 0 <= lri_pre < len(ltrs_pre):
+                        ltcs_pre = ltrs_pre[lri_pre].findall("w:tc", NS)
+                        if len(ltcs_pre) >= 2:
+                            lt1_p = copy.deepcopy(ltcs_pre[0])
+                            accept_all_revisions_in_cell_safe(lt1_p)
+                            lc1_p = docx_xml_utils.get_cell_plain_text(lt1_p)
+                            if len(ltcs_pre) == 2 or row_2c_pre:
+                                lt3_p = copy.deepcopy(ltcs_pre[1])
+                                accept_all_revisions_in_cell_safe(lt3_p)
+                                m_info_pre = {
+                                    "matched": True,
+                                    "lib_c1": lc1_p,
+                                    "lib_c2": lc1_p,
+                                    "lib_c3": docx_xml_utils.get_cell_plain_text(lt3_p),
+                                    "is_2col": True,
+                                }
+                            else:
+                                lt2_p = copy.deepcopy(ltcs_pre[1])
+                                lt3_p = copy.deepcopy(ltcs_pre[2])
+                                accept_all_revisions_in_cell_safe(lt2_p)
+                                accept_all_revisions_in_cell_safe(lt3_p)
+                                m_info_pre = {
+                                    "matched": True,
+                                    "lib_c1": lc1_p,
+                                    "lib_c2": docx_xml_utils.get_cell_plain_text(lt2_p),
+                                    "lib_c3": docx_xml_utils.get_cell_plain_text(lt3_p),
+                                    "is_2col": False,
+                                }
+
+            if m_info_pre.get("matched"):
+                lc1_v = str(m_info_pre.get("lib_c1") or "")
+                lc2_v = str(m_info_pre.get("lib_c2") or "")
+                lc3_v = str(m_info_pre.get("lib_c3") or "")
+                surgical_update_cell_text(pe_tcs[0], lc1_v, char_granular=True)
+                render_diff_on_rejected_sent_cell_preserving_rpr(
+                    pc_tcs[0], lc1_v, author="改前对比", rev_id_counter=pre_cmp_rev_ctr
+                )
+                if row_2c_pre or len(pe_tcs) == 2:
+                    surgical_update_cell_text(pe_tcs[1], lc3_v)
+                    render_diff_on_rejected_sent_cell_preserving_rpr(
+                        pc_tcs[1], lc3_v, author="改前对比", rev_id_counter=pre_cmp_rev_ctr
+                    )
+                else:
+                    surgical_update_cell_text(pe_tcs[1], lc2_v)
+                    surgical_update_cell_text(pe_tcs[2], lc3_v)
+                    render_diff_on_rejected_sent_cell_preserving_rpr(
+                        pc_tcs[1], lc2_v, author="改前对比", rev_id_counter=pre_cmp_rev_ctr
+                    )
+                    render_diff_on_rejected_sent_cell_preserving_rpr(
+                        pc_tcs[2], lc3_v, author="改前对比", rev_id_counter=pre_cmp_rev_ctr
+                    )
+            else:
+                unm_msg = "【未在改前总库匹配到该段落】"
+                tgt_idx_pre = 1 if (row_2c_pre or len(pe_tcs) == 2) else 2
+                surgical_update_cell_text(pe_tcs[tgt_idx_pre], unm_msg)
+                render_diff_on_rejected_sent_cell_preserving_rpr(
+                    pc_tcs[tgt_idx_pre], unm_msg, author="改前对比", rev_id_counter=pre_cmp_rev_ctr
+                )
+
+        safe_sf_stem = docx_xml_utils.sanitize_filename_part(sf.stem, fallback="发稿", max_len=100)
+        if len(pairs) == 1:
+            pre_ext_p = docx_xml_utils.safe_join_output_file(out_d, f"改前按发稿提取稿_{safe_sf_stem}_{eff_date}.docx")
+            pre_cmp_p = docx_xml_utils.safe_join_output_file(out_d, f"发稿与改前对比修订稿_{safe_sf_stem}_{eff_date}.docx")
+        else:
+            pre_ext_p = docx_xml_utils.safe_join_output_file(out_d, f"_tmp_pre_ext_{p_idx}_{safe_sf_stem}.docx")
+            pre_cmp_p = docx_xml_utils.safe_join_output_file(out_d, f"_tmp_pre_cmp_{p_idx}_{safe_sf_stem}.docx")
+        save_docx_without_track_revisions_flag(sf, pre_ext_p, pre_ext_root, s_ns, lang_code=pair_lang_pre)
+        ensure_xml_space_preserve_in_element(pre_cmp_root)
+        docx_xml_utils.save_docx_xml(sf, pre_cmp_p, pre_cmp_root, s_ns)
+        per_pair_pre_ext_docs.append((sf.stem, pre_ext_p))
+        per_pair_pre_cmp_docs.append((sf.stem, pre_cmp_p))
+
+    if per_pair_pre_ext_docs:
+        if len(per_pair_pre_ext_docs) == 1:
+            fin_pre_ext_p = per_pair_pre_ext_docs[0][1]
+            fin_pre_cmp_p = per_pair_pre_cmp_docs[0][1]
+        else:
+            fin_pre_ext_p = docx_xml_utils.safe_join_output_file(
+                out_d, f"改前按发稿提取稿_汇总_{len(per_pair_pre_ext_docs)}份_{eff_date}.docx"
+            )
+            fin_pre_cmp_p = docx_xml_utils.safe_join_output_file(
+                out_d, f"发稿与改前对比修订稿_汇总_{len(per_pair_pre_cmp_docs)}份_{eff_date}.docx"
+            )
+            _merge_revision_docs(
+                per_pair_pre_ext_docs, fin_pre_ext_p, disable_track_revisions=True, lang_code=eff_lang_code
+            )
+            _merge_revision_docs(per_pair_pre_cmp_docs, fin_pre_cmp_p, disable_track_revisions=False)
+            for _, tp in per_pair_pre_ext_docs:
+                tp.unlink(missing_ok=True)
+            for _, tp in per_pair_pre_cmp_docs:
+                tp.unlink(missing_ok=True)
+        pre_extract_files.append(str(fin_pre_ext_p))
+        sent_vs_before_rev_files.append(str(fin_pre_cmp_p))
+        saved_reports.append(str(fin_pre_ext_p))
+        saved_reports.append(str(fin_pre_cmp_p))
+        if log_fn:
+            log_fn(
+                f"📑 已生成改前按发稿提取稿与发稿对比修订稿（对比在发稿上）：\n"
+                f"   • 改前提取稿：{fin_pre_ext_p.name}\n"
+                f"   • 发稿与改前对比修订稿：{fin_pre_cmp_p.name}"
+            )
 
     # Finalize Proofread 5-Column Audit Ledger:
     #   - Matched items with clause/meaning warnings -> report all 5 columns for review
@@ -4014,6 +4378,8 @@ def run_library_ingestion_pipeline(
             "updated_rows": 0,
             "proofread_applied": proofread_applied_total,
             "proofread_report_count": len(proofread_5col_rows),
+            "pre_extract_files": pre_extract_files,
+            "sent_vs_before_rev_files": sent_vs_before_rev_files,
         }
 
     # ------------------------------------------------------------------
@@ -4065,8 +4431,8 @@ def run_library_ingestion_pipeline(
         before_copy = docx_xml_utils.safe_join_output_file(before_dir, lib_file.name)
         docx_xml_utils.slim_docx_file(lib_file, before_copy)
 
-        # 2. Load from `before_copy` to produce `改后/` (exact original filename & date!)
-        after_copy = docx_xml_utils.safe_join_output_file(after_dir, lib_file.name)
+        # 2. Load from `before_copy` to produce `改后/` (prefixed with `改后_`!)
+        after_copy = docx_xml_utils.safe_join_output_file(after_dir, _make_after_prefixed_filename(lib_file.name))
         root_after, _, ns_after = docx_xml_utils.load_docx_xml(before_copy)
         unwrap_sdt_in_element(root_after)
         cmts_after = docx_xml_utils.load_docx_comments_xml(before_copy)
@@ -4295,7 +4661,9 @@ def run_library_ingestion_pipeline(
         selfcheck_dir.mkdir(parents=True, exist_ok=True)
         sc_rev_ctr = [5000]
         total_checked_ret_rows = 0
-        for sf, rf in pairs:
+        staged_ext_docs: List[Tuple[str, Path]] = []
+        staged_rev_docs: List[Tuple[str, Path]] = []
+        for sc_idx, (sf, rf) in enumerate(pairs):
             is_thai_p = is_thai_lib or is_thai_target(eff_lang_code, sf.name, rf.name)
             ext_root, _, ext_ns = docx_xml_utils.load_docx_xml(rf)
             unwrap_sdt_in_element(ext_root)
@@ -4338,7 +4706,7 @@ def run_library_ingestion_pipeline(
                 c3_exc = bool(mapped_info.get("c3_is_excerpt")) if mapped_info else False
 
                 if mapped_info is not None:
-                    af_nm = mapped_info["lib_file"].name
+                    af_nm = _make_after_prefixed_filename(mapped_info["lib_file"].name)
                     af_ri = int(mapped_info["lib_row_idx"])
                     cand_rows = after_live_rows_by_name.get(af_nm) or []
                     if 0 <= af_ri < len(cand_rows):
@@ -4428,31 +4796,49 @@ def run_library_ingestion_pipeline(
                         if not ok3:
                             render_diff_track_changes_into_cell(rc_tcs[2], ret_c3_v, cmp3, author="入库自检", rev_id_counter=sc_rev_ctr)
 
-            ext_out_p = docx_xml_utils.safe_join_output_file(selfcheck_dir, f"提取后_{rf.name}")
-            save_docx_without_track_revisions_flag(rf, ext_out_p, ext_root, ext_ns)
-            post_extract_files.append(str(ext_out_p))
-
             safe_rf_stem = docx_xml_utils.sanitize_filename_part(rf.stem, fallback="回稿", max_len=100)
-            rev_chk_p = docx_xml_utils.safe_join_output_file(
-                selfcheck_dir, f"自检对比修订稿_{safe_rf_stem}_{eff_date}.docx"
-            )
+            tmp_ext_p = docx_xml_utils.safe_join_output_file(selfcheck_dir, f"_tmp_ext_{sc_idx}_{safe_rf_stem}.docx")
+            save_docx_without_track_revisions_flag(rf, tmp_ext_p, ext_root, ext_ns, lang_code=pair_lang_sc)
+            staged_ext_docs.append((rf.stem, tmp_ext_p))
+
+            tmp_rev_p = docx_xml_utils.safe_join_output_file(selfcheck_dir, f"_tmp_rev_{sc_idx}_{safe_rf_stem}.docx")
             ensure_xml_space_preserve_in_element(rev_chk_root)
-            docx_xml_utils.save_docx_xml(rf, rev_chk_p, rev_chk_root, ext_ns)
-            post_extract_rev_files.append(str(rev_chk_p))
+            docx_xml_utils.save_docx_xml(rf, tmp_rev_p, rev_chk_root, ext_ns)
+            staged_rev_docs.append((rf.stem, tmp_rev_p))
 
             if log_fn:
                 if pair_diff_cnt == 0:
                     log_fn(
-                        f"  ✅ [入库后反向提取自检] 《{rf.name}》从「改后/」提取核对完毕：全部段落与回稿 100% 一致（0 差异）！\n"
-                        f"     • 提取稿：{ext_out_p.name}\n"
-                        f"     • 自检修订稿：{rev_chk_p.name}"
+                        f"  ✅ [入库后反向提取自检] 《{rf.name}》从「改后/」提取核对完毕：全部段落与回稿 100% 一致（0 差异）！"
                     )
                 else:
                     log_fn(
-                        f"  ⚠️ [入库后反向提取自检] 《{rf.name}》从「改后/」提取对比发现 {pair_diff_cnt} 段存在差异（请打开自检对比修订稿核查）：\n"
-                        f"     • 提取稿：{ext_out_p.name}\n"
-                        f"     • 自检修订稿：{rev_chk_p.name}"
+                        f"  ⚠️ [入库后反向提取自检] 《{rf.name}》从「改后/」提取对比发现 {pair_diff_cnt} 段存在差异（请打开自检对比修订稿_汇总核查）！"
                     )
+
+        if staged_ext_docs:
+            merged_ext_p = docx_xml_utils.safe_join_output_file(selfcheck_dir, f"提取后_汇总_{eff_date}.docx")
+            merged_rev_p = docx_xml_utils.safe_join_output_file(selfcheck_dir, f"自检对比修订稿_汇总_{eff_date}.docx")
+            if len(staged_ext_docs) == 1:
+                staged_ext_docs[0][1].replace(merged_ext_p)
+                staged_rev_docs[0][1].replace(merged_rev_p)
+            else:
+                _merge_revision_docs(
+                    staged_ext_docs, merged_ext_p, disable_track_revisions=True, lang_code=eff_lang_code
+                )
+                _merge_revision_docs(staged_rev_docs, merged_rev_p, disable_track_revisions=False)
+                for _, tp in staged_ext_docs:
+                    tp.unlink(missing_ok=True)
+                for _, tp in staged_rev_docs:
+                    tp.unlink(missing_ok=True)
+            post_extract_files.append(str(merged_ext_p))
+            post_extract_rev_files.append(str(merged_rev_p))
+            if log_fn:
+                log_fn(
+                    f"  📦 [入库后自检汇总] 已在「入库后自检/」生成 2 份汇总核对稿：\n"
+                    f"     • 提取稿汇总：{merged_ext_p.name}\n"
+                    f"     • 自检对比修订稿汇总：{merged_rev_p.name}"
+                )
     else:
         # Branch B: Proofread sheet bi-directional search across `改后/` (`改后列 -> Col 3` AND `英文列 -> Col 2`)
         def _norm_pr_search(s: str, keep_dbl: bool = False) -> str:
@@ -4652,6 +5038,8 @@ def run_library_ingestion_pipeline(
         "updated_rows": updated_rows_total,
         "proofread_applied": proofread_applied_total,
         "proofread_report_count": len(proofread_5col_rows),
+        "pre_extract_files": pre_extract_files,
+        "sent_vs_before_rev_files": sent_vs_before_rev_files,
         "post_extract_files": post_extract_files,
         "post_extract_rev_files": post_extract_rev_files,
         "post_extract_diff_rows": post_extract_diff_rows,
