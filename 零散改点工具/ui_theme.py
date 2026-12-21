@@ -8,6 +8,7 @@ Strictly pure-UI presentation helpers: zero business logic side effects.
 """
 from __future__ import annotations
 
+import re
 import sys
 import time
 import tkinter as tk
@@ -17,6 +18,17 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 IS_MAC = sys.platform == "darwin"
 UI_FONT = "PingFang SC" if IS_MAC else "Microsoft YaHei UI"
 MONO_FONT = "Menlo" if IS_MAC else "Consolas"
+
+_WIN32_GLYPH_PREFIX_RE = re.compile(
+    r"^(?:[▶▷🚀🔑⚙📐📂🧹🌐🔌⚡💾🔄🔍📊📋🎙📖📄✨\ufe0f]+\s*)+"
+)
+
+
+def _clean_btn_text(text: str) -> str:
+    if IS_MAC or not text:
+        return text
+    cleaned = _WIN32_GLYPH_PREFIX_RE.sub("", str(text)).strip()
+    return cleaned or str(text)
 
 
 def ui_pt(win_pt: int) -> int:
@@ -32,55 +44,55 @@ def get_dpi_scale(widget: Optional[tk.Misc] = None) -> float:
     return 1.0
 
 
-# Four major functional group palettes (matching left sidebar groups)
+# Scheme A: Sage & Warm Alabaster (鼠尾草青 · 云母暖白) unified across all 4 functional groups
 GROUP_PALETTES: Dict[str, Dict[str, str]] = {
     "core": {
         "label": "核心改点与查重",
-        "accent": "#2563eb",
-        "accent_hover": "#1d4ed8",
-        "accent_active": "#1e40af",
-        "accent_fg": "#1d4ed8",
-        "soft_bg": "#eff6ff",
-        "soft_hover": "#dbeafe",
-        "soft_border": "#93c5fd",
-        "badge_bg": "#dbeafe",
-        "badge_fg": "#1e3a8a",
+        "accent": "#3D7A68",
+        "accent_hover": "#316555",
+        "accent_active": "#275345",
+        "accent_fg": "#2B5E4E",
+        "soft_bg": "#ECF4F1",
+        "soft_hover": "#DFECE7",
+        "soft_border": "#B7D3C9",
+        "badge_bg": "#E8F1EE",
+        "badge_fg": "#2B5E4E",
     },
     "final": {
         "label": "字数与分篇定稿",
-        "accent": "#059669",
-        "accent_hover": "#047857",
-        "accent_active": "#065f46",
-        "accent_fg": "#047857",
-        "soft_bg": "#ecfdf5",
-        "soft_hover": "#d1fae5",
-        "soft_border": "#6ee7b7",
-        "badge_bg": "#d1fae5",
-        "badge_fg": "#064e3b",
+        "accent": "#3D7A68",
+        "accent_hover": "#316555",
+        "accent_active": "#275345",
+        "accent_fg": "#2B5E4E",
+        "soft_bg": "#ECF4F1",
+        "soft_hover": "#DFECE7",
+        "soft_border": "#B7D3C9",
+        "badge_bg": "#EAEFF2",
+        "badge_fg": "#3B5868",
     },
     "media": {
         "label": "影视诗歌与质检",
-        "accent": "#7c3aed",
-        "accent_hover": "#6d28d9",
-        "accent_active": "#5b21b6",
-        "accent_fg": "#6d28d9",
-        "soft_bg": "#f5f3ff",
-        "soft_hover": "#ede9fe",
-        "soft_border": "#c4b5fd",
-        "badge_bg": "#ede9fe",
-        "badge_fg": "#4c1d95",
+        "accent": "#3D7A68",
+        "accent_hover": "#316555",
+        "accent_active": "#275345",
+        "accent_fg": "#2B5E4E",
+        "soft_bg": "#ECF4F1",
+        "soft_hover": "#DFECE7",
+        "soft_border": "#B7D3C9",
+        "badge_bg": "#EFEBF2",
+        "badge_fg": "#5B4B6A",
     },
     "config": {
         "label": "全局配置",
-        "accent": "#d97706",
-        "accent_hover": "#b45309",
-        "accent_active": "#92400e",
-        "accent_fg": "#b45309",
-        "soft_bg": "#fffbeb",
-        "soft_hover": "#fef3c7",
-        "soft_border": "#fcd34d",
-        "badge_bg": "#fef3c7",
-        "badge_fg": "#78350f",
+        "accent": "#3D7A68",
+        "accent_hover": "#316555",
+        "accent_active": "#275345",
+        "accent_fg": "#2B5E4E",
+        "soft_bg": "#ECF4F1",
+        "soft_hover": "#DFECE7",
+        "soft_border": "#B7D3C9",
+        "badge_bg": "#F3EFE8",
+        "badge_fg": "#6B5339",
     },
 }
 
@@ -123,35 +135,35 @@ def apply_workbench_ttk_styles(root: tk.Tk) -> ttk.Style:
 
     root.option_add("*Font", default_font)
     try:
-        root.configure(bg="#f1f5f9")
+        root.configure(bg="#F3F5F2")
     except Exception:
         pass
 
-    # Clean white card surface inside frames & LabelFrames; cool slate-100 workspace backdrop
+    # Clean white card surface inside frames & LabelFrames; warm alabaster workspace backdrop
     style.configure("TFrame", background="#ffffff")
-    style.configure("Workspace.TFrame", background="#f1f5f9")
-    style.configure("TPanedwindow", background="#f1f5f9")
+    style.configure("Workspace.TFrame", background="#F3F5F2")
+    style.configure("TPanedwindow", background="#F3F5F2")
     style.configure("Sash", sashthickness=max(5, int(round(6 * scale))))
 
-    style.configure("TLabelframe", background="#ffffff", bordercolor="#cbd5e1")
-    style.configure("TLabelframe.Label", font=bold_font, foreground="#1e40af", background="#ffffff")
-    style.configure("Final.TLabelframe", background="#ffffff", bordercolor="#a7f3d0")
-    style.configure("Final.TLabelframe.Label", font=bold_font, foreground="#047857", background="#ffffff")
-    style.configure("Media.TLabelframe", background="#ffffff", bordercolor="#ddd6fe")
-    style.configure("Media.TLabelframe.Label", font=bold_font, foreground="#5b21b6", background="#ffffff")
-    style.configure("Config.TLabelframe", background="#ffffff", bordercolor="#fde68a")
-    style.configure("Config.TLabelframe.Label", font=bold_font, foreground="#b45309", background="#ffffff")
+    style.configure("TLabelframe", background="#ffffff", bordercolor="#DFE4DF")
+    style.configure("TLabelframe.Label", font=bold_font, foreground="#2B5E4E", background="#ffffff")
+    style.configure("Final.TLabelframe", background="#ffffff", bordercolor="#DFE4DF")
+    style.configure("Final.TLabelframe.Label", font=bold_font, foreground="#3B5868", background="#ffffff")
+    style.configure("Media.TLabelframe", background="#ffffff", bordercolor="#DFE4DF")
+    style.configure("Media.TLabelframe.Label", font=bold_font, foreground="#5B4B6A", background="#ffffff")
+    style.configure("Config.TLabelframe", background="#ffffff", bordercolor="#DFE4DF")
+    style.configure("Config.TLabelframe.Label", font=bold_font, foreground="#6B5339", background="#ffffff")
 
-    style.configure("TLabel", background="#ffffff", foreground="#0f172a")
-    style.configure("Workspace.TLabel", background="#f1f5f9", foreground="#0f172a")
-    style.configure("TCheckbutton", background="#ffffff", foreground="#0f172a", font=default_font)
-    style.configure("TRadiobutton", background="#ffffff", foreground="#0f172a", font=default_font)
+    style.configure("TLabel", background="#ffffff", foreground="#1F2A26")
+    style.configure("Workspace.TLabel", background="#F3F5F2", foreground="#1F2A26")
+    style.configure("TCheckbutton", background="#ffffff", foreground="#1F2A26", font=default_font)
+    style.configure("TRadiobutton", background="#ffffff", foreground="#1F2A26", font=default_font)
 
     style.configure("TButton", font=default_font, padding=(10, 4))
     style.configure("Action.TButton", font=default_font, padding=(12, 5))
     style.configure("Compact.TButton", font=default_font, padding=(9, 3))
     style.configure("Primary.TButton", font=btn_font, padding=(14, 6))
-    style.configure("TNotebook", background="#f1f5f9", borderwidth=0)
+    style.configure("TNotebook", background="#F3F5F2", borderwidth=0)
     style.configure("TNotebook.Tab", font=tab_font, padding=(16, 7))
 
     # Tabless notebook layout used underneath SegmentedNotebookBar
@@ -166,19 +178,19 @@ def apply_workbench_ttk_styles(root: tk.Tk) -> ttk.Style:
         rowheight=row_h,
         background="#ffffff",
         fieldbackground="#ffffff",
-        foreground="#0f172a",
-        bordercolor="#cbd5e1",
+        foreground="#1F2A26",
+        bordercolor="#DFE4DF",
     )
     style.configure(
         "Treeview.Heading",
         font=bold_font,
         padding=(8, 5),
-        foreground="#1e293b",
+        foreground="#33413C",
     )
     style.map(
         "Treeview",
-        background=[("selected", "#dbeafe")],
-        foreground=[("selected", "#1e3a8a")],
+        background=[("selected", "#ECF4F1")],
+        foreground=[("selected", "#275345")],
     )
     return style
 
@@ -202,6 +214,7 @@ class ThemedActionButton(tk.Frame if IS_MAC else tk.Button):
         state: str = tk.NORMAL,
         **kwargs,
     ):
+        text = _clean_btn_text(text)
         pal = get_group_palette(group_key)
         self._variant = variant
         if variant == "primary":
@@ -295,6 +308,7 @@ class ThemedActionButton(tk.Frame if IS_MAC else tk.Button):
             self.bind("<Leave>", self._win_leave, add="+")
 
     def set_group_theme(self, group_key: str) -> None:
+        text = _clean_btn_text(text)
         pal = get_group_palette(group_key)
         if self._variant == "primary":
             self._bg_normal = pal["accent"]

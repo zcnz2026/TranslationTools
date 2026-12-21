@@ -250,7 +250,12 @@ try:
 except ImportError:
     _updater_mod = None
 
-RAW_APP_VERSION = "2.2.4"
+try:
+    from web_bridge import WorkbenchWebBridge
+except ImportError:
+    WorkbenchWebBridge = None  # type: ignore[assignment]
+
+RAW_APP_VERSION = "2.3.0"
 APP_VERSION = f"v{RAW_APP_VERSION}"
 check_for_updates = getattr(_updater_mod, "check_for_updates", None)
 download_and_apply_update = getattr(_updater_mod, "download_and_apply_update", None)
@@ -2314,6 +2319,32 @@ class ScatteredRevisionApp:
 
         self._upd_after_id = self.root.after(700, self._start_auto_update_check_async)
         self._net_check_after_id: str | None = self.root.after(250, self._periodic_network_health_tick)
+        self.web_bridge = None
+        if (
+            WorkbenchWebBridge is not None
+            and "--classic" not in sys.argv
+            and "--self-test" not in sys.argv
+            and str(self.root.state()) != "withdrawn"
+        ):
+            try:
+                _wb = WorkbenchWebBridge(self)
+                if _wb.attach_and_start():
+                    self.web_bridge = _wb
+            except Exception:
+                self.web_bridge = None
+
+    def _switch_to_modern_ui(self) -> None:
+        if getattr(self, "web_bridge", None) is not None and self.web_bridge.host is not None:
+            self.web_bridge.host.set_visible(True)
+            self.web_bridge.push_full_state()
+            return
+        if WorkbenchWebBridge is not None:
+            try:
+                _wb = WorkbenchWebBridge(self)
+                if _wb.attach_and_start():
+                    self.web_bridge = _wb
+            except Exception as ex:
+                messagebox.showwarning("提示", f"当前系统环境未能启用新版界面，将继续使用经典界面：{ex}")
 
     @staticmethod
     def _read_raw_settings_dict() -> dict:
@@ -3019,7 +3050,8 @@ class ScatteredRevisionApp:
     # ---------------- UI Construction ----------------
 
     def _build_ui(self):
-        outer = tk.Frame(self.root, bg="#ffffff")
+        outer = tk.Frame(self.root, bg="#F3F5F2")
+        self.outer_frame = outer
         outer.pack(fill=tk.BOTH, expand=True)
 
         try:
@@ -3028,22 +3060,22 @@ class ScatteredRevisionApp:
             dpi_scale = 1.0
         sidebar_w = int(round(212 * dpi_scale))
 
-        # Left Scalable Sidebar (DPI-scaled 212pt logical width, #f8fafc surface + crisp 1px #cbd5e1 right border)
-        self.sidebar = tk.Frame(outer, bg="#f8fafc", width=sidebar_w)
+        # Left Scalable Sidebar (DPI-scaled 212pt logical width, #F8F9F7 surface + crisp 1px #DFE4DF right border)
+        self.sidebar = tk.Frame(outer, bg="#F8F9F7", width=sidebar_w)
         self.sidebar.pack(side=tk.LEFT, fill=tk.Y)
         self.sidebar.pack_propagate(False)
 
-        tk.Frame(outer, bg="#cbd5e1", width=1).pack(side=tk.LEFT, fill=tk.Y)
+        tk.Frame(outer, bg="#DFE4DF", width=1).pack(side=tk.LEFT, fill=tk.Y)
 
         # Top Compact Brand Header
-        brand_box = tk.Frame(self.sidebar, bg="#f8fafc", padx=12, pady=12)
+        brand_box = tk.Frame(self.sidebar, bg="#F8F9F7", padx=12, pady=12)
         brand_box.pack(side=tk.TOP, fill=tk.X)
         tk.Label(
             brand_box,
             text=APP_VERSION,
             font=(MONO_FONT_FAMILY, _ui_pt(8), "bold"),
-            fg="#1d4ed8",
-            bg="#dbeafe",
+            fg="#3D7A68",
+            bg="#ECF4F1",
             padx=6,
             pady=1,
         ).pack(side=tk.RIGHT)
@@ -3051,8 +3083,8 @@ class ScatteredRevisionApp:
             brand_box,
             text="多语种整理工作台",
             font=(UI_FONT_FAMILY, _ui_pt(10), "bold"),
-            fg="#0f172a",
-            bg="#f8fafc",
+            fg="#1F2A26",
+            bg="#F8F9F7",
             anchor=tk.W,
         ).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
@@ -3215,6 +3247,17 @@ class ScatteredRevisionApp:
         top_inner.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
         # Pack right-side compact buttons FIRST so they never clip horizontally
+        if sys.platform == "win32":
+            self.top_modern_ui_btn = make_secondary_button(
+                top_inner,
+                text="切换新版界面",
+                group_key="core",
+                padx=10,
+                pady=3,
+                command=self._switch_to_modern_ui,
+            )
+            self.top_modern_ui_btn.pack(side=tk.RIGHT, padx=(6, 0))
+
         self.top_lang_btn = make_secondary_button(
             top_inner,
             text="🌐 语种库",
@@ -3382,52 +3425,52 @@ class ScatteredRevisionApp:
 
     _SIDEBAR_GROUP_THEMES = {
         "core": {
-            "hdr_bg": "#dbeafe",
-            "hdr_border": "#bfdbfe",
-            "hdr_bar": "#2563eb",
-            "hdr_fg": "#1e3a8a",
-            "act_bg": "#eff6ff",
-            "act_bar": "#2563eb",
-            "act_fg": "#1d4ed8",
-            "hov_bg": "#e0f2fe",
-            "hov_bar": "#60a5fa",
-            "idle_rail": "#bfdbfe",
+            "hdr_bg": "#E8F1EE",
+            "hdr_border": "#C5DCD3",
+            "hdr_bar": "#3D7A68",
+            "hdr_fg": "#2B5E4E",
+            "act_bg": "#FFFFFF",
+            "act_bar": "#3D7A68",
+            "act_fg": "#3D7A68",
+            "hov_bg": "#EDF2EF",
+            "hov_bar": "#75A898",
+            "idle_rail": "#D5E2DD",
         },
         "final": {
-            "hdr_bg": "#d1fae5",
-            "hdr_border": "#a7f3d0",
-            "hdr_bar": "#059669",
-            "hdr_fg": "#064e3b",
-            "act_bg": "#ecfdf5",
-            "act_bar": "#059669",
-            "act_fg": "#047857",
-            "hov_bg": "#dcfce7",
-            "hov_bar": "#34d399",
-            "idle_rail": "#a7f3d0",
+            "hdr_bg": "#EAEFF2",
+            "hdr_border": "#CCD8E0",
+            "hdr_bar": "#5A788A",
+            "hdr_fg": "#3B5868",
+            "act_bg": "#FFFFFF",
+            "act_bar": "#3D7A68",
+            "act_fg": "#3D7A68",
+            "hov_bg": "#EDF2EF",
+            "hov_bar": "#75A898",
+            "idle_rail": "#D5DCE0",
         },
         "media": {
-            "hdr_bg": "#ede9fe",
-            "hdr_border": "#ddd6fe",
-            "hdr_bar": "#7c3aed",
-            "hdr_fg": "#4c1d95",
-            "act_bg": "#f5f3ff",
-            "act_bar": "#7c3aed",
-            "act_fg": "#6d28d9",
-            "hov_bg": "#ede9fe",
-            "hov_bar": "#a78bfa",
-            "idle_rail": "#ddd6fe",
+            "hdr_bg": "#EFEBF2",
+            "hdr_border": "#D9D0E0",
+            "hdr_bar": "#7D6B8D",
+            "hdr_fg": "#5B4B6A",
+            "act_bg": "#FFFFFF",
+            "act_bar": "#3D7A68",
+            "act_fg": "#3D7A68",
+            "hov_bg": "#EDF2EF",
+            "hov_bar": "#75A898",
+            "idle_rail": "#DDD7E3",
         },
         "config": {
-            "hdr_bg": "#fef3c7",
-            "hdr_border": "#fde68a",
-            "hdr_bar": "#d97706",
-            "hdr_fg": "#78350f",
-            "act_bg": "#fffbeb",
-            "act_bar": "#d97706",
-            "act_fg": "#b45309",
-            "hov_bg": "#fef3c7",
-            "hov_bar": "#fbbf24",
-            "idle_rail": "#fde68a",
+            "hdr_bg": "#F3EFE8",
+            "hdr_border": "#E2D7C6",
+            "hdr_bar": "#9A7B56",
+            "hdr_fg": "#6B5339",
+            "act_bg": "#FFFFFF",
+            "act_bar": "#3D7A68",
+            "act_fg": "#3D7A68",
+            "hov_bg": "#EDF2EF",
+            "hov_bar": "#75A898",
+            "idle_rail": "#E3DCD1",
         },
     }
 
@@ -10480,6 +10523,11 @@ class ScatteredRevisionApp:
                     self.root.after_cancel(aid)
                 except Exception:
                     pass
+        if getattr(self, "web_bridge", None) is not None:
+            try:
+                self.web_bridge.shutdown()
+            except Exception:
+                pass
         try:
             self.dnd.unhook()
         except Exception:
@@ -10505,14 +10553,27 @@ def _run_frozen_self_test() -> int:
     from ai_client import format_friendly_api_error as _ai_friendly_err
     from ai_client import local_align_col3_spans
 
-    if RAW_APP_VERSION != "2.2.4":
-        raise RuntimeError(f"RAW_APP_VERSION expected '2.2.4', got {RAW_APP_VERSION!r}")
+    if RAW_APP_VERSION != "2.3.0":
+        raise RuntimeError(f"RAW_APP_VERSION expected '2.3.0', got {RAW_APP_VERSION!r}")
 
     is_frozen = bool(getattr(sys, "frozen", False))
     if is_frozen and hasattr(sys, "_MEIPASS"):
         bundled_cfg = Path(sys._MEIPASS) / "resources" / "config.json"
         if not bundled_cfg.is_file():
             raise FileNotFoundError(f"Bundled config.json missing inside EXE: {bundled_cfg}")
+        for _wui_rel in ("index.html", "styles.css", "app.js"):
+            _wui_p = Path(sys._MEIPASS) / "resources" / "web_ui" / _wui_rel
+            if not _wui_p.is_file():
+                raise FileNotFoundError(f"Bundled web_ui asset missing inside EXE: {_wui_p}")
+        if sys.platform == "win32":
+            _wv_dll = Path(sys._MEIPASS) / "resources" / "WebView2Loader.dll"
+            if not _wv_dll.is_file():
+                raise FileNotFoundError(f"Bundled WebView2Loader.dll missing inside EXE: {_wv_dll}")
+
+    import web_host as _wh_test
+    import web_bridge as _wb_test
+    if not callable(getattr(_wh_test, "resolve_web_ui_index_html", None)) or getattr(_wb_test, "WorkbenchWebBridge", None) is None:
+        raise RuntimeError("web_host / web_bridge symbols missing in self-test")
 
     if not callable(getattr(library_index, "ensure_library_index", None)):
         raise RuntimeError("library_index.ensure_library_index missing in self-test")
@@ -10682,7 +10743,7 @@ def _run_frozen_self_test() -> int:
             raise RuntimeError("pipeline.resolve_sc1_input_docx_list missing in self-test")
 
         upd_ver = str(getattr(_upd_test, "APP_VERSION", "")).lstrip("vV")
-        expected_vers = ("2.2.4",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0", "2.0.1", "2.0.2", "2.0.3", "2.0.4", "2.0.5", "2.0.6", "2.0.7", "2.0.8", "2.0.9", "2.1.0", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.1.9", "2.2.0", "2.2.1", "2.2.2", "2.2.3", "2.2.4")
+        expected_vers = ("2.3.0",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0", "2.0.1", "2.0.2", "2.0.3", "2.0.4", "2.0.5", "2.0.6", "2.0.7", "2.0.8", "2.0.9", "2.1.0", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.1.9", "2.2.0", "2.2.1", "2.2.2", "2.2.3", "2.2.4", "2.3.0")
         if upd_ver not in expected_vers:
             raise RuntimeError(f"updater.APP_VERSION mismatch: {getattr(_upd_test, 'APP_VERSION', None)!r}")
         if is_frozen or (base_d / "typeset_registrar.py").is_file():

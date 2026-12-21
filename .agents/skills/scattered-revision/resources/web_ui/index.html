@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>多语种整理工作台</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Left Navigation Sidebar -->
+    <aside class="sidebar">
+      <div class="brand-bar">
+        <div class="brand-title">
+          <span class="brand-logo" aria-hidden="true">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18M3 12h18"/><rect x="4" y="4" width="16" height="16" rx="3"/></svg>
+          </span>
+          <span>多语种整理工作台</span>
+        </div>
+        <span id="sidebarVersion" class="ver-pill">v2.3.0</span>
+      </div>
+
+      <nav id="sidebarNav" class="nav-scroll" aria-label="主功能导航"></nav>
+
+      <div class="sidebar-footer">
+        <div class="sidebar-hint">支持拖拽文件或文件夹至对应栏位</div>
+        <div class="footer-row">
+          <button type="button" class="btn btn-sm" style="flex:1;" onclick="openUpdateModal()">检查更新</button>
+          <div id="netBadge" class="net-pill net-ok" onclick="sendAction('check_network')" title="点击立即重新检测网络连接">
+            <span class="status-dot"></span>
+            <span id="netText">网络正常</span>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Right Content Area -->
+    <main class="main-area">
+      <!-- Global Top Header -->
+      <header class="top-header">
+        <div class="top-title-wrap">
+          <span class="top-accent-bar"></span>
+          <span id="topGroupTag" class="top-group-tag">核心改点与查重</span>
+          <h1 id="topPageTitle" class="top-page-title">零散改点整理</h1>
+        </div>
+        <div class="top-right-tools">
+          <span id="indexingBadge" class="indexing-pill hidden">正在后台建库...</span>
+          <span id="topStatusSummary" class="top-status-summary" onclick="switchTab('settings')" title="点击前往系统设置">模型: gemini-3.5-flash-lite | Key: 0 个</span>
+          <button type="button" class="btn btn-sm" onclick="sendAction('clear_caches')" title="清理内存与本地索引缓存">清理缓存</button>
+          <button type="button" class="btn btn-sm btn-secondary" onclick="openLangModal()">语种库</button>
+          <button type="button" class="btn btn-sm" onclick="switchTab('settings')">系统设置</button>
+        </div>
+      </header>
+
+      <!-- Auto-Update Notification Banner (hidden unless update found) -->
+      <div id="updateBanner" class="update-banner hidden">
+        <span id="updateBannerText" style="font-weight:700;color:var(--primary);">发现新版本，支持一键校验签名并自动热更新</span>
+        <div style="display:flex;gap:6px;">
+          <button type="button" class="btn btn-sm btn-primary" style="padding:4px 12px;font-size:12px;" onclick="openUpdateModal()">查看说明并立即更新</button>
+          <button type="button" class="btn btn-sm" onclick="document.getElementById('updateBanner').classList.add('hidden')">关闭</button>
+        </div>
+      </div>
+
+      <!-- Active Page Viewport -->
+      <section id="pageViewport" class="page-viewport"></section>
+    </main>
+  </div>
+
+  <!-- Unified Native Modal Dialog Host -->
+  <dialog id="modalRoot" class="modal-dialog" closedby="any" aria-labelledby="modalTitle"></dialog>
+
+  <script src="./app.js"></script>
+</body>
+</html>
