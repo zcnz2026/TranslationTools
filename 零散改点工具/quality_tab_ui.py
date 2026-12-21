@@ -37,6 +37,16 @@ from lang_registry import (
     resolve_combo_to_code,
 )
 from security_utils import open_path_in_os
+from ui_theme import (
+    SegmentedNotebookBar,
+    ThemedProgressBar,
+    append_semantic_log,
+    make_primary_button,
+    make_secondary_button,
+    make_subtle_button,
+    make_themed_drop_banner,
+    style_semantic_log_widget,
+)
 import win_dnd
 
 _UI_FONT = "PingFang SC" if sys.platform == "darwin" else "Microsoft YaHei UI"
@@ -45,30 +55,7 @@ _PT_9 = 12 if sys.platform == "darwin" else 9
 
 
 def _make_drop_banner(parent: tk.Misc, text: str, on_click: Callable[[], None]) -> tk.Frame:
-    zone = tk.Frame(
-        parent,
-        bg="#eff6ff",
-        highlightbackground="#93c5fd",
-        highlightthickness=1,
-        padx=12,
-        pady=6,
-        cursor="hand2",
-    )
-    lbl = tk.Label(
-        zone,
-        text=text,
-        font=(_UI_FONT, _PT_9, "bold"),
-        fg="#1d4ed8",
-        bg="#eff6ff",
-        anchor=tk.W,
-        cursor="hand2",
-    )
-    lbl.pack(fill=tk.X)
-    zone.bind("<Button-1>", lambda _e: on_click())
-    lbl.bind("<Button-1>", lambda _e: on_click())
-    zone.bind("<Enter>", lambda _e: (zone.configure(bg="#dbeafe"), lbl.configure(bg="#dbeafe")))
-    zone.bind("<Leave>", lambda _e: (zone.configure(bg="#eff6ff"), lbl.configure(bg="#eff6ff")))
-    return zone
+    return make_themed_drop_banner(parent, text=text, on_click=on_click, group_key="media")
 
 
 def _bind_drop_target(dnd_obj: Any, widget: Optional[tk.Misc], callback: Callable[[List[Path]], None]) -> None:
@@ -548,37 +535,53 @@ class QualitySuiteTabPanel:
         pw.add(bot_box, weight=2)
 
         self.sub_nb = ttk.Notebook(top_box)
-        self.sub_nb.pack(fill=tk.BOTH, expand=True)
 
-        tab_qa = ttk.Frame(self.sub_nb, padding=8)
-        tab_perf = ttk.Frame(self.sub_nb, padding=8)
-        tab_punct = ttk.Frame(self.sub_nb, padding=8)
+        tab_qa = ttk.Frame(self.sub_nb, padding=10)
+        tab_perf = ttk.Frame(self.sub_nb, padding=10)
+        tab_punct = ttk.Frame(self.sub_nb, padding=10)
         self.sub_nb.add(tab_qa, text="  术语/俗语/圣经一致性巡检  ")
         self.sub_nb.add(tab_perf, text="  复杂语种 Word 防卡顿优化  ")
         self.sub_nb.add(tab_punct, text="  📐 多语种标点与正则检查  ")
         self.sub_nb.bind("<<NotebookTabChanged>>", self._on_subtab_switched)
+
+        self.seg_bar = SegmentedNotebookBar(top_box, self.sub_nb, group_key="media")
+        self.seg_bar.pack(fill=tk.X, pady=(0, 4))
+        self.sub_nb.pack(fill=tk.BOTH, expand=True)
 
         self._build_qa_tab(tab_qa)
         self._build_perf_tab(tab_perf)
         self._build_punct_tab(tab_punct)
 
         # Bottom Progress + Log Panel
-        prog_row = ttk.Frame(bot_box)
-        prog_row.pack(fill=tk.X, pady=(6, 4))
-        ttk.Label(prog_row, textvariable=self.stage_var, foreground="#334155").pack(side=tk.LEFT)
-        ttk.Button(prog_row, text="清空", width=6, command=self.reset_state).pack(side=tk.RIGHT, padx=(6, 0))
-        self.open_out_btn = ttk.Button(prog_row, text="📂 打开输出目录", command=self._open_last_output)
-        self.open_out_btn.pack(side=tk.RIGHT)
+        bot_card = ttk.LabelFrame(bot_box, style="Media.TLabelframe", text=" 巡检 / 防卡顿优化实时进度与运行日志 ", padding=8)
+        bot_card.pack(fill=tk.BOTH, expand=True, pady=(4, 0))
 
-        ttk.Progressbar(bot_box, variable=self.progress_var, maximum=100.0).pack(fill=tk.X, pady=(0, 4))
+        self.pct_timer_var = tk.StringVar(value="0%")
+        prog_row = ttk.Frame(bot_card)
+        prog_row.pack(fill=tk.X, pady=(0, 4))
+        ttk.Label(prog_row, textvariable=self.stage_var, foreground="#6d28d9", font=(_UI_FONT, _PT_9, "bold")).pack(side=tk.LEFT)
+        make_subtle_button(prog_row, text="清空", padx=8, pady=3, command=self.reset_state).pack(side=tk.RIGHT, padx=(6, 0))
+        self.open_out_btn = make_secondary_button(prog_row, text="📂 打开输出目录", group_key="media", padx=10, pady=3, command=self._open_last_output)
+        self.open_out_btn.pack(side=tk.RIGHT)
+        ttk.Label(prog_row, textvariable=self.pct_timer_var, foreground="#0f172a", font=(_MONO_FONT, _PT_9, "bold")).pack(side=tk.RIGHT, padx=(8, 10))
+
+        ThemedProgressBar(
+            bot_card,
+            variable=self.progress_var,
+            maximum=100.0,
+            group_key="media",
+            pct_timer_var=self.pct_timer_var,
+            auto_timer=True,
+        ).pack(fill=tk.X, pady=(0, 6))
 
         self.log_box = scrolledtext.ScrolledText(
-            bot_box,
+            bot_card,
             height=8,
             font=(_MONO_FONT, _PT_9),
             wrap=tk.WORD,
             state=tk.DISABLED,
         )
+        style_semantic_log_widget(self.log_box)
         self.log_box.pack(fill=tk.BOTH, expand=True)
 
     def _build_qa_tab(self, parent: ttk.Frame) -> None:
@@ -664,13 +667,14 @@ class QualitySuiteTabPanel:
 
         # Row 7: Run button
         act_row = ttk.Frame(parent)
-        act_row.grid(row=7, column=0, columnspan=3, sticky=tk.EW, pady=(8, 0))
-        self.btn_qa_run = ttk.Button(
+        act_row.grid(row=7, column=0, columnspan=3, sticky=tk.EW, pady=(8, 2))
+        self.btn_qa_run = make_primary_button(
             act_row,
             text="🚀 开始一致性巡检（生成 一致性巡检报告.xlsx + .docx）",
+            group_key="media",
             command=self._run_consistency_qa,
         )
-        self.btn_qa_run.pack(side=tk.LEFT)
+        self.btn_qa_run.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
     def _build_perf_tab(self, parent: ttk.Frame) -> None:
         parent.columnconfigure(1, weight=1)
@@ -742,13 +746,14 @@ class QualitySuiteTabPanel:
         )
 
         act_row = ttk.Frame(parent)
-        act_row.grid(row=4, column=0, columnspan=3, sticky=tk.EW, pady=(8, 0))
-        self.btn_perf_run = ttk.Button(
+        act_row.grid(row=4, column=0, columnspan=3, sticky=tk.EW, pady=(8, 2))
+        self.btn_perf_run = make_primary_button(
             act_row,
             text="⚡ 开始无损防卡顿瘦身优化（输出前自动强校验可见文本 100% 一致）",
+            group_key="media",
             command=self._run_perf_opt,
         )
-        self.btn_perf_run.pack(side=tk.LEFT)
+        self.btn_perf_run.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
     def _build_punct_tab(self, parent: ttk.Frame) -> None:
         parent.columnconfigure(1, weight=1)
@@ -795,13 +800,14 @@ class QualitySuiteTabPanel:
         )
 
         act_row = ttk.Frame(parent)
-        act_row.grid(row=4, column=0, columnspan=3, sticky=tk.EW, pady=(8, 0))
-        self.btn_punct_run = ttk.Button(
+        act_row.grid(row=4, column=0, columnspan=3, sticky=tk.EW, pady=(8, 2))
+        self.btn_punct_run = make_primary_button(
             act_row,
             text="🚀 开始多语种标点与正则检查（生成 .docx + .xlsx 检查报告）",
+            group_key="media",
             command=self._run_punct_regex_qa,
         )
-        self.btn_punct_run.pack(side=tk.LEFT)
+        self.btn_punct_run.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
     # ---------------- Drag & Drop Wiring ----------------
 
@@ -980,10 +986,7 @@ class QualitySuiteTabPanel:
 
     def _append_log(self, msg: str) -> None:
         def _do() -> None:
-            self.log_box.configure(state=tk.NORMAL)
-            self.log_box.insert(tk.END, msg + "\n")
-            self.log_box.see(tk.END)
-            self.log_box.configure(state=tk.DISABLED)
+            append_semantic_log(self.log_box, msg)
 
         self._ui_root().after(0, _do)
 

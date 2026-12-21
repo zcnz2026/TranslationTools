@@ -30,6 +30,13 @@ from lang_registry import (
     resolve_combo_to_code,
 )
 from security_utils import open_path_in_os
+from ui_theme import (
+    ThemedProgressBar,
+    append_semantic_log,
+    make_primary_button,
+    make_themed_drop_banner,
+    style_semantic_log_widget,
+)
 import win_dnd as _win_dnd_mod
 
 
@@ -103,30 +110,7 @@ def _call_compatible(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
 
 
 def _make_drop_banner(parent: tk.Misc, text: str, on_click: Callable[[], None]) -> tk.Frame:
-    zone = tk.Frame(
-        parent,
-        bg="#eff6ff",
-        highlightbackground="#93c5fd",
-        highlightthickness=1,
-        padx=12,
-        pady=6,
-        cursor="hand2",
-    )
-    lbl = tk.Label(
-        zone,
-        text=text,
-        font=(_UI_FONT, _PT_9, "bold"),
-        fg="#1d4ed8",
-        bg="#eff6ff",
-        anchor=tk.W,
-        cursor="hand2",
-    )
-    lbl.pack(fill=tk.X)
-    zone.bind("<Button-1>", lambda _e: on_click())
-    lbl.bind("<Button-1>", lambda _e: on_click())
-    zone.bind("<Enter>", lambda _e: (zone.configure(bg="#dbeafe"), lbl.configure(bg="#dbeafe")))
-    zone.bind("<Leave>", lambda _e: (zone.configure(bg="#eff6ff"), lbl.configure(bg="#eff6ff")))
-    return zone
+    return make_themed_drop_banner(parent, text=text, on_click=on_click, group_key="final")
 
 
 def _register_dnd_widget(dnd: Any, widget: Optional[tk.Misc], callback: Callable[[List[Path]], None]) -> None:
@@ -163,25 +147,8 @@ def _make_run_button(
     text: str,
     command: Callable[[], None],
 ) -> tk.Widget:
-    """Create a royal-blue primary CTA button matching `app_gui._make_primary_btn` with clean fallback."""
-    app_mod = sys.modules.get(getattr(app.__class__, "__module__", ""), None)
-    primary_factory = getattr(app_mod, "_make_primary_btn", None) if app_mod is not None else None
-    if callable(primary_factory):
-        try:
-            return primary_factory(
-                parent,
-                text=text,
-                padx=18,
-                pady=6,
-                font=(_UI_FONT, _PT_10, "bold"),
-                command=command,
-            )
-        except Exception:
-            pass
-    try:
-        return ttk.Button(parent, text=text, style="Primary.TButton", command=command)
-    except Exception:
-        return ttk.Button(parent, text=text, command=command)
+    """Create an emerald-themed primary CTA button matching the Finalize group."""
+    return make_primary_button(parent, text=text, command=command, group_key="final", padx=18, pady=7)
 
 
 class BookUpdateTabPanel:
@@ -626,11 +593,11 @@ class BookUpdateTabPanel:
             foreground="#1d4ed8",
         ).pack(side=tk.RIGHT)
 
-        ttk.Progressbar(
+        ThemedProgressBar(
             prog_right,
             variable=self.progress_var,
             maximum=100.0,
-            mode="determinate",
+            group_key="final",
         ).pack(fill=tk.X, pady=(3, 0))
 
         # 4. Real-Time Log Pane (Lower Resizable Pane)
@@ -664,6 +631,7 @@ class BookUpdateTabPanel:
             wrap=tk.WORD,
             state=tk.DISABLED,
         )
+        style_semantic_log_widget(self.log_box)
         self.log_box.pack(fill=tk.BOTH, expand=True)
         self._append_log_sync(
             "提示：支持选入「待更新多卷单语书」+「最新三语总库」+「旧版引文底表(.csv/.xlsx) 或 旧版Word总库文件夹」；"
@@ -1339,10 +1307,7 @@ class BookUpdateTabPanel:
     def _append_log_sync(self, msg: str) -> None:
         if not hasattr(self, "log_box"):
             return
-        self.log_box.configure(state=tk.NORMAL)
-        self.log_box.insert(tk.END, msg + "\n")
-        self.log_box.see(tk.END)
-        self.log_box.configure(state=tk.DISABLED)
+        append_semantic_log(self.log_box, msg)
 
     def _append_log(self, msg: str) -> None:
         self._ui_after(lambda m=msg: self._append_log_sync(m))

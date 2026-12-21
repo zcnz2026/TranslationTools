@@ -22,6 +22,15 @@ from proofread_ingester import run_proofread_ingestion_pipeline
 from quality_tab_ui import open_punct_regex_manager_dialog
 from security_utils import open_path_in_os
 from sheets_reader import ColumnMappingConfig, GoogleOAuthManager, expand_link_manifest_file
+from ui_theme import (
+    SegmentedNotebookBar,
+    ThemedProgressBar,
+    append_semantic_log,
+    make_primary_button,
+    make_secondary_button,
+    make_themed_drop_banner,
+    style_semantic_log_widget,
+)
 from win_dnd import WinFileDropManager
 
 _UI_FONT = "PingFang SC" if sys.platform == "darwin" else "Microsoft YaHei UI"
@@ -124,30 +133,7 @@ def _center_and_fit_dialog(
 
 
 def _make_drop_banner(parent: tk.Misc, text: str, on_click) -> tk.Frame:
-    zone = tk.Frame(
-        parent,
-        bg="#eff6ff",
-        highlightbackground="#93c5fd",
-        highlightthickness=1,
-        padx=12,
-        pady=6,
-        cursor="hand2",
-    )
-    lbl = tk.Label(
-        zone,
-        text=text,
-        font=(_UI_FONT, _PT_9, "bold"),
-        fg="#1d4ed8",
-        bg="#eff6ff",
-        anchor=tk.W,
-        cursor="hand2",
-    )
-    lbl.pack(fill=tk.X)
-    zone.bind("<Button-1>", lambda _e: on_click())
-    lbl.bind("<Button-1>", lambda _e: on_click())
-    zone.bind("<Enter>", lambda _e: (zone.configure(bg="#dbeafe"), lbl.configure(bg="#dbeafe")))
-    zone.bind("<Leave>", lambda _e: (zone.configure(bg="#eff6ff"), lbl.configure(bg="#eff6ff")))
-    return zone
+    return make_themed_drop_banner(parent, text=text, on_click=on_click, group_key="core")
 
 
 class GoogleOAuthDialog(tk.Toplevel):
@@ -477,13 +463,13 @@ class IngestTabPanel:
         pw.add(bot_box, weight=2)
 
         # Shared utility bar (OAuth 2.0 JSON + Column Mapping)
-        util_bar = ttk.Frame(top_box)
+        util_bar = ttk.Frame(top_box, padding=(8, 6))
         util_bar.pack(fill=tk.X, pady=(0, 6))
-        ttk.Label(util_bar, textvariable=self.oauth_status_var, foreground="#1d4ed8").pack(side=tk.LEFT)
-        ttk.Button(util_bar, text="🔑 导入 JSON 并授权 Google 账户", command=self._open_oauth_dialog).pack(
+        ttk.Label(util_bar, textvariable=self.oauth_status_var, foreground="#1d4ed8", font=(_UI_FONT, _PT_9, "bold")).pack(side=tk.LEFT)
+        make_secondary_button(util_bar, text="🔑 Google 授权", group_key="core", padx=10, pady=3, command=self._open_oauth_dialog).pack(
             side=tk.LEFT, padx=(10, 6)
         )
-        ttk.Button(util_bar, text="⚙️ 自定义通读表列名", command=self._open_col_dialog).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Button(util_bar, text="⚙️ 自定义列名", style="Compact.TButton", command=self._open_col_dialog).pack(side=tk.LEFT, padx=(0, 8))
         ttk.Checkbutton(
             util_bar,
             text="入库后按语种正则检查标点",
@@ -492,39 +478,56 @@ class IngestTabPanel:
         ).pack(side=tk.LEFT, padx=(0, 4))
         ttk.Button(
             util_bar,
-            text="📐 语种标点正则库(可导入正则文档)...",
+            text="📐 标点正则库...",
+            style="Compact.TButton",
             command=self._open_punct_regex_dialog,
         ).pack(side=tk.LEFT)
 
-        # Sub-notebook for 3A & 3B
+        # Sub-notebook for 3A & 3B + High-contrast Segmented Tab Bar
         self.sub_nb = ttk.Notebook(top_box)
-        self.sub_nb.pack(fill=tk.BOTH, expand=True)
 
-        tab_3a = ttk.Frame(self.sub_nb, padding=8)
-        tab_3b = ttk.Frame(self.sub_nb, padding=8)
+        tab_3a = ttk.Frame(self.sub_nb, padding=10)
+        tab_3b = ttk.Frame(self.sub_nb, padding=10)
         self.sub_nb.add(tab_3a, text="  3A. 改点返稿入库（发稿 + 回稿）  ")
         self.sub_nb.add(tab_3b, text="  3B. 通读定稿入库（Google Sheets / Excel）  ")
         self.sub_nb.bind("<<NotebookTabChanged>>", self._on_subtab_switched)
+
+        self.seg_bar = SegmentedNotebookBar(top_box, self.sub_nb, group_key="core")
+        self.seg_bar.pack(fill=tk.X, pady=(0, 4))
+        self.sub_nb.pack(fill=tk.BOTH, expand=True)
 
         self._build_3a_tab(tab_3a)
         self._build_3b_tab(tab_3b)
 
         # Bottom Progress + Log Panel
-        prog_row = ttk.Frame(bot_box)
-        prog_row.pack(fill=tk.X, pady=(6, 4))
-        ttk.Label(prog_row, textvariable=self.stage_var, foreground="#334155").pack(side=tk.LEFT)
-        self.open_out_btn = ttk.Button(prog_row, text="📂 打开输出目录", command=self._open_last_output)
-        self.open_out_btn.pack(side=tk.RIGHT)
+        bot_card = ttk.LabelFrame(bot_box, text=" 实时入库进度、自检结果与运行日志 ", padding=8)
+        bot_card.pack(fill=tk.BOTH, expand=True, pady=(4, 0))
 
-        ttk.Progressbar(bot_box, variable=self.progress_var, maximum=100.0).pack(fill=tk.X, pady=(0, 4))
+        self.pct_timer_var = tk.StringVar(value="0%")
+        prog_row = ttk.Frame(bot_card)
+        prog_row.pack(fill=tk.X, pady=(0, 4))
+        ttk.Label(prog_row, textvariable=self.stage_var, foreground="#1d4ed8", font=(_UI_FONT, _PT_9, "bold")).pack(side=tk.LEFT)
+        self.open_out_btn = make_secondary_button(prog_row, text="📂 打开输出目录", group_key="core", padx=10, pady=3, command=self._open_last_output)
+        self.open_out_btn.pack(side=tk.RIGHT)
+        ttk.Label(prog_row, textvariable=self.pct_timer_var, foreground="#0f172a", font=(_MONO_FONT, _PT_9, "bold")).pack(side=tk.RIGHT, padx=(8, 10))
+
+        ThemedProgressBar(
+            bot_card,
+            variable=self.progress_var,
+            maximum=100.0,
+            group_key="core",
+            pct_timer_var=self.pct_timer_var,
+            auto_timer=True,
+        ).pack(fill=tk.X, pady=(0, 6))
 
         self.log_box = scrolledtext.ScrolledText(
-            bot_box,
+            bot_card,
             height=8,
             font=(_MONO_FONT, _PT_9),
             wrap=tk.WORD,
             state=tk.DISABLED,
         )
+        style_semantic_log_widget(self.log_box)
         self.log_box.pack(fill=tk.BOTH, expand=True)
 
     def _build_3a_tab(self, parent: ttk.Frame):
@@ -609,11 +612,21 @@ class IngestTabPanel:
 
         # Row 9: Action buttons
         act_row = ttk.Frame(parent)
-        act_row.grid(row=9, column=0, columnspan=3, sticky=tk.EW, pady=(8, 0))
-        self.btn_3a_check = ttk.Button(act_row, text="🔍 仅执行验收检查（输出报告与带批注痕迹稿）", command=lambda: self._run_3a(check_only=True))
-        self.btn_3a_check.pack(side=tk.LEFT, padx=(0, 10))
-        self.btn_3a_run = ttk.Button(act_row, text="🚀 一键验收并入库（生成 改前 / 改后 / 修订稿）", command=lambda: self._run_3a(check_only=False))
-        self.btn_3a_run.pack(side=tk.LEFT)
+        act_row.grid(row=9, column=0, columnspan=3, sticky=tk.EW, pady=(10, 2))
+        self.btn_3a_run = make_primary_button(
+            act_row,
+            text="🚀 一键验收并入库（生成 改前 / 改后 / 修订稿 / 自检汇总）",
+            group_key="core",
+            command=lambda: self._run_3a(check_only=False),
+        )
+        self.btn_3a_run.pack(side=tk.LEFT, padx=(0, 10))
+        self.btn_3a_check = make_secondary_button(
+            act_row,
+            text="🔍 仅执行验收检查（输出报告与带批注痕迹稿）",
+            group_key="core",
+            command=lambda: self._run_3a(check_only=True),
+        )
+        self.btn_3a_check.pack(side=tk.LEFT)
 
     def _build_3b_tab(self, parent: ttk.Frame):
         parent.columnconfigure(1, weight=1)
@@ -657,9 +670,10 @@ class IngestTabPanel:
             variable=self.pr_enable_ai_var,
             command=self._save_app_settings,
         ).pack(side=tk.LEFT, padx=(0, 12))
-        self.btn_3b_run = ttk.Button(
+        self.btn_3b_run = make_primary_button(
             act_row,
             text="🚀 开始通读定稿入库（提取 → 质检 → 精确替换 → 全篇核对）",
+            group_key="core",
             command=self._run_3b,
         )
         self.btn_3b_run.pack(side=tk.RIGHT)
@@ -958,10 +972,7 @@ class IngestTabPanel:
 
     def _append_log(self, msg: str):
         def _do():
-            self.log_box.configure(state=tk.NORMAL)
-            self.log_box.insert(tk.END, msg + "\n")
-            self.log_box.see(tk.END)
-            self.log_box.configure(state=tk.DISABLED)
+            append_semantic_log(self.log_box, msg)
 
         self.parent.after(0, _do)
 

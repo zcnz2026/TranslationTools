@@ -26,6 +26,15 @@ from hymn_base_ingester import (
 )
 from security_utils import open_path_in_os
 from sheets_reader import GoogleOAuthManager
+from ui_theme import (
+    ThemedProgressBar,
+    append_semantic_log,
+    make_primary_button,
+    make_secondary_button,
+    make_subtle_button,
+    make_themed_drop_banner,
+    style_semantic_log_widget,
+)
 
 try:
     from ingest_tab_ui import GoogleOAuthDialog
@@ -38,30 +47,7 @@ _PT_9 = 12 if sys.platform == "darwin" else 9
 
 
 def _make_drop_banner(parent: tk.Misc, text: str, on_click: Callable[[], None]) -> tk.Frame:
-    zone = tk.Frame(
-        parent,
-        bg="#eff6ff",
-        highlightbackground="#93c5fd",
-        highlightthickness=1,
-        padx=12,
-        pady=6,
-        cursor="hand2",
-    )
-    lbl = tk.Label(
-        zone,
-        text=text,
-        font=(_UI_FONT, _PT_9, "bold"),
-        fg="#1d4ed8",
-        bg="#eff6ff",
-        anchor=tk.W,
-        cursor="hand2",
-    )
-    lbl.pack(fill=tk.X)
-    zone.bind("<Button-1>", lambda _e: on_click())
-    lbl.bind("<Button-1>", lambda _e: on_click())
-    zone.bind("<Enter>", lambda _e: (zone.configure(bg="#dbeafe"), lbl.configure(bg="#dbeafe")))
-    zone.bind("<Leave>", lambda _e: (zone.configure(bg="#eff6ff"), lbl.configure(bg="#eff6ff")))
-    return zone
+    return make_themed_drop_banner(parent, text=text, on_click=on_click, group_key="media")
 
 
 class HymnColumnMappingDialog(tk.Toplevel):
@@ -248,13 +234,13 @@ class HymnBaseIngestTabPanel:
         pw.add(bot_box, weight=2)
 
         # Shared utility bar (Google OAuth + Language)
-        util_bar = ttk.Frame(top_box)
+        util_bar = ttk.Frame(top_box, padding=(4, 2))
         util_bar.pack(fill=tk.X, pady=(0, 6))
-        ttk.Label(util_bar, textvariable=self.oauth_status_var, foreground="#1d4ed8").pack(side=tk.LEFT)
-        ttk.Button(util_bar, text="🔑 Google OAuth 授权", command=self._open_oauth_dialog).pack(
+        ttk.Label(util_bar, textvariable=self.oauth_status_var, foreground="#6d28d9", font=(_UI_FONT, _PT_9, "bold")).pack(side=tk.LEFT)
+        make_secondary_button(util_bar, text="🔑 Google OAuth 授权", group_key="media", padx=10, pady=3, command=self._open_oauth_dialog).pack(
             side=tk.LEFT, padx=(10, 6)
         )
-        ttk.Button(util_bar, text="⚙️ 自定义列名", command=self._open_col_mapping_dialog).pack(
+        ttk.Button(util_bar, text="⚙️ 自定义列名", style="Compact.TButton", command=self._open_col_mapping_dialog).pack(
             side=tk.LEFT, padx=(0, 12)
         )
         ttk.Label(util_bar, text="目标语种：").pack(side=tk.LEFT)
@@ -304,10 +290,10 @@ class HymnBaseIngestTabPanel:
             src_hdr,
             text="汇总表 .xlsx / .csv / 本地 .xlsx 文件夹 / 多行 Google Sheets 链接（支持直接拖入）：",
         ).pack(side=tk.LEFT)
-        ttk.Button(src_hdr, text="清空", width=6, command=self._clear_sources).pack(side=tk.RIGHT, padx=(4, 0))
-        ttk.Button(src_hdr, text="🔍 解析预览", command=self._preview_inputs).pack(side=tk.RIGHT, padx=(4, 0))
-        ttk.Button(src_hdr, text="+ 本地 .xlsx 文件夹", command=self._add_local_folder).pack(side=tk.RIGHT, padx=(4, 0))
-        ttk.Button(src_hdr, text="+ 选汇总表 (.xlsx/.csv)", command=self._add_summary_file).pack(side=tk.RIGHT)
+        make_subtle_button(src_hdr, text="清空", padx=8, pady=3, command=self._clear_sources).pack(side=tk.RIGHT, padx=(4, 0))
+        make_secondary_button(src_hdr, text="🔍 解析预览", group_key="media", padx=10, pady=3, command=self._preview_inputs).pack(side=tk.RIGHT, padx=(4, 0))
+        ttk.Button(src_hdr, text="+ 本地 .xlsx 文件夹", style="Compact.TButton", command=self._add_local_folder).pack(side=tk.RIGHT, padx=(4, 0))
+        ttk.Button(src_hdr, text="+ 选汇总表 (.xlsx/.csv)", style="Compact.TButton", command=self._add_summary_file).pack(side=tk.RIGHT)
 
         self.sources_txt = scrolledtext.ScrolledText(top_box, height=4, font=(_MONO_FONT, _PT_9))
         self.sources_txt.pack(fill=tk.X, pady=(0, 6))
@@ -334,32 +320,46 @@ class HymnBaseIngestTabPanel:
 
         # Action Bar
         act_row = ttk.Frame(top_box)
-        act_row.pack(fill=tk.X, pady=(2, 0))
-        self.btn_run = ttk.Button(
+        act_row.pack(fill=tk.X, pady=(2, 2))
+        self.btn_run = make_primary_button(
             act_row,
             text="🚀 一键执行诗歌改底稿入库（双通道回写 + 改前不一致拦截报告）",
+            group_key="media",
             command=self._run_ingest,
         )
-        self.btn_run.pack(side=tk.LEFT)
+        self.btn_run.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         # Bottom Progress + Log Panel
-        prog_row = ttk.Frame(bot_box)
-        prog_row.pack(fill=tk.X, pady=(2, 4))
-        ttk.Label(prog_row, textvariable=self.stage_var, foreground="#334155").pack(side=tk.LEFT)
-        self.open_rep_btn = ttk.Button(prog_row, text="📊 打开异常报告", command=self._open_last_report)
-        self.open_rep_btn.pack(side=tk.RIGHT, padx=(6, 0))
-        self.open_out_btn = ttk.Button(prog_row, text="📂 打开输出目录", command=self._open_last_output)
-        self.open_out_btn.pack(side=tk.RIGHT)
+        bot_card = ttk.LabelFrame(bot_box, style="Media.TLabelframe", text=" 诗歌改底稿入库进度、自检结果与运行日志 ", padding=8)
+        bot_card.pack(fill=tk.BOTH, expand=True, pady=(2, 0))
 
-        ttk.Progressbar(bot_box, variable=self.progress_var, maximum=100.0).pack(fill=tk.X, pady=(0, 4))
+        self.pct_timer_var = tk.StringVar(value="0%")
+        prog_row = ttk.Frame(bot_card)
+        prog_row.pack(fill=tk.X, pady=(0, 4))
+        ttk.Label(prog_row, textvariable=self.stage_var, foreground="#6d28d9", font=(_UI_FONT, _PT_9, "bold")).pack(side=tk.LEFT)
+        self.open_rep_btn = make_secondary_button(prog_row, text="📊 打开异常报告", group_key="media", padx=10, pady=3, command=self._open_last_report)
+        self.open_rep_btn.pack(side=tk.RIGHT, padx=(6, 0))
+        self.open_out_btn = make_secondary_button(prog_row, text="📂 打开输出目录", group_key="media", padx=10, pady=3, command=self._open_last_output)
+        self.open_out_btn.pack(side=tk.RIGHT)
+        ttk.Label(prog_row, textvariable=self.pct_timer_var, foreground="#0f172a", font=(_MONO_FONT, _PT_9, "bold")).pack(side=tk.RIGHT, padx=(8, 10))
+
+        ThemedProgressBar(
+            bot_card,
+            variable=self.progress_var,
+            maximum=100.0,
+            group_key="media",
+            pct_timer_var=self.pct_timer_var,
+            auto_timer=True,
+        ).pack(fill=tk.X, pady=(0, 6))
 
         self.log_box = scrolledtext.ScrolledText(
-            bot_box,
+            bot_card,
             height=8,
             font=(_MONO_FONT, _PT_9),
             wrap=tk.WORD,
             state=tk.DISABLED,
         )
+        style_semantic_log_widget(self.log_box)
         self.log_box.pack(fill=tk.BOTH, expand=True)
 
     # ---------------- Drag & Drop & State Reset ----------------
@@ -567,10 +567,7 @@ class HymnBaseIngestTabPanel:
 
     def _append_log(self, msg: str) -> None:
         def _do() -> None:
-            self.log_box.configure(state=tk.NORMAL)
-            self.log_box.insert(tk.END, msg + "\n")
-            self.log_box.see(tk.END)
-            self.log_box.configure(state=tk.DISABLED)
+            append_semantic_log(self.log_box, msg)
 
         self._ui_after(_do)
 

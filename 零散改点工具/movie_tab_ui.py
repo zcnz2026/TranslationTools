@@ -24,6 +24,15 @@ from movie_script_processor import (
 )
 from security_utils import open_path_in_os
 from sheets_reader import GoogleOAuthManager
+from ui_theme import (
+    SegmentedNotebookBar,
+    ThemedProgressBar,
+    append_semantic_log,
+    make_primary_button,
+    make_secondary_button,
+    make_themed_drop_banner,
+    style_semantic_log_widget,
+)
 import win_dnd as _win_dnd_mod
 
 try:
@@ -37,30 +46,7 @@ _PT_9 = 12 if sys.platform == "darwin" else 9
 
 
 def _make_drop_banner(parent: tk.Misc, text: str, on_click: Callable[[], None]) -> tk.Frame:
-    zone = tk.Frame(
-        parent,
-        bg="#eff6ff",
-        highlightbackground="#93c5fd",
-        highlightthickness=1,
-        padx=12,
-        pady=6,
-        cursor="hand2",
-    )
-    lbl = tk.Label(
-        zone,
-        text=text,
-        font=(_UI_FONT, _PT_9, "bold"),
-        fg="#1d4ed8",
-        bg="#eff6ff",
-        anchor=tk.W,
-        cursor="hand2",
-    )
-    lbl.pack(fill=tk.X)
-    zone.bind("<Button-1>", lambda _e: on_click())
-    lbl.bind("<Button-1>", lambda _e: on_click())
-    zone.bind("<Enter>", lambda _e: (zone.configure(bg="#dbeafe"), lbl.configure(bg="#dbeafe")))
-    zone.bind("<Leave>", lambda _e: (zone.configure(bg="#eff6ff"), lbl.configure(bg="#eff6ff")))
-    return zone
+    return make_themed_drop_banner(parent, text=text, on_click=on_click, group_key="media")
 
 
 def _register_dnd_widget(dnd: Any, widget: tk.Misc, callback: Callable[[List[Path]], None]) -> None:
@@ -224,12 +210,11 @@ class MovieSuiteTabPanel:
         ttk.Label(g_bar, textvariable=self.oauth_status_var, foreground="#0369a1").pack(side=tk.LEFT)
 
         self.sub_nb = ttk.Notebook(top_box)
-        self.sub_nb.pack(fill=tk.BOTH, expand=True)
 
-        tab_6a = ttk.Frame(self.sub_nb, padding=8)
-        tab_6b = ttk.Frame(self.sub_nb, padding=8)
-        tab_9a = ttk.Frame(self.sub_nb, padding=8)
-        tab_9b = ttk.Frame(self.sub_nb, padding=8)
+        tab_6a = ttk.Frame(self.sub_nb, padding=10)
+        tab_6b = ttk.Frame(self.sub_nb, padding=10)
+        tab_9a = ttk.Frame(self.sub_nb, padding=10)
+        tab_9b = ttk.Frame(self.sub_nb, padding=10)
 
         self.sub_nb.add(tab_6a, text="  6A 电影剧本排查神话  ")
         self.sub_nb.add(tab_6b, text="  6B 电影剧本圣经匹配  ")
@@ -237,26 +222,43 @@ class MovieSuiteTabPanel:
         self.sub_nb.add(tab_9b, text="  9B 音频稿改点对比  ")
         self.sub_nb.bind("<<NotebookTabChanged>>", self._on_subtab_switched)
 
+        self.seg_bar = SegmentedNotebookBar(top_box, self.sub_nb, group_key="media")
+        self.seg_bar.pack(fill=tk.X, pady=(0, 4))
+        self.sub_nb.pack(fill=tk.BOTH, expand=True)
+
         self._build_6a_tab(tab_6a)
         self._build_6b_tab(tab_6b)
         self._build_9a_tab(tab_9a)
         self._build_9b_tab(tab_9b)
 
-        prog_row = ttk.Frame(bot_box)
-        prog_row.pack(fill=tk.X, pady=(6, 4))
-        ttk.Label(prog_row, textvariable=self.stage_var, foreground="#334155").pack(side=tk.LEFT)
-        self.open_out_btn = ttk.Button(prog_row, text="📂 打开输出目录", command=self._open_last_output)
-        self.open_out_btn.pack(side=tk.RIGHT)
+        bot_card = ttk.LabelFrame(bot_box, style="Media.TLabelframe", text=" 剧本排查、匹配进度与实时日志 ", padding=8)
+        bot_card.pack(fill=tk.BOTH, expand=True, pady=(4, 0))
 
-        ttk.Progressbar(bot_box, variable=self.progress_var, maximum=100.0).pack(fill=tk.X, pady=(0, 4))
+        self.pct_timer_var = tk.StringVar(value="0%")
+        prog_row = ttk.Frame(bot_card)
+        prog_row.pack(fill=tk.X, pady=(0, 4))
+        ttk.Label(prog_row, textvariable=self.stage_var, foreground="#6d28d9", font=(_UI_FONT, _PT_9, "bold")).pack(side=tk.LEFT)
+        self.open_out_btn = make_secondary_button(prog_row, text="📂 打开输出目录", group_key="media", padx=10, pady=3, command=self._open_last_output)
+        self.open_out_btn.pack(side=tk.RIGHT)
+        ttk.Label(prog_row, textvariable=self.pct_timer_var, foreground="#0f172a", font=(_MONO_FONT, _PT_9, "bold")).pack(side=tk.RIGHT, padx=(8, 10))
+
+        ThemedProgressBar(
+            bot_card,
+            variable=self.progress_var,
+            maximum=100.0,
+            group_key="media",
+            pct_timer_var=self.pct_timer_var,
+            auto_timer=True,
+        ).pack(fill=tk.X, pady=(0, 6))
 
         self.log_box = scrolledtext.ScrolledText(
-            bot_box,
+            bot_card,
             height=8,
             font=(_MONO_FONT, _PT_9),
             wrap=tk.WORD,
             state=tk.DISABLED,
         )
+        style_semantic_log_widget(self.log_box)
         self.log_box.pack(fill=tk.BOTH, expand=True)
 
     # ---------------- 6A UI ----------------
@@ -314,9 +316,19 @@ class MovieSuiteTabPanel:
             text="🤖 AI 精准对齐中英/外文标色（复用系统设置密钥池；局部选段必须有效 Key）",
             variable=self.m6a_enable_ai_var,
             command=self._save_app_settings,
-        ).pack(side=tk.LEFT, padx=(0, 12))
-        ttk.Checkbutton(opt_row2, text="若总库为三语，同步导出带外文参考稿", variable=self.m6a_export_tri_var, command=self._save_app_settings).pack(side=tk.LEFT, padx=(0, 12))
-        ttk.Checkbutton(opt_row2, text="匹配后一键执行「零散改点整理」", variable=self.m6a_run_rev_var, command=self._save_app_settings).pack(side=tk.LEFT)
+        ).grid(row=0, column=0, columnspan=2, sticky=tk.W, pady=1)
+        ttk.Checkbutton(
+            opt_row2,
+            text="若总库为三语，同步导出带外文参考稿",
+            variable=self.m6a_export_tri_var,
+            command=self._save_app_settings,
+        ).grid(row=1, column=0, sticky=tk.W, padx=(0, 18), pady=1)
+        ttk.Checkbutton(
+            opt_row2,
+            text="匹配后一键执行「零散改点整理」",
+            variable=self.m6a_run_rev_var,
+            command=self._save_app_settings,
+        ).grid(row=1, column=1, sticky=tk.W, pady=1)
 
         self.lbl_6a_rev_lib = ttk.Label(parent, text="可选：零散改点三语总库目录（若上方已选三语库可留空）：")
         self.lbl_6a_rev_lib.grid(row=6, column=0, sticky=tk.W, pady=3)
@@ -325,9 +337,14 @@ class MovieSuiteTabPanel:
         ttk.Button(parent, text="选择目录", width=14, command=lambda: self._pick_dir(self.m6a_rev_lib_var, 0)).grid(row=6, column=2, sticky=tk.W)
 
         act_row = ttk.Frame(parent)
-        act_row.grid(row=7, column=0, columnspan=3, sticky=tk.EW, pady=(8, 0))
-        self.btn_6a_run = ttk.Button(act_row, text="🚀 开始电影剧本排查神话（生成 #DDEBF7 标色底稿）", command=self._run_6a)
-        self.btn_6a_run.pack(side=tk.LEFT)
+        act_row.grid(row=7, column=0, columnspan=3, sticky=tk.EW, pady=(8, 2))
+        self.btn_6a_run = make_primary_button(
+            act_row,
+            text="🚀 开始电影剧本排查神话（生成 #DDEBF7 标色底稿）",
+            group_key="media",
+            command=self._run_6a,
+        )
+        self.btn_6a_run.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
     # ---------------- 6B UI ----------------
 
@@ -368,9 +385,14 @@ class MovieSuiteTabPanel:
         ).pack(side=tk.LEFT)
 
         act = ttk.Frame(parent)
-        act.grid(row=5, column=0, columnspan=3, sticky=tk.EW, pady=(8, 0))
-        self.btn_6b_run = ttk.Button(act, text="📖 提取圣经经文并匹配《圣经库》（导出 .xlsx + 3列 .docx）", command=self._run_6b)
-        self.btn_6b_run.pack(side=tk.LEFT)
+        act.grid(row=5, column=0, columnspan=3, sticky=tk.EW, pady=(8, 2))
+        self.btn_6b_run = make_primary_button(
+            act,
+            text="📖 提取圣经经文并匹配《圣经库》（导出 .xlsx + 3列 .docx）",
+            group_key="media",
+            command=self._run_6b,
+        )
+        self.btn_6b_run.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
     # ---------------- 9A UI ----------------
 
@@ -429,9 +451,14 @@ class MovieSuiteTabPanel:
         ).grid(row=5, column=0, columnspan=3, sticky=tk.W, pady=2)
 
         act = ttk.Frame(parent)
-        act.grid(row=6, column=0, columnspan=3, sticky=tk.EW, pady=(6, 0))
-        self.btn_9a_run = ttk.Button(act, text="📋 开始逐行排查并导出《改编稿神话改动登记表》", command=self._run_9a)
-        self.btn_9a_run.pack(side=tk.LEFT)
+        act.grid(row=6, column=0, columnspan=3, sticky=tk.EW, pady=(8, 2))
+        self.btn_9a_run = make_primary_button(
+            act,
+            text="📋 开始逐行排查并导出《改编稿神话改动登记表》",
+            group_key="media",
+            command=self._run_9a,
+        )
+        self.btn_9a_run.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
     def _reset_9a_cols(self) -> None:
         self.m9a_cn_col_var.set("E")
@@ -478,9 +505,14 @@ class MovieSuiteTabPanel:
         ).pack(side=tk.LEFT)
 
         act = ttk.Frame(parent)
-        act.grid(row=5, column=0, columnspan=3, sticky=tk.EW, pady=(8, 0))
-        self.btn_9b_run = ttk.Button(act, text="🎙️ 开始对比并导出《音频稿实质性改点对比表》", command=self._run_9b)
-        self.btn_9b_run.pack(side=tk.LEFT)
+        act.grid(row=5, column=0, columnspan=3, sticky=tk.EW, pady=(8, 2))
+        self.btn_9b_run = make_primary_button(
+            act,
+            text="🎙️ 开始对比并导出《音频稿实质性改点对比表》",
+            group_key="media",
+            command=self._run_9b,
+        )
+        self.btn_9b_run.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
     # ---------------- Reset & Auto-clear ----------------
 
@@ -703,10 +735,7 @@ class MovieSuiteTabPanel:
 
     def _append_log(self, msg: str) -> None:
         def _do() -> None:
-            self.log_box.configure(state=tk.NORMAL)
-            self.log_box.insert(tk.END, msg + "\n")
-            self.log_box.see(tk.END)
-            self.log_box.configure(state=tk.DISABLED)
+            append_semantic_log(self.log_box, msg)
 
         self._ui_after(_do)
 

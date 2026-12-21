@@ -36,6 +36,21 @@ from tkinter import filedialog, messagebox, ttk
 import xml.etree.ElementTree as ET
 import zipfile
 
+import ui_theme as _ui_theme
+from ui_theme import (
+    GROUP_PALETTES,
+    TAB_TO_GROUP,
+    SegmentedNotebookBar,
+    ThemedProgressBar,
+    apply_workbench_ttk_styles,
+    get_group_palette,
+    make_primary_button,
+    make_secondary_button,
+    make_subtle_button,
+    make_themed_drop_banner,
+    style_semantic_log_widget,
+)
+
 from ai_client import (
     API_MODES,
     ROTATION_MODES,
@@ -235,7 +250,7 @@ try:
 except ImportError:
     _updater_mod = None
 
-RAW_APP_VERSION = "2.2.3"
+RAW_APP_VERSION = "2.2.4"
 APP_VERSION = f"v{RAW_APP_VERSION}"
 check_for_updates = getattr(_updater_mod, "check_for_updates", None)
 download_and_apply_update = getattr(_updater_mod, "download_and_apply_update", None)
@@ -903,12 +918,14 @@ def _make_primary_btn(
     pady: int = 6,
     font=(UI_FONT_FAMILY, _ui_pt(9), "bold"),
     state: str = tk.NORMAL,
+    group_key: str = "core",
     **kwargs,
-) -> PrimaryButton:
-    return PrimaryButton(
+):
+    return make_primary_button(
         parent,
         text=text,
         command=command,
+        group_key=group_key,
         padx=padx,
         pady=pady,
         font=font,
@@ -1044,24 +1061,47 @@ class ApiKeyPoolDialog(tk.Toplevel):
 
         self.btn_cancel = ttk.Button(btns, text="取消", command=self.destroy)
         self.btn_cancel.pack(side=tk.RIGHT)
-        self.btn_save = _make_primary_btn(btns, text="保存并应用密钥池", command=self._on_save)
+        self.btn_save = _make_primary_btn(btns, text="保存并应用密钥池", group_key="config", command=self._on_save)
         self.btn_save.pack(side=tk.RIGHT, padx=(0, 8))
 
-        self.btn_test_all = ttk.Button(btns, text="批量检测全部 Key", command=self._on_test_all)
+        self.btn_test_all = make_secondary_button(btns, text="⚡ 批量检测全部 Key", group_key="config", command=self._on_test_all)
         self.btn_test_all.pack(side=tk.LEFT, padx=(0, 8))
 
-        self.btn_prune = ttk.Button(
-            btns, text="一键剔除失效 Key", state=tk.DISABLED, command=self._on_prune_failed
+        self.btn_prune = make_secondary_button(
+            btns, text="一键剔除失效 Key", group_key="core", state=tk.DISABLED, command=self._on_prune_failed
         )
         self.btn_prune.pack(side=tk.LEFT, padx=(0, 8))
 
-        self.btn_clear = ttk.Button(btns, text="清空输入", command=self._on_clear)
+        self.btn_clear = make_subtle_button(btns, text="清空输入", command=self._on_clear)
         self.btn_clear.pack(side=tk.LEFT)
 
         tk.Frame(wrap, bg="#e2e8f0", height=1).pack(side=tk.BOTTOM, fill=tk.X, pady=(10, 10))
 
         chk_frame = ttk.LabelFrame(wrap, text=f" 批量可用性检测结果（检测模型：{self.model_id}） ", padding=6)
         chk_frame.pack(side=tk.BOTTOM, fill=tk.X, pady=(0, 4))
+
+        self.test_prog_var = tk.DoubleVar(value=0.0)
+        self.test_pct_var = tk.StringVar(value="检测进度：就绪")
+        chk_prog_hdr = ttk.Frame(chk_frame)
+        chk_prog_hdr.pack(side=tk.TOP, fill=tk.X, pady=(0, 3))
+        ttk.Label(
+            chk_prog_hdr,
+            textvariable=self.test_pct_var,
+            font=(MONO_FONT_FAMILY, _ui_pt(9), "bold"),
+            foreground="#b45309",
+        ).pack(side=tk.RIGHT)
+        ttk.Label(
+            chk_prog_hdr,
+            text="多线程并发测速与额度状态实时进度：",
+            foreground="#475569",
+        ).pack(side=tk.LEFT)
+        ThemedProgressBar(
+            chk_frame,
+            variable=self.test_prog_var,
+            maximum=100.0,
+            group_key="config",
+            height=10,
+        ).pack(side=tk.TOP, fill=tk.X, pady=(0, 5))
 
         self.chk_text = tk.Text(
             chk_frame,
@@ -1187,6 +1227,9 @@ class ApiKeyPoolDialog(tk.Toplevel):
                 if kind == "line":
                     txt, tag, done_i, tot_i = payload
                     self.btn_test_all.configure(text=f"并发检测中 ({done_i}/{tot_i})...")
+                    pct_v = (done_i / max(1, tot_i)) * 100.0
+                    self.test_prog_var.set(pct_v)
+                    self.test_pct_var.set(f"检测进度：{done_i}/{tot_i} ({int(round(pct_v))}%)")
                     if tag:
                         self.chk_text.insert(tk.END, txt + "\n", tag)
                     else:
@@ -1195,7 +1238,9 @@ class ApiKeyPoolDialog(tk.Toplevel):
                 elif kind == "done":
                     summary_txt, prunable_keys = payload
                     self._testing = False
-                    self.btn_test_all.configure(state=tk.NORMAL, text="批量检测全部 Key")
+                    self.test_prog_var.set(100.0)
+                    self.test_pct_var.set("检测进度：100% ✓")
+                    self.btn_test_all.configure(state=tk.NORMAL, text="⚡ 批量检测全部 Key")
                     self._failed_keys_set = set(prunable_keys)
                     self.btn_prune.configure(state=tk.NORMAL if prunable_keys else tk.DISABLED)
                     self.chk_text.insert(tk.END, summary_txt + "\n", "info")
@@ -1216,6 +1261,8 @@ class ApiKeyPoolDialog(tk.Toplevel):
         workers_n = max(1, min(6, len(keys)))
         self._testing = True
         self._failed_keys_set.clear()
+        self.test_prog_var.set(1.0)
+        self.test_pct_var.set(f"检测进度：0/{len(keys)} (0%)")
         self.btn_prune.configure(state=tk.DISABLED)
         self.btn_test_all.configure(state=tk.DISABLED, text=f"并发检测中 (0/{len(keys)})...")
         self.chk_text.delete("1.0", tk.END)
@@ -1977,7 +2024,7 @@ class SoftwareUpdateDialog(tk.Toplevel):
         prog_box = ttk.Frame(wrap)
         prog_box.pack(side=tk.BOTTOM, fill=tk.X, pady=(0, 4))
         ttk.Label(prog_box, textvariable=self.status_var, foreground="#475569").pack(fill=tk.X, pady=(0, 4))
-        self.prog_bar = ttk.Progressbar(prog_box, mode="determinate", maximum=100.0, variable=self.prog_var)
+        self.prog_bar = ThemedProgressBar(prog_box, maximum=100.0, variable=self.prog_var, group_key="core")
         self.prog_bar.pack(fill=tk.X)
 
         notes_frame = ttk.LabelFrame(wrap, text=" 版本更新说明 (Release Notes) ", padding=8)
@@ -2181,12 +2228,12 @@ class ScatteredRevisionApp:
         "wc": "英文字数统计",
         "fel": "分part稿整理/合并",
         "quote_check": "讲道稿排查神话",
-        "typeset": "排版组登记改点（改前/改后对比 · 五号字与九类栏目分类 · 双方案登记表 · 黄底对比稿 · 闭环自检）",
-        "book_update": "书籍改点更新（旧版表格/旧版Word库兼容 · 1拆N防错位完整句提取 · 锁定段落原句替换 · 回搜最新总库复查表）",
-        "hymn_rev": "诗歌改点（歌名检索 · 汇总稿定稿寻址 · 最新中英标蓝 · 一键零散改点）",
-        "hymn_ingest": "诗歌改底稿（汇总表/Google表格批量拉取 · 忽略隐藏列 · 双列回写 · 改前不一致预警）",
-        "movie_suite": "电影排查与改编稿（6A 电影剧本排查神话 · 6B 电影剧本圣经匹配 · 9A 排查改编稿神话 · 9B 音频稿改点对比）",
-        "quality_suite": "术语一致性与防卡顿（高频/红蓝词/俗语/圣经库一致性 · 复杂文字防卡顿瘦身）",
+        "typeset": "排版组登记改点",
+        "book_update": "书籍改点更新",
+        "hymn_rev": "诗歌改点",
+        "hymn_ingest": "诗歌改底稿",
+        "movie_suite": "电影排查与改编稿  ·  6A / 6B / 9A / 9B",
+        "quality_suite": "术语一致性与防卡顿",
         "settings": "系统设置",
     }
 
@@ -2292,24 +2339,7 @@ class ScatteredRevisionApp:
         return self._sanitize_yellow_gap(self.yellow_gap_words_var.get())
 
     def _setup_styles(self):
-        style = ttk.Style(self.root)
-        if "vista" in style.theme_names():
-            style.theme_use("vista")
-        elif "clam" in style.theme_names():
-            style.theme_use("clam")
-
-        default_font = (UI_FONT_FAMILY, _ui_pt(9))
-        bold_font = (UI_FONT_FAMILY, _ui_pt(9), "bold")
-        btn_font = (UI_FONT_FAMILY, _ui_pt(10), "bold")
-        tab_font = (UI_FONT_FAMILY, _ui_pt(10), "bold")
-
-        self.root.option_add("*Font", default_font)
-        style.configure("TLabelframe.Label", font=bold_font, foreground="#1d4ed8")
-        style.configure("TButton", font=default_font, padding=(12, 5))
-        style.configure("Action.TButton", font=default_font, padding=(12, 5))
-        style.configure("Compact.TButton", font=default_font, padding=(10, 4))
-        style.configure("Primary.TButton", font=btn_font, padding=(14, 6))
-        style.configure("TNotebook.Tab", font=tab_font, padding=(16, 7))
+        apply_workbench_ttk_styles(self.root)
 
     def _init_vars(self):
         # Global workbench, System Settings & shared API vars
@@ -3161,65 +3191,98 @@ class ScatteredRevisionApp:
         self._create_sidebar_group_header("全局配置", group_key="config", first=False)
         self.nav_btn_settings = self._create_sidebar_tab(key="settings", title="系统设置", group_key="config")
 
-        # Right Content Area
-        self.content_area = ttk.Frame(outer, padding=(12, 8, 12, 10))
+        # Right Content Area (cool slate-100 canvas so pure-white LabelFrame cards stand out cleanly)
+        self.content_area = ttk.Frame(outer, style="Workspace.TFrame", padding=(12, 8, 12, 10))
         self.content_area.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         self.content_area.rowconfigure(2, weight=1)
         self.content_area.columnconfigure(0, weight=1)
 
-        # Row 0: Sleek Read-Only/Compact Global Top Bar — Active page title on left, compact summary + quick buttons on right
+        # Row 0: Sleek Elevated White Global Top Bar — Group color bar + Group badge + Active page title on left
         self.top_toolbar = tk.Frame(
             self.content_area,
-            bg="#f8fafc",
-            highlightbackground="#e2e8f0",
+            bg="#ffffff",
+            highlightbackground="#cbd5e1",
             highlightthickness=1,
-            padx=12,
-            pady=5,
+            padx=0,
+            pady=0,
         )
         self.top_toolbar.grid(row=0, column=0, sticky=tk.EW, pady=(0, 8))
 
+        self.top_group_accent_bar = tk.Frame(self.top_toolbar, bg="#2563eb", width=4)
+        self.top_group_accent_bar.pack(side=tk.LEFT, fill=tk.Y)
+
+        top_inner = tk.Frame(self.top_toolbar, bg="#ffffff", padx=12, pady=6)
+        top_inner.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
         # Pack right-side compact buttons FIRST so they never clip horizontally
-        self.top_lang_btn = ttk.Button(
-            self.top_toolbar,
-            text="语种库",
-            style="Compact.TButton",
+        self.top_lang_btn = make_secondary_button(
+            top_inner,
+            text="🌐 语种库",
+            group_key="core",
+            padx=10,
+            pady=3,
             command=self._open_lang_manager,
         )
         self.top_lang_btn.pack(side=tk.RIGHT)
 
-        self.top_settings_btn = ttk.Button(
-            self.top_toolbar,
-            text="系统设置",
-            style="Compact.TButton",
+        self.top_settings_btn = make_secondary_button(
+            top_inner,
+            text="⚙️ 系统设置",
+            group_key="config",
+            padx=10,
+            pady=3,
             command=lambda: self._switch_tab("settings"),
         )
         self.top_settings_btn.pack(side=tk.RIGHT, padx=(0, 6))
 
-        self.top_clear_cache_btn = ttk.Button(
-            self.top_toolbar,
+        self.top_clear_cache_btn = make_subtle_button(
+            top_inner,
             text="🧹 清理缓存",
-            style="Compact.TButton",
+            padx=9,
+            pady=3,
             command=self._on_clear_all_caches,
         )
         self.top_clear_cache_btn.pack(side=tk.RIGHT, padx=(0, 6))
 
         self.top_status_lbl = tk.Label(
-            self.top_toolbar,
+            top_inner,
             textvariable=self.top_status_summary_var,
             font=(UI_FONT_FAMILY, _ui_pt(9)),
             fg="#475569",
-            bg="#f8fafc",
+            bg="#ffffff",
             cursor="hand2",
         )
         self.top_status_lbl.pack(side=tk.RIGHT, padx=(0, 10))
         self.top_status_lbl.bind("<Button-1>", lambda _e: self._switch_tab("settings"))
 
+        self.top_indexing_var = tk.StringVar(value="")
+        self.top_indexing_lbl = tk.Label(
+            top_inner,
+            textvariable=self.top_indexing_var,
+            font=(UI_FONT_FAMILY, _ui_pt(8), "bold"),
+            fg="#1d4ed8",
+            bg="#eff6ff",
+            padx=7,
+            pady=2,
+        )
+
+        self.top_group_badge_lbl = tk.Label(
+            top_inner,
+            text="核心改点与查重",
+            font=(UI_FONT_FAMILY, _ui_pt(8), "bold"),
+            fg="#1e3a8a",
+            bg="#dbeafe",
+            padx=7,
+            pady=2,
+        )
+        self.top_group_badge_lbl.pack(side=tk.LEFT, padx=(0, 8))
+
         tk.Label(
-            self.top_toolbar,
+            top_inner,
             textvariable=self.active_section_title_var,
             font=(UI_FONT_FAMILY, _ui_pt(10), "bold"),
             fg="#0f172a",
-            bg="#f8fafc",
+            bg="#ffffff",
             anchor=tk.W,
         ).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
@@ -3622,6 +3685,16 @@ class ScatteredRevisionApp:
                     getattr(self, _pa).on_parent_tab_switched()
         self.active_tab_key = key
         self.active_section_title_var.set(self._SECTION_TITLES.get(key, "多语种整理工作台"))
+        grp_k = TAB_TO_GROUP.get(key, "core")
+        grp_pal = get_group_palette(grp_k)
+        if hasattr(self, "top_group_accent_bar"):
+            self.top_group_accent_bar.configure(bg=grp_pal["accent"])
+        if hasattr(self, "top_group_badge_lbl"):
+            self.top_group_badge_lbl.configure(
+                text=grp_pal["label"],
+                bg=grp_pal["badge_bg"],
+                fg=grp_pal["badge_fg"],
+            )
         tab_map = {
             "main": self.tab_main,
             "recolor": self.tab_recolor,
@@ -3762,31 +3835,8 @@ class ScatteredRevisionApp:
         self._trigger_network_health_check_async(show_popup=True)
 
     @staticmethod
-    def _make_interactive_drop_zone(parent: tk.Misc, text: str, on_click) -> tk.Frame:
-        zone = tk.Frame(
-            parent,
-            bg="#eff6ff",
-            highlightbackground="#93c5fd",
-            highlightthickness=1,
-            padx=12,
-            pady=6,
-            cursor="hand2",
-        )
-        lbl = tk.Label(
-            zone,
-            text=text,
-            font=(UI_FONT_FAMILY, _ui_pt(9), "bold"),
-            fg="#1d4ed8",
-            bg="#eff6ff",
-            anchor=tk.W,
-            cursor="hand2",
-        )
-        lbl.pack(fill=tk.X)
-        zone.bind("<Button-1>", lambda _e: on_click())
-        lbl.bind("<Button-1>", lambda _e: on_click())
-        zone.bind("<Enter>", lambda _e: (zone.configure(bg="#dbeafe"), lbl.configure(bg="#dbeafe")))
-        zone.bind("<Leave>", lambda _e: (zone.configure(bg="#eff6ff"), lbl.configure(bg="#eff6ff")))
-        return zone
+    def _make_interactive_drop_zone(parent: tk.Misc, text: str, on_click, group_key: str = "core") -> tk.Frame:
+        return make_themed_drop_banner(parent, text=text, on_click=on_click, group_key=group_key)
 
     # ---------------- Tab 1: 零散改点整理 ----------------
 
@@ -4055,11 +4105,11 @@ class ScatteredRevisionApp:
         )
         self.stage_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-        self.progress = ttk.Progressbar(
+        self.progress = ThemedProgressBar(
             act_frame,
-            mode="determinate",
             maximum=100.0,
             variable=self.progress_var,
+            group_key="core",
         )
         self.progress.pack(fill=tk.X)
 
@@ -4275,11 +4325,11 @@ class ScatteredRevisionApp:
         )
         self.rc_stage_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-        ttk.Progressbar(
+        ThemedProgressBar(
             act_box,
-            mode="determinate",
             maximum=100.0,
             variable=self.rc_progress_var,
+            group_key="core",
         ).pack(side=tk.TOP, fill=tk.X, pady=(0, 5))
 
         rc_log_bar = ttk.Frame(act_box)
@@ -4348,11 +4398,11 @@ class ScatteredRevisionApp:
         )
         self.fa_stage_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-        ttk.Progressbar(
+        ThemedProgressBar(
             act_frame,
-            mode="determinate",
             maximum=100.0,
             variable=self.fa_progress_var,
+            group_key="core",
         ).pack(fill=tk.X)
 
         # 2. Directories & Options Frame
@@ -4748,11 +4798,11 @@ class ScatteredRevisionApp:
         )
         self.dd_stage_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-        ttk.Progressbar(
+        ThemedProgressBar(
             act_box,
-            mode="determinate",
             maximum=100.0,
             variable=self.dd_progress_var,
+            group_key="core",
         ).pack(side=tk.TOP, fill=tk.X, pady=(0, 5))
 
         dd_log_bar = ttk.Frame(act_box)
@@ -4777,19 +4827,26 @@ class ScatteredRevisionApp:
     # ---------------- Tab 4: 英文字数统计 ----------------
 
     def _build_tab4_word_counter(self, parent: ttk.Frame):
-        # Pack bottom action bar FIRST so primary CTA NEVER clips at any height
-        bot = ttk.Frame(parent)
-        bot.pack(side=tk.BOTTOM, fill=tk.X)
+        # Pack bottom action + progress bar FIRST so primary CTA NEVER clips at any height
+        bot_wrap = ttk.Frame(parent, padding=(8, 6))
+        bot_wrap.pack(side=tk.BOTTOM, fill=tk.X)
+
+        self.wc_progress_var = tk.DoubleVar(value=0.0)
+        self.wc_pct_var = tk.StringVar(value="进度：就绪")
+
+        bot = ttk.Frame(bot_wrap)
+        bot.pack(side=tk.TOP, fill=tk.X, pady=(0, 5))
 
         _make_primary_btn(
             bot,
-            text="计算字数并立即更新文件名",
+            text="▶ 计算字数并立即更新文件名",
+            group_key="final",
             command=self._wc_execute_rename,
         ).pack(side=tk.RIGHT)
-        ttk.Button(
+        make_secondary_button(
             bot,
-            text="重新计算并刷新预览",
-            style="Action.TButton",
+            text="🔄 重新计算并刷新预览",
+            group_key="final",
             command=self._wc_refresh_previews,
         ).pack(side=tk.RIGHT, padx=(0, 8))
 
@@ -4797,10 +4854,26 @@ class ScatteredRevisionApp:
             bot,
             textvariable=self.wc_summary_var,
             font=(UI_FONT_FAMILY, _ui_pt(9), "bold"),
-            foreground="#1d4ed8",
+            foreground="#047857",
         ).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-        tk.Frame(parent, bg="#e2e8f0", height=1).pack(side=tk.BOTTOM, fill=tk.X, pady=(8, 8))
+        wc_prog_row = ttk.Frame(bot_wrap)
+        wc_prog_row.pack(side=tk.TOP, fill=tk.X)
+        ttk.Label(
+            wc_prog_row,
+            textvariable=self.wc_pct_var,
+            font=(MONO_FONT_FAMILY, _ui_pt(8), "bold"),
+            foreground="#047857",
+        ).pack(side=tk.RIGHT, padx=(8, 0))
+        ThemedProgressBar(
+            wc_prog_row,
+            variable=self.wc_progress_var,
+            maximum=100.0,
+            group_key="final",
+            height=9,
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        tk.Frame(parent, bg="#cbd5e1", height=1).pack(side=tk.BOTTOM, fill=tk.X, pady=(4, 4))
 
         _pw, upper, lower = _make_vertical_paned(
             parent, upper_weight=0, lower_weight=1, min_top=220, min_bottom=120
@@ -4825,8 +4898,9 @@ class ScatteredRevisionApp:
 
         drop_zone = self._make_interactive_drop_zone(
             cfg_frame,
-            "直接把一个或多个 .docx 文档、文件夹拖拽到此窗口任意位置即可自动载入（点击此处也可选择文件）",
+            "📥 直接把一个或多个 .docx 文档、文件夹拖拽到此窗口任意位置即可自动载入（点击此处也可选择文件）",
             self._wc_add_files,
+            group_key="final",
         )
         drop_zone.pack(fill=tk.X, pady=(0, 6))
 
@@ -5023,16 +5097,20 @@ class ScatteredRevisionApp:
         )
 
         self.fel_sub_nb = ttk.Notebook(upper)
-        self.fel_sub_nb.pack(side=tk.TOP, fill=tk.BOTH, expand=True, pady=(0, 4))
 
         sub_merge = ttk.Frame(self.fel_sub_nb, padding=4)
         sub_split = ttk.Frame(self.fel_sub_nb, padding=4)
         self.fel_sub_nb.add(sub_merge, text="  5A. 分part稿整理 / 多文件夹批量合并  ")
         self.fel_sub_nb.add(sub_split, text="  5B. 整篇按旧参考稿拆分为分part（批量拆part）  ")
 
+        self.fel_seg_bar = SegmentedNotebookBar(upper, self.fel_sub_nb, group_key="final")
+        self.fel_seg_bar.pack(side=tk.TOP, fill=tk.X, pady=(0, 6))
+        self.fel_sub_nb.pack(side=tk.TOP, fill=tk.BOTH, expand=True, pady=(0, 4))
+
         # -------- Sub-tab 5A: 分part稿整理/合并 --------
         cfg_frame = ttk.LabelFrame(
             sub_merge,
+            style="Final.TLabelframe",
             text=" 1. 分part稿整理/合并设置（支持多子文件夹批量分别合并 · 蓝/红/加粗精准同步 · 可选输出外文单语稿） ",
             padding=8,
         )
@@ -5040,8 +5118,9 @@ class ScatteredRevisionApp:
 
         drop_zone = self._make_interactive_drop_zone(
             cfg_frame,
-            "直接拖入分篇文件夹（或含多个篇目子文件夹的总目录）、多个 Part .docx（自动按篇目分组排序合并）",
+            "📥 直接拖入分篇文件夹（或含多个篇目子文件夹的总目录）、多个 Part .docx（自动按篇目分组排序合并）",
             self._fel_add_folder,
+            group_key="final",
         )
         drop_zone.pack(fill=tk.X, pady=(0, 6))
 
@@ -5199,7 +5278,8 @@ class ScatteredRevisionApp:
         merge_run_bar.pack(side=tk.BOTTOM, fill=tk.X, pady=(4, 0))
         self.btn_fel_run = _make_primary_btn(
             merge_run_bar,
-            text="开始分part稿整理 / 合并",
+            text="▶ 开始分part稿整理 / 合并",
+            group_key="final",
             command=self._on_run_fellowship,
         )
         self.btn_fel_run.pack(side=tk.RIGHT, padx=(10, 0))
@@ -5220,8 +5300,9 @@ class ScatteredRevisionApp:
 
         sp_drop = self._make_interactive_drop_zone(
             sp_cfg,
-            "直接将「待拆分整篇 .docx / 整篇文件夹」拖入此处载入（支持多篇批量同时拆分）",
+            "📥 直接将「待拆分整篇 .docx / 整篇文件夹」拖入此处载入（支持多篇批量同时拆分）",
             self._fel_split_add_whole_files,
+            group_key="final",
         )
         sp_drop.pack(fill=tk.X, pady=(0, 6))
 
@@ -5276,7 +5357,8 @@ class ScatteredRevisionApp:
         split_run_bar.pack(side=tk.BOTTOM, fill=tk.X, pady=(4, 0))
         self.btn_fel_split_run = _make_primary_btn(
             split_run_bar,
-            text="开始按参考稿批量拆分为分part稿",
+            text="▶ 开始按参考稿批量拆分为分part稿",
+            group_key="final",
             command=self._on_run_fellowship_split,
         )
         self.btn_fel_split_run.pack(side=tk.RIGHT, padx=(10, 0))
@@ -5307,11 +5389,11 @@ class ScatteredRevisionApp:
         )
         self.fel_stage_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-        ttk.Progressbar(
+        ThemedProgressBar(
             act_box,
-            mode="determinate",
             maximum=100.0,
             variable=self.fel_progress_var,
+            group_key="final",
         ).pack(side=tk.TOP, fill=tk.X, pady=(0, 5))
 
         fel_log_bar = ttk.Frame(act_box)
@@ -5490,30 +5572,31 @@ class ScatteredRevisionApp:
 
         self.btn_settings_save = _make_primary_btn(
             api_btns,
-            text="保存设置",
+            text="💾 保存设置",
+            group_key="config",
             command=self._on_save_settings_clicked,
         )
         self.btn_settings_save.pack(side=tk.LEFT, padx=(0, 8))
 
-        self.btn_settings_test = ttk.Button(
+        self.btn_settings_test = make_secondary_button(
             api_btns,
-            text="测试连接",
-            style="Action.TButton",
+            text="🔌 测试连接",
+            group_key="config",
             command=self._on_test_api,
         )
         self.btn_settings_test.pack(side=tk.LEFT, padx=(0, 8))
         self.test_btn = self.btn_settings_test
 
-        self.btn_settings_test_all = ttk.Button(
+        self.btn_settings_test_all = make_secondary_button(
             api_btns,
-            text="批量检测全部 Key",
-            style="Action.TButton",
+            text="⚡ 批量检测全部 Key",
+            group_key="config",
             command=self._open_key_pool_dialog,
         )
         self.btn_settings_test_all.pack(side=tk.LEFT, padx=(0, 8))
         self.pool_btn = self.btn_settings_test_all
 
-        self.btn_settings_clear_keys = ttk.Button(
+        self.btn_settings_clear_keys = make_subtle_button(
             api_btns,
             text="清空输入",
             command=self._on_clear_settings_keys,
@@ -5702,10 +5785,13 @@ class ScatteredRevisionApp:
             value="both",
             variable=self.sm_output_mode_var,
         ).pack(side=tk.LEFT, padx=(0, 16))
-        ttk.Label(opt_row, text="后缀日期：").pack(side=tk.LEFT)
-        ttk.Entry(opt_row, textvariable=self.sm_date_var, width=10).pack(side=tk.LEFT, padx=(4, 14))
+
+        opt_row2 = ttk.Frame(cfg_frame)
+        opt_row2.grid(row=4, column=0, columnspan=4, sticky=tk.EW, pady=(2, 0))
+        ttk.Label(opt_row2, text="后缀日期：").pack(side=tk.LEFT)
+        ttk.Entry(opt_row2, textvariable=self.sm_date_var, width=10).pack(side=tk.LEFT, padx=(4, 16))
         ttk.Checkbutton(
-            opt_row,
+            opt_row2,
             text="使用 AI 精准核对中英段落与标色边界（推荐）",
             variable=self.sm_enable_ai_var,
             command=self._save_settings,
@@ -5717,6 +5803,7 @@ class ScatteredRevisionApp:
         self.btn_sm_run = _make_primary_btn(
             run_frame,
             text="▶ 开始排查讲道稿神话并导出",
+            group_key="final",
             padx=18,
             pady=6,
             command=self._on_run_quote_checker,
@@ -5740,11 +5827,11 @@ class ScatteredRevisionApp:
             font=(MONO_FONT_FAMILY, _ui_pt(9), "bold"),
             foreground="#1d4ed8",
         ).pack(side=tk.RIGHT)
-        ttk.Progressbar(
+        ThemedProgressBar(
             prog_right,
             variable=self.sm_progress_var,
             maximum=100.0,
-            mode="determinate",
+            group_key="final",
         ).pack(fill=tk.X, pady=(3, 0))
 
         # 4. Log Pane
@@ -5789,8 +5876,9 @@ class ScatteredRevisionApp:
 
         self.ts_drop_zone = self._make_interactive_drop_zone(
             dir_frame,
-            "直接拖入「改前」与「改后」文件夹，或拖入同时含 改前/ 与 改后/ 的上级文件夹即可自动配对（点击可浏览选择）",
+            "📥 直接拖入「改前」与「改后」文件夹，或拖入同时含 改前/ 与 改后/ 的上级文件夹即可自动配对（点击可浏览选择）",
             self._ts_browse_smart_or_before,
+            group_key="final",
         )
         self.ts_drop_zone.pack(fill=tk.X, pady=(0, 6))
 
@@ -5882,6 +5970,7 @@ class ScatteredRevisionApp:
         self.btn_ts_run = _make_primary_btn(
             run_frame,
             text="▶ 开始提取登记改点并自检",
+            group_key="final",
             padx=18,
             pady=6,
             command=self._on_run_typeset_registrar,
@@ -5905,11 +5994,11 @@ class ScatteredRevisionApp:
             font=(MONO_FONT_FAMILY, _ui_pt(9), "bold"),
             foreground="#1d4ed8",
         ).pack(side=tk.RIGHT)
-        ttk.Progressbar(
+        ThemedProgressBar(
             prog_right,
             variable=self.ts_progress_var,
             maximum=100.0,
-            mode="determinate",
+            group_key="final",
         ).pack(fill=tk.X, pady=(3, 0))
 
         # 4. Real-Time Log Pane
@@ -5950,19 +6039,9 @@ class ScatteredRevisionApp:
             parent,
             height=height,
             wrap=tk.WORD,
-            font=(UI_FONT_FAMILY, _ui_pt(9)),
-            bg="#f8fafc",
-            fg="#0f172a",
-            relief=tk.SOLID,
-            borderwidth=1,
-            padx=8,
-            pady=5,
         )
-        tw.tag_configure("header", foreground="#1d4ed8", font=(UI_FONT_FAMILY, _ui_pt(9), "bold"))
-        tw.tag_configure("ok", foreground="#15803d", font=(UI_FONT_FAMILY, _ui_pt(9), "bold"))
-        tw.tag_configure("err", foreground="#b91c1c", font=(UI_FONT_FAMILY, _ui_pt(9), "bold"))
+        style_semantic_log_widget(tw)
         tw.tag_configure("retry", foreground="#b45309")
-        tw.tag_configure("dim", foreground="#475569")
         sb = ttk.Scrollbar(parent, orient=tk.VERTICAL, command=tw.yview)
         tw.configure(yscrollcommand=sb.set)
         tw.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
@@ -5974,6 +6053,21 @@ class ScatteredRevisionApp:
         tw.delete("1.0", tk.END)
 
     # ---------------- Drag & Drop & Library Indexing ----------------
+
+    def _sync_indexing_badge_ui(self):
+        try:
+            if not hasattr(self, "top_indexing_lbl") or not self.top_indexing_lbl.winfo_exists():
+                return
+            with self._indexing_lock:
+                cnt = len(self._indexing_inflight)
+            if cnt > 0:
+                self.top_indexing_var.set(f"🔄 正在后台建库 ({cnt})...")
+                self.top_indexing_lbl.pack(side=tk.RIGHT, padx=(0, 8))
+            else:
+                self.top_indexing_var.set("")
+                self.top_indexing_lbl.pack_forget()
+        except Exception:
+            pass
 
     def _warm_library_index_async(self, lib_dir: str, force_rebuild: bool = False, target_tab: str = "main"):
         raw = (lib_dir or "").strip()
@@ -6000,6 +6094,8 @@ class ScatteredRevisionApp:
                     self._log("⏳ 该总库目录正在后台扫描建库中，请稍候...", target_tab=target_tab)
                 return
             self._indexing_inflight.add(norm_key)
+
+        self.root.after(0, self._sync_indexing_badge_ui)
 
         if force_rebuild:
             self._log(f"🔄 正在强制重新扫描并刷新语种总库索引：{rp} ...", target_tab=target_tab)
@@ -6029,6 +6125,10 @@ class ScatteredRevisionApp:
             finally:
                 with self._indexing_lock:
                     self._indexing_inflight.discard(norm_key)
+                try:
+                    self.root.after(0, self._sync_indexing_badge_ui)
+                except Exception:
+                    pass
 
         threading.Thread(target=_bg_worker, daemon=True).start()
 
@@ -6590,6 +6690,8 @@ class ScatteredRevisionApp:
                 return
             self._indexing_inflight.add(norm_key)
 
+        self.root.after(0, self._sync_indexing_badge_ui)
+
         self._log(f"🔄 正在强制重新扫描并刷新最新中英底稿索引：{rp} ...", target_tab="fa")
 
         def _bg():
@@ -6626,6 +6728,10 @@ class ScatteredRevisionApp:
             finally:
                 with self._indexing_lock:
                     self._indexing_inflight.discard(norm_key)
+                try:
+                    self.root.after(0, self._sync_indexing_badge_ui)
+                except Exception:
+                    pass
 
         threading.Thread(target=_bg, daemon=True).start()
 
@@ -8333,7 +8439,18 @@ class ScatteredRevisionApp:
         if getattr(self, "wc_log_text", None) is not None and self.wc_files:
             self._clear_log_widget(self.wc_log_text)
 
+        tot_wc = len(self.wc_files)
+        if hasattr(self, "wc_progress_var"):
+            self.wc_progress_var.set(0.0)
+            self.wc_pct_var.set("进度：就绪" if tot_wc == 0 else f"预览统计：0/{tot_wc} (0%)")
+
         for idx, fp in enumerate(self.wc_files):
+            if hasattr(self, "wc_progress_var") and tot_wc > 0:
+                pct_now = ((idx + 1) / tot_wc) * 100.0
+                self.wc_progress_var.set(pct_now)
+                self.wc_pct_var.set(f"预览统计：{idx + 1}/{tot_wc} ({int(round(pct_now))}%)")
+                if tot_wc >= 4 and (idx % 3 == 0 or idx + 1 == tot_wc):
+                    self.root.update_idletasks()
             p = Path(fp)
             try:
                 info = self._wc_analyze_one(fp)
@@ -8449,7 +8566,18 @@ class ScatteredRevisionApp:
         upd_hdr = bool(self.wc_update_headers_var.get())
         excl_blue_on = bool(self.wc_exclude_blue_var.get())
 
+        tot_exec = len(self.wc_files)
+        if hasattr(self, "wc_progress_var"):
+            self.wc_progress_var.set(0.0)
+            self.wc_pct_var.set(f"执行进度：0/{tot_exec} (0%)")
+
         for idx, fp in enumerate(list(self.wc_files)):
+            if hasattr(self, "wc_progress_var") and tot_exec > 0:
+                pct_now = ((idx + 1) / tot_exec) * 100.0
+                self.wc_progress_var.set(pct_now)
+                self.wc_pct_var.set(f"执行进度：{idx + 1}/{tot_exec} ({int(round(pct_now))}%)")
+                if tot_exec >= 3 and (idx % 2 == 0 or idx + 1 == tot_exec):
+                    self.root.update_idletasks()
             p = Path(fp)
             try:
                 info = self._wc_analyze_one(fp)
@@ -8518,6 +8646,8 @@ class ScatteredRevisionApp:
                     values=(p.name, "-", "-", "-", clean_ex, "❌ 失败"),
                 )
 
+        if hasattr(self, "wc_pct_var"):
+            self.wc_pct_var.set(f"已完成：{ok_cnt}/{len(self.wc_files)} (100% ✓)")
         self._wc_batch_completed = True
         self._tab_needs_autoclear.add("wc")
         self._save_settings()
@@ -10375,8 +10505,8 @@ def _run_frozen_self_test() -> int:
     from ai_client import format_friendly_api_error as _ai_friendly_err
     from ai_client import local_align_col3_spans
 
-    if RAW_APP_VERSION != "2.2.3":
-        raise RuntimeError(f"RAW_APP_VERSION expected '2.2.3', got {RAW_APP_VERSION!r}")
+    if RAW_APP_VERSION != "2.2.4":
+        raise RuntimeError(f"RAW_APP_VERSION expected '2.2.4', got {RAW_APP_VERSION!r}")
 
     is_frozen = bool(getattr(sys, "frozen", False))
     if is_frozen and hasattr(sys, "_MEIPASS"):
@@ -10552,7 +10682,7 @@ def _run_frozen_self_test() -> int:
             raise RuntimeError("pipeline.resolve_sc1_input_docx_list missing in self-test")
 
         upd_ver = str(getattr(_upd_test, "APP_VERSION", "")).lstrip("vV")
-        expected_vers = ("2.2.3",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0", "2.0.1", "2.0.2", "2.0.3", "2.0.4", "2.0.5", "2.0.6", "2.0.7", "2.0.8", "2.0.9", "2.1.0", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.1.9", "2.2.0", "2.2.1", "2.2.2", "2.2.3")
+        expected_vers = ("2.2.4",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0", "2.0.1", "2.0.2", "2.0.3", "2.0.4", "2.0.5", "2.0.6", "2.0.7", "2.0.8", "2.0.9", "2.1.0", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.1.9", "2.2.0", "2.2.1", "2.2.2", "2.2.3", "2.2.4")
         if upd_ver not in expected_vers:
             raise RuntimeError(f"updater.APP_VERSION mismatch: {getattr(_upd_test, 'APP_VERSION', None)!r}")
         if is_frozen or (base_d / "typeset_registrar.py").is_file():

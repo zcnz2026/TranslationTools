@@ -28,6 +28,15 @@ from hymn_revision_processor import (
 )
 from lang_registry import AUTO_COMBO_LABEL, format_combo_label, load_languages
 from security_utils import open_path_in_os
+from ui_theme import (
+    ThemedProgressBar,
+    append_semantic_log,
+    make_primary_button,
+    make_secondary_button,
+    make_subtle_button,
+    make_themed_drop_banner,
+    style_semantic_log_widget,
+)
 import win_dnd
 
 
@@ -37,30 +46,7 @@ _PT_9 = 12 if sys.platform == "darwin" else 9
 
 
 def _make_drop_banner(parent: tk.Misc, text: str, on_click: Callable[[], None]) -> tk.Frame:
-    zone = tk.Frame(
-        parent,
-        bg="#eff6ff",
-        highlightbackground="#93c5fd",
-        highlightthickness=1,
-        padx=12,
-        pady=6,
-        cursor="hand2",
-    )
-    lbl = tk.Label(
-        zone,
-        text=text,
-        font=(_UI_FONT, _PT_9, "bold"),
-        fg="#1d4ed8",
-        bg="#eff6ff",
-        anchor=tk.W,
-        cursor="hand2",
-    )
-    lbl.pack(fill=tk.X)
-    zone.bind("<Button-1>", lambda _e: on_click())
-    lbl.bind("<Button-1>", lambda _e: on_click())
-    zone.bind("<Enter>", lambda _e: (zone.configure(bg="#dbeafe"), lbl.configure(bg="#dbeafe")))
-    zone.bind("<Leave>", lambda _e: (zone.configure(bg="#eff6ff"), lbl.configure(bg="#eff6ff")))
-    return zone
+    return make_themed_drop_banner(parent, text=text, on_click=on_click, group_key="media")
 
 
 def _safe_register_drop(dnd_obj: Any, widget: tk.Misc, callback: Callable[[List[Path]], None]) -> None:
@@ -361,63 +347,81 @@ class HymnRevisionTabPanel:
 
         row6 = ttk.Frame(cfg_box)
         row6.grid(row=8, column=0, columnspan=3, sticky=tk.EW, pady=(2, 0))
+        row6.columnconfigure(0, weight=1)
+        row6.columnconfigure(1, weight=1)
         ttk.Checkbutton(
             row6,
             text="使用 AI 评估黄/青分级与外文对齐（使用顶部 API Key）",
             variable=self.enable_ai_var,
             command=self._save_app_settings,
-        ).pack(side=tk.LEFT, padx=(0, 12))
+        ).grid(row=0, column=0, sticky=tk.W, pady=1)
         ttk.Checkbutton(
             row6,
             text="同步导出完整留底版与无改点版",
             variable=self.dual_outputs_var,
             command=self._save_app_settings,
-        ).pack(side=tk.LEFT, padx=(0, 12))
+        ).grid(row=0, column=1, sticky=tk.W, pady=1)
         ttk.Checkbutton(
             row6,
             text="自动平衡列宽",
             variable=self.balance_cols_var,
             command=self._save_app_settings,
-        ).pack(side=tk.LEFT, padx=(0, 12))
+        ).grid(row=1, column=0, sticky=tk.W, pady=1)
         ttk.Checkbutton(
             row6,
             text="导出异常/重名/变体报告",
             variable=self.write_report_var,
             command=self._save_app_settings,
-        ).pack(side=tk.LEFT)
+        ).grid(row=1, column=1, sticky=tk.W, pady=1)
 
         # Action Row
-        act_row = ttk.Frame(top_box)
-        act_row.pack(fill=tk.X, pady=(0, 4))
-        self.btn_run = ttk.Button(
+        act_row = ttk.Frame(top_box, padding=(6, 4))
+        act_row.pack(fill=tk.X, pady=(2, 4))
+        self.btn_run = make_primary_button(
             act_row,
             text="🚀 开始排查诗歌并生成改点稿",
+            group_key="media",
             command=lambda: self._start_run(force_bilingual_only=None),
         )
         self.btn_run.pack(side=tk.LEFT, padx=(0, 10))
-        self.btn_bilingual = ttk.Button(
+        self.btn_bilingual = make_secondary_button(
             act_row,
             text="📄 仅导出中英标浅蓝底稿",
+            group_key="media",
             command=lambda: self._start_run(force_bilingual_only=True),
         )
         self.btn_bilingual.pack(side=tk.LEFT, padx=(0, 10))
-        ttk.Button(act_row, text="清空全部", command=self.reset_state).pack(side=tk.RIGHT)
+        make_subtle_button(act_row, text="清空全部", command=self.reset_state).pack(side=tk.RIGHT)
 
         # Bottom Progress + Log Pane
-        prog_row = ttk.Frame(bot_box)
-        prog_row.pack(fill=tk.X, pady=(4, 4))
-        ttk.Label(prog_row, textvariable=self.stage_var, foreground="#334155").pack(side=tk.LEFT)
-        ttk.Button(prog_row, text="清空日志", command=self._clear_log).pack(side=tk.RIGHT)
+        bot_card = ttk.LabelFrame(bot_box, style="Media.TLabelframe", text=" 诗歌选段匹配、改点对齐进度与运行日志 ", padding=8)
+        bot_card.pack(fill=tk.BOTH, expand=True, pady=(2, 0))
 
-        ttk.Progressbar(bot_box, variable=self.progress_var, maximum=100.0).pack(fill=tk.X, pady=(0, 4))
+        self.pct_timer_var = tk.StringVar(value="0%")
+        prog_row = ttk.Frame(bot_card)
+        prog_row.pack(fill=tk.X, pady=(0, 4))
+        ttk.Label(prog_row, textvariable=self.stage_var, foreground="#6d28d9", font=(_UI_FONT, _PT_9, "bold")).pack(side=tk.LEFT)
+        make_subtle_button(prog_row, text="清空日志", padx=9, pady=3, command=self._clear_log).pack(side=tk.RIGHT, padx=(6, 0))
+        make_secondary_button(prog_row, text="📂 打开输出目录", group_key="media", padx=10, pady=3, command=self._open_last_output).pack(side=tk.RIGHT)
+        ttk.Label(prog_row, textvariable=self.pct_timer_var, foreground="#0f172a", font=(_MONO_FONT, _PT_9, "bold")).pack(side=tk.RIGHT, padx=(8, 10))
+
+        ThemedProgressBar(
+            bot_card,
+            variable=self.progress_var,
+            maximum=100.0,
+            group_key="media",
+            pct_timer_var=self.pct_timer_var,
+            auto_timer=True,
+        ).pack(fill=tk.X, pady=(0, 6))
 
         self.log_box = scrolledtext.ScrolledText(
-            bot_box,
+            bot_card,
             height=8,
             font=(_MONO_FONT, _PT_9),
             wrap=tk.WORD,
             state=tk.DISABLED,
         )
+        style_semantic_log_widget(self.log_box)
         self.log_box.pack(fill=tk.BOTH, expand=True)
         self._refresh_required_labels()
 
@@ -651,10 +655,7 @@ class HymnRevisionTabPanel:
         def _do() -> None:
             if not hasattr(self, "log_box"):
                 return
-            self.log_box.configure(state=tk.NORMAL)
-            self.log_box.insert(tk.END, msg + "\n")
-            self.log_box.see(tk.END)
-            self.log_box.configure(state=tk.DISABLED)
+            append_semantic_log(self.log_box, msg)
 
         self._ui_after(_do)
 
