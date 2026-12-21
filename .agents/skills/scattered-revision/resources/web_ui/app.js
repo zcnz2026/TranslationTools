@@ -1947,7 +1947,10 @@
     updateModalState = { phase: "checking", pct: 0, message: "正在连接 GitHub Releases 检查最新版本...", error: "" };
     showDialogHtml("update", `
       <div class="modal-hdr">
-        <h1 id="modalTitle" class="modal-title">软件在线更新与数字签名校验</h1>
+        <h1 id="modalTitle" class="modal-title" style="display:flex;align-items:center;gap:8px;">
+          <img src="../app_logo.svg" width="24" height="24" alt="" />
+          <span>软件在线更新与数字签名校验</span>
+        </h1>
         <button type="button" class="btn btn-sm" onclick="closeModal()">关闭</button>
       </div>
       <div class="modal-body" id="updateModalBody"></div>

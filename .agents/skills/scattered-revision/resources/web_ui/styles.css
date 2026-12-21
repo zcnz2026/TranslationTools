@@ -112,8 +112,8 @@ input, textarea, select, .selectable-log {
 
 /* Left Sidebar */
 .sidebar {
-  width: 224px;
-  min-width: 224px;
+  width: 230px;
+  min-width: 230px;
   background: var(--bg-sidebar);
   border-right: 1px solid var(--border);
   display: flex;
@@ -122,32 +122,30 @@ input, textarea, select, .selectable-log {
 }
 
 .brand-bar {
-  padding: 14px 14px 11px;
+  padding: 13px 12px 11px;
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 6px;
   border-bottom: 1px solid var(--border);
 }
 
 .brand-title {
-  font-size: 14px;
+  font-size: 13.6px;
   font-weight: 700;
   color: var(--text-main);
   letter-spacing: -0.01em;
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
+  white-space: nowrap;
 }
 
-.brand-logo {
-  width: 22px;
-  height: 22px;
-  border-radius: 6px;
-  background: var(--primary);
-  color: #FFFFFF;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+.brand-logo-img {
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
+  display: block;
 }
 
 .ver-pill {

@@ -255,7 +255,7 @@ try:
 except ImportError:
     WorkbenchWebBridge = None  # type: ignore[assignment]
 
-RAW_APP_VERSION = "2.3.0"
+RAW_APP_VERSION = "2.3.1"
 APP_VERSION = f"v{RAW_APP_VERSION}"
 check_for_updates = getattr(_updater_mod, "check_for_updates", None)
 download_and_apply_update = getattr(_updater_mod, "download_and_apply_update", None)
@@ -547,12 +547,69 @@ def _format_exception_concise(
 def _enable_high_dpi():
     if sys.platform == "win32":
         try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                "TranslationTools.ScatteredRevisionWorkbench.2.3"
+            )
+        except Exception:
+            pass
+        try:
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
         except Exception:
             try:
                 ctypes.windll.user32.SetProcessDPIAware()
             except Exception:
                 pass
+
+
+def _resolve_bundled_resource(rel_name: str) -> Path | None:
+    candidates: list[Path] = []
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        candidates.append(Path(getattr(sys, "_MEIPASS")) / "resources" / rel_name)
+    here = Path(__file__).resolve().parent
+    candidates.append(here / "resources" / rel_name)
+    candidates.append(here.parent / ".agents" / "skills" / "scattered-revision" / "resources" / rel_name)
+    for c in candidates:
+        if c.is_file():
+            return c
+    return None
+
+
+def _apply_app_window_icon(root: tk.Tk) -> None:
+    ico_p = _resolve_bundled_resource("app_logo.ico")
+    png_p = _resolve_bundled_resource("app_logo.png")
+    if sys.platform == "win32" and ico_p is not None:
+        try:
+            root.iconbitmap(default=str(ico_p))
+        except Exception:
+            try:
+                root.iconbitmap(str(ico_p))
+            except Exception:
+                pass
+        try:
+            user32 = ctypes.windll.user32
+            top_hwnd = int(user32.GetParent(root.winfo_id()) or root.winfo_id())
+            if top_hwnd:
+                # LR_LOADFROMFILE=0x0010 | LR_DEFAULTSIZE=0x0040, IMAGE_ICON=1
+                sm_cx = int(user32.GetSystemMetrics(49) or 16)
+                sm_cy = int(user32.GetSystemMetrics(50) or 16)
+                lg_cx = int(user32.GetSystemMetrics(11) or 32)
+                lg_cy = int(user32.GetSystemMetrics(12) or 32)
+                h_small = user32.LoadImageW(None, str(ico_p), 1, sm_cx, sm_cy, 0x0010)
+                h_big = user32.LoadImageW(None, str(ico_p), 1, lg_cx, lg_cy, 0x0010)
+                if h_small:
+                    user32.SendMessageW(top_hwnd, 0x0080, 0, h_small)  # WM_SETICON, ICON_SMALL
+                if h_big:
+                    user32.SendMessageW(top_hwnd, 0x0080, 1, h_big)    # WM_SETICON, ICON_BIG
+                setattr(root, "_win32_hicons", (h_small, h_big))
+        except Exception:
+            pass
+    elif png_p is not None:
+        try:
+            icon_img = tk.PhotoImage(file=str(png_p))
+            setattr(root, "_app_icon_img", icon_img)
+            root.iconphoto(True, icon_img)
+        except Exception:
+            pass
 
 
 def _app_base_dir() -> Path:
@@ -2294,6 +2351,7 @@ class ScatteredRevisionApp:
         self.dnd = WinFileDropManager(self.root, fallback_cb=self._on_drop_fallback)
 
         self._setup_styles()
+        _apply_app_window_icon(self.root)
         self._init_vars()
         self._load_settings()
         self._build_ui()
@@ -3079,6 +3137,16 @@ class ScatteredRevisionApp:
             padx=6,
             pady=1,
         ).pack(side=tk.RIGHT)
+        _png_brand = _resolve_bundled_resource("app_logo.png")
+        if _png_brand is not None:
+            try:
+                _full_logo = tk.PhotoImage(file=str(_png_brand))
+                self._sidebar_logo_img = _full_logo.subsample(11, 11)
+                tk.Label(brand_box, image=self._sidebar_logo_img, bg="#F8F9F7", bd=0).pack(
+                    side=tk.LEFT, padx=(0, 6)
+                )
+            except Exception:
+                pass
         tk.Label(
             brand_box,
             text="多语种整理工作台",
@@ -10553,14 +10621,18 @@ def _run_frozen_self_test() -> int:
     from ai_client import format_friendly_api_error as _ai_friendly_err
     from ai_client import local_align_col3_spans
 
-    if RAW_APP_VERSION != "2.3.0":
-        raise RuntimeError(f"RAW_APP_VERSION expected '2.3.0', got {RAW_APP_VERSION!r}")
+    if RAW_APP_VERSION != "2.3.1":
+        raise RuntimeError(f"RAW_APP_VERSION expected '2.3.1', got {RAW_APP_VERSION!r}")
 
     is_frozen = bool(getattr(sys, "frozen", False))
     if is_frozen and hasattr(sys, "_MEIPASS"):
         bundled_cfg = Path(sys._MEIPASS) / "resources" / "config.json"
         if not bundled_cfg.is_file():
             raise FileNotFoundError(f"Bundled config.json missing inside EXE: {bundled_cfg}")
+        for _logo_rel in ("app_logo.svg", "app_logo.png", "app_logo.ico"):
+            _logo_p = Path(sys._MEIPASS) / "resources" / _logo_rel
+            if not _logo_p.is_file():
+                raise FileNotFoundError(f"Bundled app logo missing inside EXE: {_logo_p}")
         for _wui_rel in ("index.html", "styles.css", "app.js"):
             _wui_p = Path(sys._MEIPASS) / "resources" / "web_ui" / _wui_rel
             if not _wui_p.is_file():
@@ -10743,7 +10815,7 @@ def _run_frozen_self_test() -> int:
             raise RuntimeError("pipeline.resolve_sc1_input_docx_list missing in self-test")
 
         upd_ver = str(getattr(_upd_test, "APP_VERSION", "")).lstrip("vV")
-        expected_vers = ("2.3.0",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0", "2.0.1", "2.0.2", "2.0.3", "2.0.4", "2.0.5", "2.0.6", "2.0.7", "2.0.8", "2.0.9", "2.1.0", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.1.9", "2.2.0", "2.2.1", "2.2.2", "2.2.3", "2.2.4", "2.3.0")
+        expected_vers = ("2.3.1",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0", "2.0.1", "2.0.2", "2.0.3", "2.0.4", "2.0.5", "2.0.6", "2.0.7", "2.0.8", "2.0.9", "2.1.0", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.1.9", "2.2.0", "2.2.1", "2.2.2", "2.2.3", "2.2.4", "2.3.0", "2.3.1")
         if upd_ver not in expected_vers:
             raise RuntimeError(f"updater.APP_VERSION mismatch: {getattr(_upd_test, 'APP_VERSION', None)!r}")
         if is_frozen or (base_d / "typeset_registrar.py").is_file():
