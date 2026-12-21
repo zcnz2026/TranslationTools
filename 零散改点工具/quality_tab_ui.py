@@ -1,6 +1,6 @@
 """
 Modular GUI Tab for Quality Inspection & Complex-Script Word Performance Optimization:
-  - Sub-tab 1: 术语/俗语/经典引文一致性巡检（单篇 & 跨篇 + 红蓝字 + 高频词 + 词形容错 + 俗语/经典引文库）
+  - Sub-tab 1: 术语/俗语/圣经一致性巡检（单篇 & 跨篇 + 红蓝字 + 高频词 + 词形容错 + 俗语/圣经库）
   - Sub-tab 2: 复杂语种 Word 防卡顿优化（MY/HI/NE/KM 合并同格式 w:r + 去 proofErr/rsid + 固定列宽 + 长表拆分）
 """
 
@@ -15,7 +15,6 @@ from typing import Any, Callable, List, Optional, Sequence
 
 from ai_client import ApiKeyPool, get_shared_key_pool
 from consistency_checker import run_consistency_check
-from corpus_tokens import ctok
 from docx_perf_optimizer import optimize_docx_batch
 from lang_punct_rules import (
     detect_effective_lang_code,
@@ -554,7 +553,7 @@ class QualitySuiteTabPanel:
         tab_qa = ttk.Frame(self.sub_nb, padding=8)
         tab_perf = ttk.Frame(self.sub_nb, padding=8)
         tab_punct = ttk.Frame(self.sub_nb, padding=8)
-        self.sub_nb.add(tab_qa, text="  术语/俗语/经典引文一致性巡检  ")
+        self.sub_nb.add(tab_qa, text="  术语/俗语/圣经一致性巡检  ")
         self.sub_nb.add(tab_perf, text="  复杂语种 Word 防卡顿优化  ")
         self.sub_nb.add(tab_punct, text="  📐 多语种标点与正则检查  ")
         self.sub_nb.bind("<<NotebookTabChanged>>", self._on_subtab_switched)
@@ -587,7 +586,7 @@ class QualitySuiteTabPanel:
 
         self.drop_banner_qa = _make_drop_banner(
             parent,
-            "📥 支持将「三语 .docx 文档 / 卷册文件夹 / 《俗语库》/ 《经典引文库》/ 输出目录」直接拖入对应栏位",
+            "📥 支持将「三语 .docx 文档 / 卷册文件夹 / 《俗语库》/ 《圣经库》/ 输出目录」直接拖入对应栏位",
             self._add_qa_files,
         )
         self.drop_banner_qa.grid(row=0, column=0, columnspan=3, sticky=tk.EW, pady=(0, 6))
@@ -632,7 +631,7 @@ class QualitySuiteTabPanel:
         ).grid(row=3, column=2, sticky=tk.W)
 
         # Row 4: Classic Quote DB
-        self.lbl_quote_db = ttk.Label(parent, text="可选《经典引文库》(.xlsx/.docx)：")
+        self.lbl_quote_db = ttk.Label(parent, text="可选《圣经库》(.xlsx/.docx)：")
         self.lbl_quote_db.grid(row=4, column=0, sticky=tk.W, pady=2)
         self.ent_quote_db = ttk.Entry(parent, textvariable=self.qa_quote_db_var)
         self.ent_quote_db.grid(row=4, column=1, sticky=tk.EW, padx=4, pady=2)
@@ -813,7 +812,7 @@ class QualitySuiteTabPanel:
         for w in (self.lbl_idiom, self.ent_idiom):
             _bind_drop_target(dnd, w, lambda ps: self._drop_single_file_var(ps, self.qa_idiom_db_var, "俗语库", 0))
         for w in (self.lbl_quote_db, self.ent_quote_db):
-            _bind_drop_target(dnd, w, lambda ps: self._drop_single_file_var(ps, self.qa_quote_db_var, "经典引文库", 0))
+            _bind_drop_target(dnd, w, lambda ps: self._drop_single_file_var(ps, self.qa_quote_db_var, "圣经库", 0))
         for w in (self.lbl_custom, self.qa_custom_terms_txt):
             _bind_drop_target(dnd, w, self._drop_custom_terms)
         for w in (self.lbl_qa_out, self.ent_qa_out):
@@ -891,9 +890,9 @@ class QualitySuiteTabPanel:
             rp = p.resolve()
             nm = rp.name
             if rp.is_file() and rp.suffix.lower() in (".xlsx", ".csv"):
-                if any(k in nm.lower() for k in ctok("classic_db_keywords")):
+                if any(k in nm.lower() for k in ['圣经', '经文', 'bible']):
                     self.qa_quote_db_var.set(str(rp))
-                    self._append_log(f"📥 智能识别《经典引文库》：{nm}")
+                    self._append_log(f"📥 智能识别《圣经库》：{nm}")
                 else:
                     self.qa_idiom_db_var.set(str(rp))
                     self._append_log(f"📥 智能识别《俗语库》：{nm}")
@@ -1042,7 +1041,7 @@ class QualitySuiteTabPanel:
         self._last_out_dir = out_d
         self._set_busy(True)
         self._append_log("=" * 64)
-        self._append_log("🚀 启动【术语 / 俗语 / 经典引文一致性巡检】")
+        self._append_log("🚀 启动【术语 / 俗语 / 圣经一致性巡检】")
 
         def _worker() -> None:
             root_ui = self._ui_root()
@@ -1068,7 +1067,7 @@ class QualitySuiteTabPanel:
                     f"提取词条：{res['terms_count']} 项（红字 {res['red_terms_count']} / 蓝字 {res['blue_terms_count']}）\n"
                     f"译法不一致：{res['inconsistent_count']} 项（跨篇 {res['cross_doc_inconsistent_count']} 项）\n"
                     f"合法词形变形：{res['morph_variant_count']} 项\n"
-                    f"俗语/经典引文库异常：{res['lib_anomalies_count']} 处\n\n"
+                    f"俗语/圣经库异常：{res['lib_anomalies_count']} 处\n\n"
                     f"已导出：\n{res['xlsx_report']}\n{res['docx_report']}"
                 )
                 root_ui.after(0, lambda: self._subtab_needs_autoclear.add(0))

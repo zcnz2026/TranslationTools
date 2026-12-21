@@ -19,15 +19,14 @@ def _ensure_skill_scripts_tr() -> None:
         candidates.append(Path(sys._MEIPASS) / "skill_scripts")
         candidates.append(Path(sys._MEIPASS))
     here = Path(__file__).resolve().parent
-    candidates.append(here.parent / ".agents" / "skills" / "scattered-revision" / "scripts")
     candidates.append(here / "skill_scripts")
+    candidates.append(here.parent / ".agents" / "skills" / "scattered-revision" / "scripts")
     for p in candidates:
         if p.exists() and str(p) not in sys.path:
             sys.path.insert(0, str(p))
 
 
 _ensure_skill_scripts_tr()
-from corpus_tokens import ctok  # noqa: E402
 
 try:
     import docx_xml_utils
@@ -48,15 +47,15 @@ XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 # 1. Nine Fixed Section Categories & Multilingual Recognition
 # ---------------------------------------------------------------------------
 
-SECTION_CLASSIC_WORDS = ctok("sec_classic_words")
-SECTION_CLASSIC_PRIMARY_WORDS = ctok("sec_classic_primary_words")
-SECTION_PRIMARY_WORDS = ctok("sec_primary_words")
-SECTION_RELATED_MOVIES = ctok("sec_related_movies")
-SECTION_RELATED_MOVIE_EXTRACTS = ctok("sec_related_movie_extracts")
-SECTION_RELATED_VIDEOS = ctok("sec_related_videos")
-SECTION_RELATED_TESTIMONIES = ctok("sec_related_testimonies")
-SECTION_RELATED_ARTICLES = ctok("sec_related_articles")
-SECTION_RELATED_HYMNS = ctok("sec_related_hymns")
+SECTION_CLASSIC_WORDS = '圣经中的话'
+SECTION_CLASSIC_PRIMARY_WORDS = '圣经中神的话'
+SECTION_PRIMARY_WORDS = '末世全能神的话语'
+SECTION_RELATED_MOVIES = '相关电影'
+SECTION_RELATED_MOVIE_EXTRACTS = '相关电影片段'
+SECTION_RELATED_VIDEOS = '相关视频'
+SECTION_RELATED_TESTIMONIES = '相关经历见证'
+SECTION_RELATED_ARTICLES = '相关讲章'
+SECTION_RELATED_HYMNS = '相关诗歌'
 
 ALL_NINE_SECTIONS: Tuple[str, ...] = (
     SECTION_CLASSIC_WORDS,
@@ -75,12 +74,12 @@ SECTION_CHILD_REMARK_MAP: Dict[str, str] = {
     SECTION_RELATED_MOVIE_EXTRACTS: "电影片段标题",
     SECTION_RELATED_VIDEOS: "视频标题",
     SECTION_RELATED_TESTIMONIES: "经历见证标题",
-    SECTION_RELATED_ARTICLES: ctok("sec_related_articles_remark"),
+    SECTION_RELATED_ARTICLES: '讲章标题',
     SECTION_RELATED_HYMNS: "诗歌标题",
 }
 
 # Normalized lowercase exact/phrase table across major languages
-_MULTILINGUAL_SECTION_EXACT: Dict[str, str] = dict(ctok("typeset_multilingual_section_exact"))
+_MULTILINGUAL_SECTION_EXACT: Dict[str, str] = dict({'圣经中的话': '圣经中的话', '圣经中神的话': '圣经中神的话', '末世全能神的话语': '末世全能神的话语', '相关电影': '相关电影', '相关电影片段': '相关电影片段', '相关视频': '相关视频', '相关经历见证': '相关经历见证', '相关讲章': '相关讲章', '相关诗歌': '相关诗歌', 'words from the bible': '圣经中的话', "god's words from the bible": '圣经中神的话', 'god’s words from the bible': '圣经中神的话', 'words of almighty god of the last days': '末世全能神的话语', 'related movies': '相关电影', 'related movie extracts': '相关电影片段', 'related movie clips': '相关电影片段', 'related videos': '相关视频', 'related experiential testimonies': '相关经历见证', 'related sermons': '相关讲章', 'related hymns': '相关诗歌', 'szavak a bibliából': '圣经中的话', 'isten szavai a bibliából': '圣经中神的话', 'az utolsó napok mindenható istenének szavai': '末世全能神的话语', 'kapcsolódó filmek': '相关电影', 'kapcsolódó filmrészletek': '相关电影片段', 'kapcsolódó videók': '相关视频', 'kapcsolódó tapasztalati tanúságtételek': '相关经历见证', 'kapcsolódó prédikációk': '相关讲章', 'kapcsolódó énekek': '相关诗歌', 'palabras de la biblia': '圣经中的话', 'palabras de dios en la biblia': '圣经中神的话', 'palabras de dios todopoderoso de los últimos días': '末世全能神的话语', 'películas relacionadas': '相关电影', 'extractos de películas relacionados': '相关电影片段', 'fragmentos de películas relacionados': '相关电影片段', 'videos relacionados': '相关视频', 'vídeos relacionados': '相关视频', 'testimonios experienciales relacionados': '相关经历见证', 'sermones relacionados': '相关讲章', 'himnos relacionados': '相关诗歌', 'palavras da bíblia': '圣经中的话', 'palavras de deus da bíblia': '圣经中神的话', 'palavras de deus todo-poderoso dos últimos dias': '末世全能神的话语', 'filmes relacionados': '相关电影', 'trechos de filmes relacionados': '相关电影片段', 'testemunhos experienciais relacionados': '相关经历见证', 'sermões relacionados': '相关讲章', 'hinos relacionados': '相关诗歌', 'paroles de la bible': '圣经中的话', 'paroles de dieu dans la bible': '圣经中神的话', 'paroles de dieu tout-puissant des derniers jours': '末世全能神的话语', 'films associés': '相关电影', 'extraits de films associés': '相关电影片段', 'vidéos associées': '相关视频', "témoignages d'expérience associés": '相关经历见证', 'témoignages d’expérience associés': '相关经历见证', 'sermons associés': '相关讲章', 'hymnes associés': '相关诗歌', 'cantiques associés': '相关诗歌', 'worte aus der bibel': '圣经中的话', 'gottes worte aus der bibel': '圣经中神的话', 'worte des allmächtigen gottes der letzten tage': '末世全能神的话语', 'zugehörige filme': '相关电影', 'zugehörige filmausschnitte': '相关电影片段', 'zugehörige videos': '相关视频', 'zugehörige erfahrungszeugnisse': '相关经历见证', 'zugehörige predigten': '相关讲章', 'zugehörige hymnen': '相关诗歌', 'слова из библии': '圣经中的话', 'слова бога из библии': '圣经中神的话', 'слова всемогущего бога последних дней': '末世全能神的话语', 'связанные фильмы': '相关电影', 'связанные отрывки из фильмов': '相关电影片段', 'связанные видео': '相关视频', 'связанные свидетельства опыта': '相关经历见证', 'связанные проповеди': '相关讲章', 'связанные гимны': '相关诗歌', '성경 말씀': '圣经中的话', '성경 속 하나님의 말씀': '圣经中神的话', '말세 전능하신 하나님의 말씀': '末世全能神的话语', '관련 영화': '相关电影', '관련 영화 클립': '相关电影片段', '관련 동영상': '相关视频', '관련 간증': '相关经历见证', '관련 설교': '相关讲章', '관련 찬송': '相关诗歌', '聖書の中の言葉': '圣经中的话', '聖書の中の神の言葉': '圣经中神的话', '終わりの日の全能神の言葉': '末世全能神的话语', '関連映画': '相关电影', '関連映画抜粋': '相关电影片段', '関連動画': '相关视频', '関連体験証し': '相关经历见证', '関連説教': '相关讲章', '関連賛美歌': '相关诗歌'})
 
 
 def classify_section_heading_text(text: str) -> Optional[str]:
@@ -103,7 +102,7 @@ def classify_section_heading_text(text: str) -> Optional[str]:
         return SECTION_RELATED_ARTICLES
     if SECTION_RELATED_HYMNS in low:
         return SECTION_RELATED_HYMNS
-    if ctok("sec_primary_words_short") in low:
+    if '末世全能神的话' in low:
         return SECTION_PRIMARY_WORDS
     if SECTION_CLASSIC_PRIMARY_WORDS in low:
         return SECTION_CLASSIC_PRIMARY_WORDS
@@ -118,7 +117,7 @@ def classify_section_heading_text(text: str) -> Optional[str]:
     if any(k in low for k in ("videó", "video", "vidéo", "видео", "wideo", "동영상", "動画")):
         if len(low) <= 45:
             return SECTION_RELATED_VIDEOS
-    if any(k in low for k in ctok("typeset_article_stem_keywords")):
+    if any(k in low for k in ['prédikáció', 'sermon', 'sermón', 'sermão', 'predigt', 'проповед', 'kazani', 'predic', 'khotbah', 'bài giảng', '설교', '説教']):
         if len(low) <= 50:
             return SECTION_RELATED_ARTICLES
     if any(k in low for k in ("tanúságtétel", "testimon", "témoignage", "zeugnis", "свидетельств", "świadectw", "mărturi", "kesaksian", "chứng道", "간증", "証し")):

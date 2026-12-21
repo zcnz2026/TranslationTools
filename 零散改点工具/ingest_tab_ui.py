@@ -18,7 +18,6 @@ from typing import List, Optional, Sequence
 from ai_client import ApiKeyPool
 from lang_punct_rules import detect_effective_lang_code
 from library_ingester import run_library_ingestion_pipeline
-from corpus_tokens import ctok
 from proofread_ingester import run_proofread_ingestion_pipeline
 from quality_tab_ui import open_punct_regex_manager_dialog
 from security_utils import open_path_in_os
@@ -842,7 +841,7 @@ class IngestTabPanel:
             elif any(k in nm for k in ("回稿", "净稿", "返稿")):
                 self.ret_path_var.set(str(rp))
                 self._append_log(f"📥 智能识别并填入「回稿」：{rp.name}")
-            elif rp.is_dir() and any(k in nm for k in ctok("lib_dir_keywords")):
+            elif rp.is_dir() and any(k in nm for k in ['神话', '总库', '七卷', '1-1-1', '中英底稿', '神话库', '定稿', '定稿库', '系列']):
                 self.lib_dir_var.set(str(rp))
                 self._append_log(f"📥 智能识别并填入「三语总库目录」：{rp.name}")
             elif rp.is_dir() and any(k in nm for k in ("输出", "output", "结果")):
@@ -878,7 +877,7 @@ class IngestTabPanel:
                 if any(k in nm for k in ("输出", "output", "结果")):
                     self.pr_out_dir_var.set(str(rp))
                     self._append_log(f"📥 已填入 3B「输出目录」：{rp.name}")
-                elif not self.pr_lib_dir_var.get().strip() or any(k in nm for k in ctok("lib_dir_keywords")):
+                elif not self.pr_lib_dir_var.get().strip() or any(k in nm for k in ['神话', '总库', '七卷', '1-1-1', '中英底稿', '神话库', '定稿', '定稿库', '系列']):
                     self.pr_lib_dir_var.set(str(rp))
                     self._append_log(f"📥 已填入 3B「三语总库目录」：{rp.name}")
                 else:

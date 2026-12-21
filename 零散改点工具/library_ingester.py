@@ -32,8 +32,8 @@ def _ensure_skill_scripts():
         candidates.append(Path(sys._MEIPASS) / "skill_scripts")
         candidates.append(Path(sys._MEIPASS))
     here = Path(__file__).resolve().parent
-    candidates.append(here.parent / ".agents" / "skills" / "scattered-revision" / "scripts")
     candidates.append(here / "skill_scripts")
+    candidates.append(here.parent / ".agents" / "skills" / "scattered-revision" / "scripts")
     for p in candidates:
         if p.exists() and str(p) not in sys.path:
             sys.path.insert(0, str(p))

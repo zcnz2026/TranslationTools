@@ -6,7 +6,6 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from corpus_tokens import ctok
 from docx_xml_utils import (
     NS,
     W,
@@ -129,15 +128,15 @@ def _extract_volume_num(text: str) -> Optional[int]:
     m_e = _EN_VOL_RE.search(s)
     if m_e:
         return int(m_e.group(1))
-    if ctok("vol3_title") in s:
+    if '末世基督座谈纪要' in s:
         return 3
-    if ctok("vol4_expose_a") in s:
+    if '揭露敌基督' in s:
         return 4
-    if ctok("vol5_title") in s:
+    if '带领工人的职责' in s:
         return 5
-    if ctok("vol2_title") in s:
+    if '关于认识神' in s:
         return 2
-    if ctok("vol6_title") in s and "续" not in s:
+    if '关于追求真理' in s and "续" not in s:
         return 6
     return None
 
@@ -175,9 +174,9 @@ def _split_title_qualifiers_and_leaves(title: str) -> Tuple[List[str], List[str]
     m_v1_short = re.match(r"^(起初|全宇|揭示)\s*[-—－_·・]+\s*(.+)$", raw.strip("《》"))
     if m_v1_short:
         v1_map = {
-            "起初": ctok("v1_part1"),
-            "全宇": ctok("v1_part2"),
-            "揭示": ctok("v1_part3_mystery"),
+            "起初": '基督起初的发表',
+            "全宇": '神向全宇的说话',
+            "揭示": '对神奥秘的揭示',
         }
         qualifiers.append(v1_map.get(m_v1_short.group(1), m_v1_short.group(1)))
         primary_leaves.append(m_v1_short.group(2).strip().strip("《》"))
@@ -265,11 +264,11 @@ def match_title_to_index_rels(title: str, lib_index: LibraryIndex) -> List[str]:
                 cn_v = next((k for k, v in _CN_VOL_NUM_MAP.items() if v == q_vol), "")
                 if cn_v:
                     synonyms.append(f"卷{cn_v}")
-            if ctok("v1_part1") in q_norm:
+            if '基督起初的发表' in q_norm:
                 synonyms.append("起初")
-            elif ctok("v1_part2") in q_norm:
+            elif '神向全宇的说话' in q_norm:
                 synonyms.append("全宇")
-            elif ctok("v1_part3_mystery") in q_norm:
+            elif '对神奥秘的揭示' in q_norm:
                 synonyms.append("揭示")
             filtered = [
                 rel_p for rel_p in pool
@@ -334,11 +333,11 @@ def match_library_file(title: str, lib_files: list, first_row_cn: str = "", src_
                 cn_v = next((k for k, v in _CN_VOL_NUM_MAP.items() if v == q_vol), "")
                 if cn_v:
                     synonyms.append(f"卷{cn_v}")
-            if ctok("v1_part1") in q_norm:
+            if '基督起初的发表' in q_norm:
                 synonyms.append("起初")
-            elif ctok("v1_part2") in q_norm:
+            elif '神向全宇的说话' in q_norm:
                 synonyms.append("全宇")
-            elif ctok("v1_part3_mystery") in q_norm:
+            elif '对神奥秘的揭示' in q_norm:
                 synonyms.append("揭示")
             filtered = [
                 p for p in pool

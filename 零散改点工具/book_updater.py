@@ -1,10 +1,10 @@
 """
 书籍改点更新核心引擎（多卷单语书同步最新三语总库更新）
   - 100% Python 3 标准库运行时实现（零第三方依赖，兼容 PEP 649 注解与 PyInstaller 单文件构建）
-  - Mode A (`baseline_three_way`)：基于《引文段落检查底表 (.csv/.xlsx)》精准三路合并
+  - Mode A (`baseline_three_way`)：基于《神话段落检查底表 (.csv/.xlsx)》精准三路合并
     （未改动段 100% 跳过零误伤；截取范围外改点自动跳过；局部三路合并保留删连词大写/改主语/标点微调/本处上标页下注编号）
   - Mode B (`direct_corpus`)：无底表直连最新三语总库倒排检索合并 + 自动生成最新快照检查底表
-  - 导出《更新后单语稿/》《更新黄底审阅稿/》《改前改后句子对照表_.xlsx》《涉及改点段落汇总表_.xlsx》《引文段落检查底表_最新快照_.csv/.xlsx》并执行 100% 闭环重读自检
+  - 导出《更新后单语稿/》《更新黄底审阅稿/》《改前改后句子对照表_.xlsx》《涉及改点段落汇总表_.xlsx》《神话段落检查底表_最新快照_.csv/.xlsx》并执行 100% 闭环重读自检
 """
 
 from collections import Counter, defaultdict
@@ -32,15 +32,14 @@ def _ensure_skill_scripts() -> None:
         candidates.append(Path(sys._MEIPASS) / "skill_scripts")
         candidates.append(Path(sys._MEIPASS))
     here = Path(__file__).resolve().parent
-    candidates.append(here.parent / ".agents" / "skills" / "scattered-revision" / "scripts")
     candidates.append(here / "skill_scripts")
+    candidates.append(here.parent / ".agents" / "skills" / "scattered-revision" / "scripts")
     for p in candidates:
         if p.exists() and str(p) not in sys.path:
             sys.path.insert(0, str(p))
 
 
 _ensure_skill_scripts()
-from corpus_tokens import ctok  # noqa: E402
 
 try:
     import docx_xml_utils
@@ -140,7 +139,7 @@ _ABBREV_LOW_SET = frozenset({
 })
 
 # Multilingual fixed section headings in single-language books
-_MULTILINGUAL_BANNERS_EXACT = frozenset(ctok("book_multilingual_banners_exact"))
+_MULTILINGUAL_BANNERS_EXACT = frozenset(['圣经中的话', '圣经中神的话', '末世全能神的话语', '相关电影', '相关电影片段', '相关视频', '相关经历见证', '相关讲章', '相关诗歌', 'слова от библията', 'божии слова от библията', 'слова на всемогъщия бог от последните дни', 'свързани филми', 'свързани откъси от филми', 'свързани видеоклипове', 'свързани видеа', 'свързани свидетелства за преживяване', 'свързани проповеди', 'свързани химни', 'words from the bible', "god's words from the bible", 'god’s words from the bible', 'words of almighty god of the last days', 'related movies', 'related movie extracts', 'related movie clips', 'related videos', 'related experiential testimonies', 'related sermons', 'related hymns', 'слова из библии', 'слова бога из библии', 'слова всемогущего бога последних дней', 'связанные фильмы', 'связанные отрывки из фильмов', 'связанные видео', 'связанные свидетельства опыта', 'связанные проповеди', 'связанные гимны', 'слова з біблії', 'слова бога з біблії', 'слова всемогутнього бога останніх днів', 'szavak a bibliából', 'isten szavai a bibliából', 'az utolsó napok mindenható istenének szavai', 'kapcsolódó filmek', 'kapcsolódó filmrészletek', 'kapcsolódó videók', 'kapcsolódó tapasztalati tanúságtételek', 'kapcsolódó prédikációk', 'kapcsolódó énekek', 'słowa z biblii', 'słowa boga z biblii', 'słowa boga wszechmogącego dni ostatecznych', 'cuvinte din biblie', 'cuvintele lui dumnezeu din biblie', 'cuvintele lui dumnezeu atotputernic din zilele de pe urmă', 'palabras de la biblia', 'palabras de dios en la biblia', 'palabras de dios todopoderoso de los últimos días', 'películas relacionadas', 'extractos de películas relacionados', 'fragmentos de películas relacionados', 'videos relacionados', 'vídeos relacionados', 'testimonios experienciales relacionados', 'sermones relacionados', 'himnos relacionados', 'palavras da bíblia', 'palavras de deus da bíblia', 'palavras de deus todo-poderoso dos últimos dias', 'filmes relacionados', 'trechos de filmes relacionados', 'testemunhos experienciais relacionados', 'sermões relacionados', 'hinos relacionados', 'paroles de la bible', 'paroles de dieu dans la bible', 'paroles de dieu tout-puissant des derniers jours', 'films associés', 'extraits de films associés', 'vidéos associées', "témoignages d'expérience associés", 'témoignages d’expérience associés', 'sermons associés', 'hymnes associés', 'cantiques associés', 'worte aus der bibel', 'gottes worte aus der bibel', 'worte des allmächtigen gottes der letzten tage', 'zugehörige filme', 'zugehörige filmausschnitte', 'zugehörige videos', 'zugehörige erfahrungszeugnisse', 'zugehörige predigten', 'zugehörige hymnen', 'parole della bibbia', 'parole di dio nella bibbia', 'parole di dio onnipotente degli ultimi giorni', '성경 말씀', '성경 속 하나님의 말씀', '말세 전능하신 하나님의 말씀', '관련 영화', '관련 영화 클립', '관련 동영상', '관련 간증', '관련 설교', '관련 찬송', '聖書の中の言葉', '聖書の中の神の言葉', '終わりの日の全能神の言葉', '関連映画', '関連映画抜粋', '関連動画', '関連体験証し', '関連説教', '関連賛美歌'])
 
 _PRONOUN_LOW_SET = frozenset({
     # Bulgarian / Slavic
@@ -385,7 +384,7 @@ def _is_section_banner_text(text: str) -> bool:
     low = s.lower().rstrip(":：.")
     if low in _MULTILINGUAL_BANNERS_EXACT:
         return True
-    if any(k in low for k in ctok("book_banner_substrings", ())):
+    if any(k in low for k in ['末世全能神的话', '圣经中神的话', '圣经中的话', '相关诗歌', '相关电影', '相关视频', '相关经历见证', '相关讲章', 'слова на всемогъщия бог', 'божии слова от библията', 'слова от библията', 'свързани химни', 'свързани филми', 'свързани откъси от филми', 'свързани свидетелства', 'свързани проповеди', 'words of almighty god of the last days']):
         return True
     return False
 
@@ -464,7 +463,7 @@ def _read_table_rows_any(table_path: Union[str, Path]) -> List[List[str]]:
             return []
         chosen_target = sheets_info[0][1]
         for nm, tgt in sheets_info:
-            if any(h in nm for h in ctok("baseline_file_keywords")):
+            if any(h in nm for h in ['神话', '神话段落', '段落', '底表', '检查']):
                 chosen_target = tgt
                 break
         if chosen_target not in names_set:
@@ -834,7 +833,7 @@ def is_bilingual_template_table(table_path: Union[str, Path]) -> bool:
     # Structural probe on first 80 rows
     has_banner = False
     has_zh_cite = False
-    primary_banner = ctok("sec_primary_words")
+    primary_banner = '末世全能神的话语'
     for r in rows[:80]:
         b = str(r[1]).strip() if len(r) > 1 else str(r[0]).strip()
         if b == primary_banner:
@@ -888,8 +887,8 @@ def _load_bilingual_template_blocks(template_path: Union[str, Path]) -> Dict[int
     cur_en: List[str] = []
     cur_rem: List[str] = []
     sec_map = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5}
-    primary_banner = ctok("sec_primary_words")
-    classic_banners = (ctok("sec_classic_words"), ctok("sec_classic_primary_words"))
+    primary_banner = '末世全能神的话语'
+    classic_banners = ('圣经中的话', '圣经中神的话')
 
     for r in rows[1:]:
         b = str(r[zh_col]).strip() if zh_col < len(r) else ""
@@ -1090,7 +1089,7 @@ def _classify_docx_kind(docx_path: Path) -> str:
 
 
 _SKIP_DIR_KEYWORDS = ("更新后单语稿", "更新黄底审阅稿", "书籍更新输出", "输出结果", "对比稿", "__pycache__", ".git")
-_SKIP_XLSX_PREFIXES = tuple(ctok("skip_xlsx_prefixes"))
+_SKIP_XLSX_PREFIXES = tuple(['改前改后句子对照表', '涉及改点段落汇总表', '排版组登记改点', '五大项引文回搜', '书稿引文回搜', '书稿神话回搜', '人工复查核对表'])
 
 
 def _infer_lang_from_texts_and_paths(hint_strings: Sequence[str], sample_docx: Optional[Path] = None) -> str:
@@ -1216,7 +1215,7 @@ def smart_detect_book_update_inputs(dropped_paths: Sequence[Union[str, Path]]) -
             score = 0
             if any(k in cf.name for k in ("旧稿", "旧版", "历史")):
                 score += 15
-            if any(k in cf.name for k in ctok("baseline_file_keywords")):
+            if any(k in cf.name for k in ['神话', '神话段落', '段落', '底表', '检查']):
                 score += 10
             if "最新快照" in cf.name:
                 score += 3
@@ -1786,15 +1785,15 @@ def _infer_vol_num_from_corpus_rel_path(rel_path_str: str) -> int:
     v_hint = _extract_vol_num_hint(s)
     if v_hint > 0:
         return v_hint
-    if ctok("vol_title_main") in s:
+    if '话在肉身显现' in s:
         return 1
-    if ctok("vol2_title") in s:
+    if '关于认识神' in s:
         return 2
-    if ctok("vol3_title") in s:
+    if '末世基督座谈纪要' in s:
         return 3
-    if ctok("vol4_expose_b") in s or ctok("vol4_expose_a") in s:
+    if '揭示敌基督' in s or '揭露敌基督' in s:
         return 4
-    if ctok("vol5_title") in s:
+    if '带领工人的职责' in s:
         return 5
     return 0
 
@@ -1927,7 +1926,7 @@ def _load_old_docx_corpus_as_baseline(
         and not any(k in str(p.relative_to(odir)) for k in _SKIP_DIR_KEYWORDS)
     ]
     if not docxs:
-        raise ValueError(f"在旧版 Word 引文库目录中未找到任何 .docx 文档：{odir}")
+        raise ValueError(f"在旧版 Word 神话库目录中未找到任何 .docx 文档：{odir}")
 
     max_w = min(8, max(1, os.cpu_count() or 4))
     with ThreadPoolExecutor(max_workers=max_w) as ex:
@@ -2021,7 +2020,7 @@ def _load_old_docx_corpus_as_baseline(
 
     if log_fn:
         log_fn(
-            f"📂 已加载旧版 Word 引文库（{'三语表格' if has_trilingual else '单语段落'}）：{len(docxs)} 篇 .docx，"
+            f"📂 已加载旧版 Word 神话库（{'三语表格' if has_trilingual else '单语段落'}）：{len(docxs)} 篇 .docx，"
             f"去重后共 {len(entries)} 个段落。"
         )
     return entries
@@ -5543,12 +5542,12 @@ def _export_post_update_verification_xlsx(
     """
     Step 3: Search EVERY quote segment (splitting inline `[…]` and bare `…`/`……` ellipsis omissions)
     from the updated books back against the Latest Trilingual Corpus, and export a 3-sheet
-    rich-text Excel verification report (`书稿引文回搜最新总库_人工复查核对表_{eff_date}.xlsx`):
+    rich-text Excel verification report (`书稿神话回搜最新总库_人工复查核对表_{eff_date}.xlsx`):
       - Sheet 1 `需重点核对(有新改点未替)`: Sentences that had editorial adaptation/sub-clause cut AND whose
         corresponding corpus sentence ALSO changed between Old and New (or unmatched quotes), with red/blue inline word diffs.
       - Sheet 2 `原书微调(本句本次无改点)`: Quotes with subject adaptations, deleted connectors, or post-colon
         capitalization / closing quotes where that specific sentence had NO translation update in this release.
-      - Sheet 3 `全书引文回搜总表`: Complete 100% audit log of all quote sub-segments across all books.
+      - Sheet 3 `全书神话回搜总表`: Complete 100% audit log of all quote sub-segments across all books.
     """
     corp_vols = [cr.vol_num for cr in corpus_rows]
     corp_srcs = [cr.src_file for cr in corpus_rows]
@@ -5920,7 +5919,7 @@ def _export_post_update_verification_xlsx(
                 (7.0, 26.0, 10.0, 32.0, 28.0, 20.0, 50.0, 50.0, 28.0),
             ),
             (
-                "全书引文回搜总表",
+                "全书神话回搜总表",
                 all_audit_rows,
                 (8.0, 26.0, 10.0, 9.0, 32.0, 30.0, 18.0, 54.0, 30.0, 54.0, 62.0),
             ),
@@ -6287,7 +6286,7 @@ def run_book_update_pipeline(
         base_p = eff_baseline_path  # type: ignore[assignment]
         assert base_p is not None
         if has_baseline_dir:
-            _prog(35.0, f"正在读取旧版 Word 引文库目录：{base_p.name}...")
+            _prog(35.0, f"正在读取旧版 Word 神话库目录：{base_p.name}...")
             selected_baseline_label = f"旧版Word库({base_p.name})"
             baseline_entries = _load_old_docx_corpus_as_baseline(
                 old_dir=base_p,
@@ -6299,7 +6298,7 @@ def run_book_update_pipeline(
                 log_fn=_log,
             )
         else:
-            _prog(35.0, f"正在读取《旧版引文段落底表》：{base_p.name}...")
+            _prog(35.0, f"正在读取《旧版神话段落底表》：{base_p.name}...")
             baseline_raw_rows = _read_table_rows_any(base_p)
             baseline_groups = _detect_groups_from_rows(baseline_raw_rows)
             if not baseline_groups:
@@ -7032,7 +7031,7 @@ def run_book_update_pipeline(
     # 5.5 Step 3: Post-Update Full Quote Search Back Against Latest Trilingual Corpus (`书稿引文回搜最新总库_人工复查核对表`)
     _prog(91.0, "正在将更新后全书引文回搜最新总库，生成《人工复查核对表》...")
     verification_report_xlsx, ver_stats = _export_post_update_verification_xlsx(
-        out_xlsx_path=out_p / f"书稿引文回搜最新总库_人工复查核对表_{eff_date}.xlsx",
+        out_xlsx_path=out_p / f"书稿神话回搜最新总库_人工复查核对表_{eff_date}.xlsx",
         book_files=book_files,
         per_book_plans=per_book_plans,
         mode_name=mode_name,
@@ -7050,7 +7049,7 @@ def run_book_update_pipeline(
     )
 
     # 6. Export Excel & CSV Reports
-    _prog(95.0, "正在导出《改前改后句子对照表》《涉及改点段落汇总表》与最新《引文段落检查底表》快照...")
+    _prog(95.0, "正在导出《改前改后句子对照表》《涉及改点段落汇总表》与最新《神话段落检查底表》快照...")
 
     # Count cross-book occurrences of each changed sentence pair
     sent_pair_freq: Counter[Tuple[str, str]] = Counter(
@@ -7190,7 +7189,7 @@ def run_book_update_pipeline(
         ],
     )
 
-    # Archive Snapshot 3 & 4: `引文段落检查底表_最新快照_{eff_date}.csv` & `.xlsx`
+    # Archive Snapshot 3 & 4: `神话段落检查底表_最新快照_{eff_date}.csv` & `.xlsx`
     updated_baseline_csv_str = ""
     updated_baseline_xlsx_str = ""
     if export_baseline_snapshot:
@@ -7251,7 +7250,7 @@ def run_book_update_pipeline(
             for be in baseline_entries:
                 snap_rows.append([be.latest_zh, be.latest_en, be.latest_tgt])
 
-        saved_csv = _write_csv_utf8_bom(out_p / f"引文段落检查底表_最新快照_{eff_date}.csv", snap_rows)
+        saved_csv = _write_csv_utf8_bom(out_p / f"神话段落检查底表_最新快照_{eff_date}.csv", snap_rows)
         snap_xlsx_rows: List[Tuple[Sequence[Union[str, RichExcelText, ExcelFormula]], int]] = []
         base_snap_cols = max((len(r) for r in snap_rows), default=3)
         add_match_formula = (
@@ -7283,8 +7282,8 @@ def run_book_update_pipeline(
         if add_match_formula:
             snap_widths.append(14.0)
         saved_snap_xlsx = _write_multi_sheet_xlsx(
-            out_p / f"引文段落检查底表_最新快照_{eff_date}.xlsx",
-            sheets=[("引文段落快照", snap_xlsx_rows, snap_widths)],
+            out_p / f"神话段落检查底表_最新快照_{eff_date}.xlsx",
+            sheets=[("神话段落快照", snap_xlsx_rows, snap_widths)],
         )
         updated_baseline_csv_str = str(saved_csv)
         updated_baseline_xlsx_str = str(saved_snap_xlsx)

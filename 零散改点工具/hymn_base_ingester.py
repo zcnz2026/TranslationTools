@@ -38,8 +38,8 @@ def _ensure_skill_scripts() -> None:
         candidates.append(meipass / "skill_scripts")
         candidates.append(meipass)
     here = Path(__file__).resolve().parent
-    candidates.append(here.parent / ".agents" / "skills" / "scattered-revision" / "scripts")
     candidates.append(here / "skill_scripts")
+    candidates.append(here.parent / ".agents" / "skills" / "scattered-revision" / "scripts")
     for p in candidates:
         if p.exists() and str(p) not in sys.path:
             sys.path.insert(0, str(p))
@@ -48,7 +48,6 @@ def _ensure_skill_scripts() -> None:
 _ensure_skill_scripts()
 
 import docx_xml_utils  # noqa: E402
-from corpus_tokens import ctok  # noqa: E402
 import lang_registry  # noqa: E402
 import library_index  # noqa: E402
 import step1_extract_and_diff  # noqa: E402
@@ -95,8 +94,8 @@ _AFTER_HDR_RE = re.compile(
     r"tr'?s?\s*version|your\s*version|reviewer'?s?\s*version|\brevision\b)",
     re.IGNORECASE,
 )
-_NON_EDIT_HDR_RE = re.compile(ctok("hymn_ignore_header_rx"), re.IGNORECASE)
-_NON_EDIT_SUBSTR_RE = re.compile(ctok("hymn_non_edit_substr_rx"), re.IGNORECASE)
+_NON_EDIT_HDR_RE = re.compile('^(序号|行号|行数|字数|英文字数|词数|200倍数|倍数|对比|row|no|id|备注|说明|批注|状态|检查|检查人|修改人|登记人|审核人|确认|复查|时间|日期|问题|原因|性质|问题性质|类型|改点数|诗歌题目|神话题目|看稿|谷歌|google|拆词|分词翻译|短语翻译|术语|属灵术语|词条依据|gs|g\\+s|《话》涉及.*)$', re.IGNORECASE)
+_NON_EDIT_SUBSTR_RE = re.compile("(谷歌|google\\s*translate|分词翻译|短语翻译|拆词|属灵术语|词条依据|准确度|\\bg\\+s\\b|看稿|三语稿链接|glossary|original\\s*audio|已设函数|更改原因|问题性质|\\bteam'?s?\\s*notes?\\b|\\btr'?s?\\s*notes?\\b|\\breviewer'?s?\\s*comments?\\b|\\byour\\s*reply\\b|\\bnotes?\\b|\\bcomments?\\b|\\breply\\b)", re.IGNORECASE)
 _LINE_NO_HDR_RE = re.compile(r"^(行号|序号|row|line\s*no\.?|no\.?)$", re.IGNORECASE)
 _METRIC_CELL_HDR_RE = re.compile(r"(字数|词数|倍数|行数|序号|行号|改点数|对比|word\s*count)", re.IGNORECASE)
 _CITATION_BOOK_RE = re.compile(r"《话[・·.\s\u3000]*([^》]+)》")
@@ -636,8 +635,8 @@ def _detect_summary_columns(rows: Sequence[Sequence[str]], hidden_cols: Set[int]
             elif "link" not in cur and (nh in ("链接", "表格链接", "改底稿链接", "url", "link") or "链接" in nh):
                 cur["link"] = c_i
             elif "article" not in cur and (
-                any(sub in nh for sub in ctok("hymn_article_header_substrings"))
-                or nh in ctok("hymn_article_header_exacts")
+                any(sub in nh for sub in ['涉及的诗歌', '涉及神话', '话涉及', '涉及原文'])
+                or nh in ['神话篇目', '篇目', '原文篇目']
             ):
                 cur["article"] = c_i
             elif "note" not in cur and (nh in ("备注", "说明", "改底稿行", "note") or "备注" in nh):

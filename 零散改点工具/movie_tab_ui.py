@@ -1,8 +1,8 @@
 """
 Modular GUI Tab for Movie Script & Quote Suite (场景 6 & 9):
-  - Subtab 6A: 剧本引文排查 (Mode A 已有中文选段 .docx / Mode B 分行剧本 .xlsx)
-  - Subtab 6B: 经典引文匹配 (剧本经典引文提取与《经典引文库》匹配)
-  - Subtab 9A: 排查改编稿引文 (行级差异登记表)
+  - Subtab 6A: 电影剧本排查神话 (Mode A 已有中文选段 .docx / Mode B 分行剧本 .xlsx)
+  - Subtab 6B: 电影剧本圣经匹配 (电影剧本圣经经文提取与《圣经库》匹配)
+  - Subtab 9A: 排查改编稿神话 (行级差异登记表)
   - Subtab 9B: 音频稿改点对比 (实质性改点双栏对比)
 """
 
@@ -22,7 +22,6 @@ from movie_script_processor import (
     run_movie_classic_quotes_pipeline,
     run_movie_quotes_pipeline,
 )
-from corpus_tokens import ctok
 from security_utils import open_path_in_os
 from sheets_reader import GoogleOAuthManager
 import win_dnd as _win_dnd_mod
@@ -232,9 +231,9 @@ class MovieSuiteTabPanel:
         tab_9a = ttk.Frame(self.sub_nb, padding=8)
         tab_9b = ttk.Frame(self.sub_nb, padding=8)
 
-        self.sub_nb.add(tab_6a, text="  6A 剧本引文排查  ")
-        self.sub_nb.add(tab_6b, text="  6B 经典引文匹配  ")
-        self.sub_nb.add(tab_9a, text="  9A 排查改编稿引文  ")
+        self.sub_nb.add(tab_6a, text="  6A 电影剧本排查神话  ")
+        self.sub_nb.add(tab_6b, text="  6B 电影剧本圣经匹配  ")
+        self.sub_nb.add(tab_9a, text="  9A 排查改编稿神话  ")
         self.sub_nb.add(tab_9b, text="  9B 音频稿改点对比  ")
         self.sub_nb.bind("<<NotebookTabChanged>>", self._on_subtab_switched)
 
@@ -266,7 +265,7 @@ class MovieSuiteTabPanel:
         parent.columnconfigure(1, weight=1)
         self.drop_6a = _make_drop_banner(
             parent,
-            "📥 支持粘贴 Google 表格/文档/云端 Word 链接，或拖入繁体/简体剧本 .xlsx/.docx、引文总库、输出目录",
+            "📥 支持粘贴 Google 表格/文档/云端 Word 链接，或拖入繁体/简体剧本 .xlsx/.docx、神话总库、输出目录",
             lambda: self._pick_file(self.m6a_script_var, [("剧本/选段", "*.xlsx *.docx")], 0),
         )
         self.drop_6a.grid(row=0, column=0, columnspan=3, sticky=tk.EW, pady=(0, 6))
@@ -327,7 +326,7 @@ class MovieSuiteTabPanel:
 
         act_row = ttk.Frame(parent)
         act_row.grid(row=7, column=0, columnspan=3, sticky=tk.EW, pady=(8, 0))
-        self.btn_6a_run = ttk.Button(act_row, text="🚀 开始剧本引文排查（生成 #DDEBF7 标色底稿）", command=self._run_6a)
+        self.btn_6a_run = ttk.Button(act_row, text="🚀 开始电影剧本排查神话（生成 #DDEBF7 标色底稿）", command=self._run_6a)
         self.btn_6a_run.pack(side=tk.LEFT)
 
     # ---------------- 6B UI ----------------
@@ -336,7 +335,7 @@ class MovieSuiteTabPanel:
         parent.columnconfigure(1, weight=1)
         self.drop_6b = _make_drop_banner(
             parent,
-            "📥 支持粘贴 Google 表格/文档/云端文件链接，或拖入电影剧本 (.xlsx/.docx)、《经典引文库》与输出目录",
+            "📥 支持粘贴 Google 表格/文档/云端文件链接，或拖入电影剧本 (.xlsx/.docx)、《圣经库》与输出目录",
             lambda: self._pick_file(self.m6b_script_var, [("剧本", "*.xlsx *.docx")], 1),
         )
         self.drop_6b.grid(row=0, column=0, columnspan=3, sticky=tk.EW, pady=(0, 6))
@@ -347,11 +346,11 @@ class MovieSuiteTabPanel:
         self.ent_6b_script.grid(row=1, column=1, sticky=tk.EW, padx=4, pady=3)
         ttk.Button(parent, text="选择文件", width=14, command=lambda: self._pick_file(self.m6b_script_var, [("剧本", "*.xlsx *.docx")], 1)).grid(row=1, column=2, sticky=tk.W)
 
-        self.lbl_6b_lib = ttk.Label(parent, text="目标语种《经典引文库》(文件或 Google 链接)：")
+        self.lbl_6b_lib = ttk.Label(parent, text="目标语种《圣经库》(文件或 Google 链接)：")
         self.lbl_6b_lib.grid(row=2, column=0, sticky=tk.W, pady=3)
         self.ent_6b_lib = ttk.Entry(parent, textvariable=self.m6b_quote_lib_var)
         self.ent_6b_lib.grid(row=2, column=1, sticky=tk.EW, padx=4, pady=3)
-        ttk.Button(parent, text="选择文件", width=14, command=lambda: self._pick_file(self.m6b_quote_lib_var, [("经典引文库", "*.xlsx *.docx")], 1)).grid(row=2, column=2, sticky=tk.W)
+        ttk.Button(parent, text="选择文件", width=14, command=lambda: self._pick_file(self.m6b_quote_lib_var, [("圣经库", "*.xlsx *.docx")], 1)).grid(row=2, column=2, sticky=tk.W)
 
         self.lbl_6b_out = ttk.Label(parent, text="输出目录：")
         self.lbl_6b_out.grid(row=3, column=0, sticky=tk.W, pady=3)
@@ -363,14 +362,14 @@ class MovieSuiteTabPanel:
         opt.grid(row=4, column=0, columnspan=3, sticky=tk.EW, pady=4)
         ttk.Checkbutton(
             opt,
-            text="遇到「库比中文多」且句数可一对一对齐时，自动尝试句级精确截取（并保留完整引文库参考）",
+            text="遇到「库比中文多」且句数可一对一对齐时，自动尝试句级精确截取（并保留完整圣经库参考）",
             variable=self.m6b_sent_extract_var,
             command=self._save_app_settings,
         ).pack(side=tk.LEFT)
 
         act = ttk.Frame(parent)
         act.grid(row=5, column=0, columnspan=3, sticky=tk.EW, pady=(8, 0))
-        self.btn_6b_run = ttk.Button(act, text="📖 提取经典引文并匹配《经典引文库》（导出 .xlsx + 3列 .docx）", command=self._run_6b)
+        self.btn_6b_run = ttk.Button(act, text="📖 提取圣经经文并匹配《圣经库》（导出 .xlsx + 3列 .docx）", command=self._run_6b)
         self.btn_6b_run.pack(side=tk.LEFT)
 
     # ---------------- 9A UI ----------------
@@ -431,7 +430,7 @@ class MovieSuiteTabPanel:
 
         act = ttk.Frame(parent)
         act.grid(row=6, column=0, columnspan=3, sticky=tk.EW, pady=(6, 0))
-        self.btn_9a_run = ttk.Button(act, text="📋 开始逐行排查并导出《改编稿引文改动登记表》", command=self._run_9a)
+        self.btn_9a_run = ttk.Button(act, text="📋 开始逐行排查并导出《改编稿神话改动登记表》", command=self._run_9a)
         self.btn_9a_run.pack(side=tk.LEFT)
 
     def _reset_9a_cols(self) -> None:
@@ -549,8 +548,8 @@ class MovieSuiteTabPanel:
         bindings = [
             (self.lbl_6a_script, lambda ps: self._drop_file(ps, self.m6a_script_var, (".xlsx", ".docx"), 0, "电影剧本/选段")),
             (self.ent_6a_script, lambda ps: self._drop_file(ps, self.m6a_script_var, (".xlsx", ".docx"), 0, "电影剧本/选段")),
-            (self.lbl_6a_lib, lambda ps: self._drop_file_or_dir(ps, self.m6a_lib_var, 0, "引文总库")),
-            (self.ent_6a_lib, lambda ps: self._drop_file_or_dir(ps, self.m6a_lib_var, 0, "引文总库")),
+            (self.lbl_6a_lib, lambda ps: self._drop_file_or_dir(ps, self.m6a_lib_var, 0, "神话总库")),
+            (self.ent_6a_lib, lambda ps: self._drop_file_or_dir(ps, self.m6a_lib_var, 0, "神话总库")),
             (self.lbl_6a_out, lambda ps: self._drop_dir(ps, self.m6a_out_var, 0, "输出目录")),
             (self.ent_6a_out, lambda ps: self._drop_dir(ps, self.m6a_out_var, 0, "输出目录")),
             (self.lbl_6a_rev_lib, lambda ps: self._drop_dir(ps, self.m6a_rev_lib_var, 0, "三语总库")),
@@ -559,8 +558,8 @@ class MovieSuiteTabPanel:
 
             (self.lbl_6b_script, lambda ps: self._drop_file(ps, self.m6b_script_var, (".xlsx", ".docx"), 1, "电影剧本")),
             (self.ent_6b_script, lambda ps: self._drop_file(ps, self.m6b_script_var, (".xlsx", ".docx"), 1, "电影剧本")),
-            (self.lbl_6b_lib, lambda ps: self._drop_file(ps, self.m6b_quote_lib_var, (".xlsx", ".docx"), 1, "《经典引文库》")),
-            (self.ent_6b_lib, lambda ps: self._drop_file(ps, self.m6b_quote_lib_var, (".xlsx", ".docx"), 1, "《经典引文库》")),
+            (self.lbl_6b_lib, lambda ps: self._drop_file(ps, self.m6b_quote_lib_var, (".xlsx", ".docx"), 1, "《圣经库》")),
+            (self.ent_6b_lib, lambda ps: self._drop_file(ps, self.m6b_quote_lib_var, (".xlsx", ".docx"), 1, "《圣经库》")),
             (self.lbl_6b_out, lambda ps: self._drop_dir(ps, self.m6b_out_var, 1, "输出目录")),
             (self.ent_6b_out, lambda ps: self._drop_dir(ps, self.m6b_out_var, 1, "输出目录")),
             (self.drop_6b, lambda ps: self._smart_drop_subtab(1, ps)),
@@ -641,7 +640,7 @@ class MovieSuiteTabPanel:
                 elif rp.suffix.lower() == ".xlsx":
                     self.m6a_script_var.set(str(rp))
                 elif rp.suffix.lower() == ".docx":
-                    if any(k in nm for k in ctok("m6a_lib_docx_keywords", ("总库",))):
+                    if any(k in nm for k in ['话在肉身', '神的显现', '总库', '全宇']):
                         self.m6a_lib_var.set(str(rp))
                     elif not self.m6a_script_var.get().strip():
                         self.m6a_script_var.set(str(rp))
@@ -651,7 +650,7 @@ class MovieSuiteTabPanel:
                 if rp.is_dir():
                     self.m6b_out_var.set(str(rp))
                 elif rp.suffix.lower() in (".xlsx", ".docx"):
-                    if any(k in nm for k in ctok("classic_db_keywords")):
+                    if any(k in nm for k in ['圣经', '经文', 'bible']):
                         self.m6b_quote_lib_var.set(str(rp))
                     elif not self.m6b_script_var.get().strip():
                         self.m6b_script_var.set(str(rp))
@@ -766,7 +765,7 @@ class MovieSuiteTabPanel:
         self._last_out_dir = op
         self._set_busy(True)
         self._append_log("=" * 64)
-        self._append_log("🚀 启动【6A：剧本引文排查】")
+        self._append_log("🚀 启动【6A：电影剧本排查神话】")
 
         lang_code = self._resolve_lang_code(self.m6a_lang_var.get())
         pool = self._get_ai_pool()
@@ -797,7 +796,7 @@ class MovieSuiteTabPanel:
                     progress_fn=self._set_progress,
                 )
                 msg = (
-                    f"6A 剧本引文排查完成！\n"
+                    f"6A 电影剧本排查神话完成！\n"
                     f"提取引文块：{res['total_blocks']} 处 | 匹配：{res['matched_blocks']} 处（{res['matched_paragraphs']} 段） | 未匹配：{res['unmatched_blocks']} 处\n"
                     f"输出文件：{Path(res['shaded_cn_en_path']).name}"
                 )
@@ -821,7 +820,7 @@ class MovieSuiteTabPanel:
             messagebox.showwarning("提示", "请选择有效的电影剧本文件，或粘贴 Google 表格/文档/云端文件链接。")
             return
         if not self._is_valid_file_or_google_link(bp):
-            messagebox.showwarning("提示", "请选择有效的《经典引文库》文件 (.xlsx/.docx) 或粘贴 Google 链接。")
+            messagebox.showwarning("提示", "请选择有效的《圣经库》文件 (.xlsx/.docx) 或粘贴 Google 链接。")
             return
         if not op:
             messagebox.showwarning("提示", "请选择输出目录。")
@@ -831,7 +830,7 @@ class MovieSuiteTabPanel:
         self._last_out_dir = op
         self._set_busy(True)
         self._append_log("=" * 64)
-        self._append_log("🚀 启动【6B：经典引文提取与匹配】")
+        self._append_log("🚀 启动【6B：电影剧本圣经提取与匹配】")
         eff_oauth = self._get_effective_oauth()
 
         def _worker() -> None:
@@ -847,7 +846,7 @@ class MovieSuiteTabPanel:
                 )
                 sc = res["status_counts"]
                 msg = (
-                    f"6B 经典引文匹配完成！共 {res['total_blocks']} 段：\n"
+                    f"6B 电影剧本圣经匹配完成！共 {res['total_blocks']} 段：\n"
                     f"完全一致 {sc['完全一致']} | 标点/前缀 {sc['标点或前缀差异']} | "
                     f"库比中文多 {sc['库比中文多']} | 库比中文少 {sc['库比中文少']} | 未找到 {sc['未找到']}"
                 )
@@ -881,7 +880,7 @@ class MovieSuiteTabPanel:
         self._last_out_dir = op
         self._set_busy(True)
         self._append_log("=" * 64)
-        self._append_log("🚀 启动【9A：排查改编稿引文（行级差异登记）】")
+        self._append_log("🚀 启动【9A：排查改编稿神话（行级差异登记）】")
 
         pool = self._get_ai_pool()
         model = self._get_ai_model()
@@ -912,7 +911,7 @@ class MovieSuiteTabPanel:
                     progress_fn=self._set_progress,
                 )
                 msg = (
-                    f"9A 排查改编稿引文完成！\n"
+                    f"9A 排查改编稿神话完成！\n"
                     f"共核对 {res['total_blocks']} 块 / {res['total_lines_checked']} 行\n"
                     f"跳过一致 {res['identical_lines_skipped']} 行 | 登记变动 {res['changed_lines_count']} 行\n"
                     f"输出：{Path(res['xlsx_path']).name}"

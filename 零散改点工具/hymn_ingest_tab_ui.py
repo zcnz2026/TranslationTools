@@ -24,7 +24,6 @@ from hymn_base_ingester import (
     parse_summary_docx,
     run_hymn_base_ingestion_pipeline,
 )
-from corpus_tokens import ctok
 from security_utils import open_path_in_os
 from sheets_reader import GoogleOAuthManager
 
@@ -417,7 +416,7 @@ class HymnBaseIngestTabPanel:
                 if any(k in nm for k in ("输出", "output", "结果")):
                     self.out_dir_var.set(str(rp))
                     self._append_log(f"📥 已填入「输出目录」：{rp}")
-                elif any(k in nm for k in ctok("lib_dir_keywords")):
+                elif any(k in nm for k in ['神话', '总库', '七卷', '1-1-1', '中英底稿', '神话库', '定稿', '定稿库', '系列']):
                     self.lib_dir_var.set(str(rp))
                     self._append_log(f"📥 已填入「三语总库目录」：{rp}")
                 elif list(rp.glob("*.xlsx")):

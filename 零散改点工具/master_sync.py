@@ -19,8 +19,8 @@ def _ensure_skill_scripts():
         candidates.append(Path(sys._MEIPASS) / "skill_scripts")
         candidates.append(Path(sys._MEIPASS))
     here = Path(__file__).resolve().parent
-    candidates.append(here.parent / ".agents" / "skills" / "scattered-revision" / "scripts")
     candidates.append(here / "skill_scripts")
+    candidates.append(here.parent / ".agents" / "skills" / "scattered-revision" / "scripts")
     for p in candidates:
         if p.exists() and str(p) not in sys.path:
             sys.path.insert(0, str(p))
@@ -29,7 +29,6 @@ def _ensure_skill_scripts():
 _ensure_skill_scripts()
 
 import docx_xml_utils  # noqa: E402
-from corpus_tokens import ctok  # noqa: E402
 from library_index import (  # noqa: E402
     normalize_cn,
     normalize_cn_loose,
@@ -65,16 +64,16 @@ _MASTER_SYNC_LOCK = threading.Lock()
 _MASTER_SYNC_CACHE: Dict[str, Tuple[tuple, "_MasterRowIndex"]] = {}
 
 
-_GENERIC_SERIES_TITLE_KEYS = frozenset(["话", *ctok("generic_series_title_keys")])
+_GENERIC_SERIES_TITLE_KEYS = frozenset(["话", *['话在肉身显现', '关于认识神', '末世基督座谈纪要', '揭露敌基督', '带领工人的职责', '关于追求真理', '基督起初的发表', '神向全宇的说话', '对神奥秘的揭示']])
 
 
 def _extract_v1_subpart_tag(text: str) -> str:
     s = (text or "").strip()
     if not s:
         return ""
-    if ctok("v1_part1") in s or re.search(r"(?:^|[/\\_\s《])起初(?:[-—－_\s·・]|$)", s):
+    if '基督起初的发表' in s or re.search(r"(?:^|[/\\_\s《])起初(?:[-—－_\s·・]|$)", s):
         return "起初"
-    if (ctok("v1_part2") in s and "奥秘" not in s) or re.search(r"(?:^|[/\\_\s《])全宇(?:[-—－_\s·・]|$)", s):
+    if ('神向全宇的说话' in s and "奥秘" not in s) or re.search(r"(?:^|[/\\_\s《])全宇(?:[-—－_\s·・]|$)", s):
         return "全宇"
     if ("奥秘" in s and "揭示" in s) or re.search(r"(?:^|[/\\_\s《])揭示(?:[-—－_\s·・]|$)", s):
         return "揭示"
@@ -276,7 +275,7 @@ def _parse_single_master_file_rows(task: Tuple[str, str, int, int]) -> List[dict
             txt = "".join(t.text or "" for t in ch.findall(".//w:t", NS)).strip()
             if txt and len(txt) <= 240:
                 pending_headings.append(txt)
-                if re.match(r"^(?:第[\s一二三四五六七八九十百\d]+部分|附篇)", txt) or txt.startswith(ctok("v1_part3_walk_prefix")):
+                if re.match(r"^(?:第[\s一二三四五六七八九十百\d]+部分|附篇)", txt) or txt.startswith('基督在众教会'):
                     cur_section = txt
         elif loc == "tbl":
             trs = ch.findall("w:tr", NS)

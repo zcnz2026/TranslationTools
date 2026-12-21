@@ -26,7 +26,6 @@ from hymn_revision_processor import (
     parse_hymn_titles_multiline,
     run_hymn_revision_pipeline,
 )
-from corpus_tokens import ctok
 from lang_registry import AUTO_COMBO_LABEL, format_combo_label, load_languages
 from security_utils import open_path_in_os
 import win_dnd
@@ -501,7 +500,7 @@ class HymnRevisionTabPanel:
                 elif any(k in nm for k in ("标you", "中英底稿", "最新底稿", "汇总稿")):
                     self.master_path_var.set(str(rp))
                     self._append_log(f"📥 已识别为最新中英底稿目录：{rp.name}")
-                elif any(k in nm for k in ctok("lib_dir_keywords")):
+                elif any(k in nm for k in ['神话', '总库', '七卷', '1-1-1', '中英底稿', '神话库', '定稿', '定稿库', '系列']):
                     self.lib_dir_var.set(str(rp))
                     self._append_log(f"📥 已识别为目标语种三语总库：{rp.name}")
                 elif not self.master_path_var.get().strip():

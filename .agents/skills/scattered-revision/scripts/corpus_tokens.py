@@ -1,179 +1,464 @@
 # -*- coding: utf-8 -*-
-"""Compressed multilingual corpus & section heading recognition token table (stdlib-only)."""
+"""多语种正文、卷册标题与引文出处识别明文常量表（无任何十六进制或压缩混淆）。"""
 from __future__ import annotations
 
-import json
-import zlib
 from typing import Any, Dict
 
-_PAYLOAD_HEX = (
-    "78dabd7c796f1b4992ef57290803b4d556376c79a681f16061f4cececcdbd9d9c56066f1f60f492d94c812592db28ac32afaeaea074a"
-    "be7458872fc9b6e4b6dd966cd96e1d3e64d33a81a77dff4b1fe1b5552435ed417f85f78bc8ac621559a4684fcf830d318f88c8ac88c8"
-    "ccc8c8c8fcaae5a499eab6753ba575a755dd6839de525ebae3cecc970786caab4f8b37374b63cb2d6d0475b4dbcaf53024804a73df94"
-    "6e9f17d57b85b1bd8d19f7f59c07774ab793dd99acd6ab9f16f4de9e5b73475fef15f24a03bcf66e8fb87be1c5deea587971b6bc7411"
-    "08a2fa985f5d9c79ba579874efae96ee3c70571f9597074bab4fca0ffb05dccfbbb5d319d3d2ba55021d5fd89f795ebc7159405741f4"
-    "0888d2ec6a15c42f2a5d293cdcfff622fab8b7ba8a8e97fb2f975f4aa0cfaafbbbb5517c36509ab95b9ab8481047bb336ad63e4af54c"
-    "babcf2da1dbc0322eef895f2fdf90a48bbe0a73b71c5bd30ef2e5ea276965e826d159063dde93396ad65cf10b5a537043d37577a7493"
-    "78c91f1001daada6ec2aca822c7581b16b514fa9a93ebfc3d082bdf5a9e28d5b7bebb7cbf72f9757968b53af223b4768dd56d2ccda0d"
-    "906b107c0da9c5006c4233b4ac1eebb6f057b3a48af66967ac96e31dd13a5aab360d34a55633ea893a52baf5445a4f8ed142eb6a6be9"
-    "55bb6d55c7105413dd5962c68feb839d9dd6c7874e1c7717efbb83b30e0838eea5d5bd370f4bd7e79dfdfc50717185203a3be387e9f7"
-    "132fe3d494b452e2c7f521d41cfa69897676b6b670e72d2d66eba6d19dd4d4b896159ff005dad9bf75beb474a903b09d9db963478e1c"
-    "e9fab8e3fbfc4c6767674bd78920979c66942d4c0713c9deeae5bdc2903b3dbdb77addbdb0b05738e75e78baf7e68e3bda8f3e76718f"
-    "7f465d8c6bbd6a2e65775b31d5c6a8d0e2dd869aa641fb3b33fe91a59c32b371ab2e58772c974d9d11c0dfe76f59ca7f558127cfa48d"
-    "eeb819f388e63271d5d694006d4537148202524aefe98eeb595262d12c14199c100a52ccafb9abd790a04f197d8dc4d14ff08f0b16ca"
-    "23cfdcd51ba5f92da161a4fd0ceb2ede168522210a4b2fd6dcc129d2ad1ed3ecab69d11dbd515e5a20ba903d23130b671feddf7fc338"
-    "aaa5a57443ebeed5c578abedaa484061ca131bd4732f812e8a41507c902fde9d236ab1946a5918c4f19e701f661e94d6c689d4da7871"
-    "f212123d7a0fa6522e702f14dcf51b541c206025350decd60dbb0e817f0e11a0de081a6d2d7f26d4a34162315f5d7d8260b28076af5e"
-    "7627068b33df0589bb6377452266101dab4fcf749f4e59a7e514a63189e2f537eed028fd9d1873c7e7dc85091af4171e499ebc1a72c7"
-    "87515b1a782338567c76094297b563574b4383a5b5f3a55b6be5c5650116148df81a77fa9be2c48c2fbbeac2d555cc5eeeec28985fbc"
-    "5740eb44bc4b4ea5d0cb78f75f72a68d95316bebbd6acceeb6cd3ecd1013eae2f3fdfe6ba0899e00bda2969397fc8644554501aedc74"
-    "c7277d4efbd96a0a9cad48b4574ba5cc5356122c344c5b8f6962ce10690cdbc3bd59334dbf7692b3b1642e1b4bb6302259209ee86264"
-    "abec1586f7ef7c8b69626f75763f7fbb164a23a8dffa4d2abf057140f1b8d5138699d5aa662e7775dc1d7fed600a923fc51bcb8ebb30"
-    "453f1886c46f99591aa59ff62347dc3ca7bc9fa537c5a5eb4ed63ce518a6a3c71d77f652f1c53ce05f166f8e39c5a137942b0dbf2ae6"
-    "fb1d3152e40fe4e7ec6d2d42f894129a40294cd9102797dd5fc4f2e608113b9820f7a75ee267ae3873d7d99f5adcfff6a6035575a7ef"
-    "39c5fca3f2cb79592833a5676bee37238ed441fe84a9e2c2650094a6171d21302f333302b13be5e5d7007012a69948694e71e4223eda"
-    "7107e9a7b4b5565ebae294ee2e60369199e2cc12328efbec9b52ff8acc109beedcdfdbbc531c5d74129693e8ec3c6c396ff3c36416e6"
-    "47c4b0f8f4e3d69f795231b0986871dd26295ab694cba1504f6872b7b3aa61a5a0d48dfa233b5cb73feea58b60a9bbfa10ab5c0ff70c"
-    "bfdec7637d2152f35bfbd7368b63734e22655a969a3de398593da11b6a8abaa1e6e2bae9b8af9f971737dd4b1bc4d5e2f44b9a04841c"
-    "420200715b53d31f9db04e102e545ea3540f5764238bb3da495d3ba5f99531339dd6306779f567cc5c96cab35a267546968508542378"
-    "80ad1ebf693288a5fc6120b8ae1b0931a7b17878192655f1e7317f74d33cc0257e959c2bbba2c96ba731ef049613d808d0379a53bc84"
-    "c097599f8a81d9202da75b3954dde90d48ae34bb8e8e05ec83fffd1abb8dcece4fbecf5fef3efee3faedaec3873e3d5c51af1e1dc462"
-    "3055a91398f7d7e6ca43cf69bd6ceb68d1adacaaa55ababa902e6f3d7447b934a61aaa6a88d2bdc24c71f20d956aaa654bc8b92d5976"
-    "4af3ca8a57afee6d5ca4324bb53de4fd85ebfbdfad53611c5295ed607a2fad7ebbbf798bca13594db515581f4a3cab264c321a0219d1"
-    "5afe152d51a36304ffa596344faa4949697daebc027be836d5a435ac745e0d704af30f048295b324b8b47bf181c9acee759c16d6fe15"
-    "2a4d9aa9338a95d1b3baac2a6d4cb99bcc9194e97de6e527b23dc3f41a2b3d7a08c950d95f74d9e7d2f01b77f609b79f8b6b2abeea4b"
-    "ed94e4c9f5fbeee210559dd5bd4fdcbff34d716468ff5a3f12549349ea29284f0abfaaece585f9f2b90db6f13b5ad4545a4f24ed334a"
-    "c28ccbefe57d01d5f5a634cb630fab0b15f641bbe3580604ece883723ecfcc4f99d85fb5f1af6efa6c627b59f63d414389ba8fa4e6fd"
-    "ca46f7e7e6dca5abccb99c91d0b28a6ac49598998a93e6a18469735ef0e4d6c6deea15d69aa40e9331963273714f259ec2786029aab4"
-    "939308b39b308ddd8587eee22b562c33a69b2933e18baef4e80a6ab92aa66b464c931f78e949e9fa33664656d3e2bcfc514a4a70f9ca"
-    "5e614de864da8c65d5d81954908da3c14e92f692b4dba4d505538927041afe41a84c564f637a8c80e63d7f05a11a50eed23c990a5861"
-    "a3d680fbbbcc48a4480c3601842d6ef62a416da13ce615051f602b71f58c25f1b35a8aada5b489c9977a589a2e601758babee26e3c8b"
-    "82c1b486f58827b6106c69e8126cbd2a8c937a5c332b90e54717f7bfbd52058309dcd6d3a6116a1e96edd8c5f2a3fef2527f15b89c64"
-    "0344179f979edeab038502b087f6f902ac78ef12d6a82a609a2c03f4bce9df3e93d12c58e269ec7e74ec13123935e5ef0179726f39fe"
-    "558da244a94e847ad4d199bafad150754232ab11618494ea882e24a51aa14588a68ebc4282a9915388cd355c17da4b8631ebabd82c45"
-    "313511d87836000f30372177b6ef83d3e4606a281ea9674abd3116aa570e1a5f61e8584acf1c085a6f187af5f01192e7c9b07535a534"
-    "311e3d3cf8ab001831143d803a23cb3aab9e54fb149559af6fdfefd97e918a9431267ccd50185c6f001e90977a56c9d966cada7ea118"
-    "6ac6ec53d2ba11d78ca46aa384c96d3f36b43e49b3b1dcfad44ccc3253db2fe2c0858f20adf5d50aaf0628bbfdd83a9bd2ec1a605f2c"
-    "211492cdf68bbe5ae184a06c35a35a676d156cd59131b657adedfb097bfbb1ada5820d85e514229141c7e27adff6fd981e6acf935908"
-    "98991420ec8b2e832ef464554b8993fa0b89a891b20b4262e3602990643446407c3548b619373326cc69d332b94d946dafa6484301b4"
-    "bda01e30f6325a6a7b2196c3485548296147186a5c8d188472d899dc74249659779cf5c2682573e98390c5e08c06f595e1e4f6421350"
-    "fed0256ecb311dc398d6eaf5a47a99a5e15c0fd85794a49e36ea7625a82727599010f9f642432d39e9095ccbd585afd291100ae9c827"
-    "15250969887e9082f0b86e2829626c56c33e8a5b3c18de972c89434be78c64581c7af3d2d85e69421acd08236b921254c6ac5647183e"
-    "5c5cd772908561456384c41146b2cd9cfd4926a7c381606075e49a2c5693aca57c891d7c13e2b01458d930f93191d619a7baedcba23e"
-    "7070846d3f362b805ad4d0d97e9c36e1255313d4e18f20aeedc72c2f2d8a7e5852615c9818ef852d17d108c08a8cb18c6a91109e84b1"
-    "71b7f5bfe41a03c196c1ee4bcdb14448a85aaa8e6585730136931a8287ad245b6359aba9547a7b3696b4757862154989f0b1229ea5c5"
-    "1c873f5a6315389b4b68c9ed57f03cc9d156ab04d520e8a4154b1a3a5aaba70441947af6501046cbf6aac92c36b3d6592d9730a0ce5a"
-    "3d0906d1e0b689eb099b376255520c82b1448d5a11edf6efaced6cee3cdf5956760a3baf959d67f87986b2c24e21525641846748bc38"
-    "103320b620f273645676d689c4eeb9dd21a45fec6c06686eed6c32f8cacecb9d8d9dc2ee0585132b3b6f1a4b1348cf77c7775eef2c03"
-    "7a6377646745d93d8f4eaded5ede59df1da9956d04029a1ed8cd23f97c6775a720beaf4284bea09ed4a3883d07e24b747cb35601a23a"
-    "dbef21ec0e00092deef623c53cdbdcd9da1d4166b99e664435bfb59b2744e63b31b350ab2951682fd08975cad42acdbbf3cffefa7c43"
-    "f9e1d1c4bbebf9482d9110ef2e8e2a7fbb71f387819b3f8cdc7c77e766144a403da8f67c417977effc0fc373c07b3772af0e7a03f9ff"
-    "f565fe877bf3cabb9bfd7fbb75bd56daa16ae56ffd2f7f78b8514f9812f687f15b007f77aebf567e12e2afcbe7df3dbc534f285e93e7"
-    "67ffba3251cb7caf7af9bb7717efd732bbdc3f599c2ebced5f04b3f0b73c9f2f5f198a647a1524f8120d1fe0786965e0edc0f8db8161"
-    "40e2ac037f7d9e06711bb07b7ff2dbfdfc83e2cd7ba5eb6bb5dc0ed61687674acf47eaf15a40ba233782747c3e8bdabd8d6bfbf3d7ca"
-    "f3eb6ffba7ea315b40969f7c87e3ee5a5ecbda17d3a5cdb1086fc0d715278ce75b278b2a74be1adad6f8cba9673fbdf0530f4cb255c4"
-    "ec8c54f530e40dd059d5d03da81895244dbb47a503b99eed7bba92d0ffefea0323c1e389750732161fe61d40f7a886517bb050c77d17"
-    "a901b56a54a57f91ce9d463e9ab688d9c59ff537aaa7fe614cfd85dd7139f113a328f18a56112588881939b0c4ec8ef32c18a65d1fe4"
-    "399ac9cbe90d642f88a96da71059cbf33cea236ba9919d5514f5cbcc01f035b3b99ccb2369d7ced44dfb83a010e9cfd46e0e833063a7"
-    "431a1b0ce81127cc7e9858303842848cf8aa15f2420a3db33c2f6447733ec7b6a67d886d4df8079b53b606f64d1dfdf870853b409925"
-    "8d6a43668056d797ff7fd4af627bc09021d34c2a5743d8e5f75164852084eaae3017c99078ce482b4d2b79e3211ae93e6de88f3dc0f5"
-    "dad6fc9145952bb5aeef34da4d5ae3116dc2055aebedac766f1e60b5376ba3ff64e6f8c136f7871ad907d9d37f8701ddacad7c90711c"
-    "e622b178779258bc3bb93b554f140da1c28218402397192f288c4dfe22d19f49290a107c5ecfd5ddd0b1fdde3eec68477563cf741d27"
-    "f4fb799d1b3b98eb7894c192ff33609e5295b3e2abf54a498f99a85b7c0adbf058326d26fefb424c4bc0cb67e88a69d91886b1b3c619"
-    "0e9a8ae54e22c48dbc5086a0a1550a53984672ba12cf61db7d963c5b4dc0a8b66967723639af628c70166182294db878955c36fddfe7"
-    "ea3ac40f727f7f98a7bbbe3bbb49ff75b3aeea68af741d3774f37ee77a2ee6689f72b413b9b1cbf803bcc3d12ee0037dbe4dbb77eb79"
-    "72235db7d1beda833cb31fe084adf5b43676ad467a519b749b36ed218d728646783fa3dd9dd1fecd86deccf7775c4679271bbb23233d"
-    "8f07bb1aeb791523dd889efcd1df94508a1e391644a94e338c6234aa340d43cf20988e27502d91d215da6fa469d36b6679571cf6321d"
-    "e8536ade7d54ed23aae3148af0ff543b7caa7d3bd5ce9c7ade9bc6be9a26dd3255be9748674b955f25d29152e533a975925074772514"
-    "096182326e14171e06a7b1bd43282ddd7770ef9e43882267061f17679e500a215008dba454e9fa0bf7ca06a7561f22c41ab16d0cfae0"
-    "a95b18a454f9f51242e018e9ead5e2d268398f4ddd32ee230cef1546ba4073aa3436822b269592b18b7b6b0fdcad29bf040187c5c925"
-    "c4b731e5e575b770b9f48ca8c81a57f4953ab0bec46d2e4d2118d2292dbe044f9dbdf57b88d346df9cfde90b14114b018c1cf5476514"
-    "1c38f818f44219f75ade839cdb2aad3136a21391c75d1691b9819afd9b5b9441cba5f1396ee1e656f1ca6377bcc0305be7ddd72f11e2"
-    "2f9b025871841128ee70eb21230c3cd82f88b26b838046d02e7704adde7882feca9af21293070b29c872f0b147716c1a6c415822937a"
-    "fc1d42064b0fc7f7efbee0ccf892cc900c86efc90c75766b5966f636b6dccdab08d906931c442b024db43857fc66ca9dbddd81f07cc4"
-    "e67771e1f03d6a6cf6097fdb1ae2d3a78a4379eeed856ba5a72308e1e63e2e5c06217c00e31426d1670a835c5e47cf83e48ae313c4aa"
-    "d92755856855d2c477ee4fcd0b32e8e052f1ce9c94a23b719e8b37d6a15b417cf17195db2ea29062291f31c2c412ee10b91b371c44bf"
-    "e67eae1d39822b3ab95ff6f6f6767d75b4edd8d7adc1fb3c1d1c0aeb95b484460b5d82e05839df038bfabfc4ba5308d9856fa51bd559"
-    "932e4d88b8db40aced8feb97dbdee6077e5c9ffe15c26d1174db45578c8a0b0fdc870350ee67eeb971e8ef6dce3d1c683d41c3d19b24"
-    "105fbd2602531df12302529d4a99887325503fe3b0fb66d8f11c39c38eefb19101ec14e30dca9532cab5767cd1d969e0fad1f7f93b74"
-    "03e96d7eec6dfe32f7fcee8febfd5d5f1d693bfaf3afa97b88d27730c01c8cbcf2c606fd94eee4a910dac13f7c71cb29230cf30aba71"
-    "0561ec4f1ddc28c3dd30c75dbd5e5e2c38fbdf9ea7918a79ca5d5a77c4c504a7fce8813b34e91427e770a9acaa3790cc71eec291af5b"
-    "39c8bb834adac05c16589430b4a030da7ef5a9887766ee7f6ed1ad09e6f5e7d2714005b892e4fca7b851f107889a7e7f4fc1c04e38c7"
-    "7f29fb6b0e0a76bc528e33f6e8c8ac236f4551313b2b4e387cf1299cf75afd732cab67ec5c16a1e95e11dfd9816c8e87d841ac38f619"
-    "4bc38283e38463a9b845c1db1acad06fdc39a5660de4e807b9acd693ebd3e25194da7ff1b593c99a99a466e980b4d51c38e2c435283f"
-    "7745a6e24ee55e4a0639d5023d1e411d6dc7036208ae30de88e8e02b7b8718ea105d7dfb47cf5dfec0afb3b685978cca52825e39e80c"
-    "75834a0333cb0907ad53bb0e9af3daa24912b3fb144d5f3489d304e8d76172abc0cddec645877907731a4d683495f97598afa8c3d455"
-    "ea24adbbb4e2d25aebf0c73c788ab6a76835f0d7482ca281f5f2819fc68c4d4b2646d11216c225fa4efa485a1469a676b010d25401ae"
-    "e1abd7aed122476b9b83f5ccc1f44c6b18686cd18ae560a1a2b5c8c1ca043a7318a7b769056a306942b25c8891760d83ed7ffdb8f18d"
-    "3f46f95ee4c7ad72f00ee1766457adbe7883d6bb8c09821d47db8f31011eafff8ebb8749ed94f3ef88ce75fe008d767e6f260de77338"
-    "ef9c3f99696c6f9c5f23361d7721744aff8e7d1094fa0dab37a5fe88587968b02e60e9c60a2731e0b0eb496137ca396cf4ece419fcda"
-    "398182d86fc3f91f1a6e879cc268c75d4614c32792757e8f807de74fda4972ee613fe6fc0e57c92c1d2d9e36e33479e02203cea090fa"
-    "8f5cba073b29e75f34f20e9886993e83de5bc99c4a34b0c571fe94b393ce9fd5744e4b39ff46e7400ee618f48842929ddf9ccdaace7f"
-    "68b8e4815b0bce6f2cf0018d9b3dce1fd1ed34c6e91fb3e6492ddb03c81821e814196f39ff8ab901f0bfc78d4d817856ebd341ff5f70"
-    "68a5a5481e874934c7a3e4572d3871a51532839c62bacddf4bd795abc576e2b89cbee832a8f33f4ddc03fad4f93cae66302f79f7d7c0"
-    "9f98960d95fcd6a4f92570b1ed0f6aba07935f6bd757ed6db845f6b5df3e6d38e950a3d20b3a38cbf8166d600116abeef7f91b7ceb85"
-    "e7ffcafd61dcc843f03f5deea51f0c3efaa1db5feb934889a50617b13abec03dacaec3f8d3f10574b78b2f0c87ca9d7fd8a713d35b5b"
-    "0f07be088bf2a76456904dd1f5f1cf044732583602dcd012b5a6489813412a3488e582f011962bf08747e8211aa4cdb02974f718f03e"
-    "6b3efec7b3e6efff40e260daca08bb219e8bf1cdc95af6b13934262f687f9fbff951b469471f3e80353604cecb2ccca7d6a079270db0"
-    "9fdcdce32bb972b9dcdbba434b96fc1106b45c56b1263d7247b1b45c182ce1aae47b5b89e20385ad28ad44df4cfbac294b51da86d20c"
-    "0cdb869ef9c80bb9830bbca585eb7455b0d59ba34206a02314ec9f3ac25c6f6d95a2e5d1f1d3c8b739d3fd2792ed4f2993f6904c8408"
-    "5ac3ace4f92e623844dbd2824f33c4aa03cc6a1a1634eeba02866f2b9bbe756a84692d447dd8ec0d0c7e3ad5a35f3ad86b3df193dbeb"
-    "0758e2ce1ff1a681b7eec3f0f830cbdcc2e18ce69ccac26fd69ce11d36e52b863771afedb854cec3a18110148e3f0ce8e2b077f30b0e"
-    "477c45f49b039e7bd89ddec4ae4c5ca677274629b13525cefdc5f5cde2d2d5d2cb7b7cc9751497f5c54d7d7ecba14bb4285b91575b55"
-    "f8da2df1144069611acb09df2af5de6be0d66bcbdfe6fb23aa382ddcd174ff8f7cbb360e787085b0cbfb56b03ca26171595ee16a42ab"
-    "64e9088d5623338b0369af3ef84b1ce19bea5e1b55bcacbc155039d40e9f708b5cb0a65251f578840caff0a330aa184a1775c5530568"
-    "55bc61c348326022000a9bd0f2a1bce71a02f5de4704e9480879388497577af86271f80b233ed0d31d851bf5c349fc66e50d7a7e4bc5"
-    "fba26023dae9582adc4890318117300439f96a88fcea2aa188f7309aedb66c2492068e0dc46327611211d20ccbb986ba483c7e16dd0c"
-    "bdc9d0744fc33c8ce7b2c2f09391644159d21b0837b67c89b279d54d9615bf66d54d5142141bc8269e7874a0eadd20d87012db47e84e"
-    "e4f414b6441add333d0029dc94b86bea4772d037292afc096a96df81a132712339a2bf042cf035cf4a5442942412b201d8aa4adf46e6"
-    "37859adb3084dc171fba6b605bd3dbfa56ed1e6a88d69ac1d58632fd69ad6cc1b9d1807dddf1c5afb030757ddcd8fa3eb099a6b720be"
-    "95e5f3979fc8f9f04dc8dbfce8dbfcf87b6e459ae49bb0531aef5a02dce2651699aec3926d54f1b9505a4aea46c040f92d696feb7bb2"
-    "dfebe5dfb7ada965d9a715e1849f09aa9a16fd055f58005d5128e1593030cd5b35b37e985ce58d20cfbec0b159e9d535fc17e5225bdd"
-    "2af5502edf958ea29003a97ae1cea0fbfb200ab7deec797f55f0b3f2e51fbff6e9bdf2f00035c67fc9a0e127a43c75ad6ebdf20052a5"
-    "f1188e0134fe40ff2da498117a04c97fc227488aa63df19446820e5d6167793e4942199c962fb9c1672452e2d901ed342d7e1d2d41b7"
-    "a5f85c3e7227df924cf08f404a69274503f2e48e1b784c0f6b795e289116d0462edd221e3810a77b64d62d5384a6213c552225601113"
-    "6113b07f0048df7dfd053ff4e5bbb3644e607c69d22c0e8cc041a1e03c3d0bc17e2f9990f0f08171e7bdb344eafc83a7de1b12964c08"
-    "e02c3c6504ec1f3712303dbd216a18e6a8a58aef0b1c4462832c8d574e10488e4ff41998d1da23d1463c344ab4fb68ed3edad13e846d"
-    "33efe509a7680169d9541f0776b70940d1522dca8887c2cd7828ed3eca51bc44c228dea9a9208eb46c25e63b0c654e36558b37e2e171"
-    "5321bc761f4f83d391f08267b2c48911b2bdb9526892c6d2081ed6924096d74985a4cb522425594b882f78a0cb4f692d1159766dca84"
-    "a74b3d9e2ab19f9ebabebec4ead3232032cc49e1d6172621c52ab067d44bf0af8486ab9409b2ff9f78bef89223f885075526655fe14d"
-    "e5be7ae7cadc386d7ab4809f5566058a651aaccae2009a3e4cdc5f47b1d98bd036535e35203046d02d8fcbfe49357dc4ca34c7fca982"
-    "7b0424b8a1b12c8347d9049d7fc5cfc6643d6e7fe9bd8b92120a5d75da4d02ba46df8e6ac46ff02c6889ac277b8abb13bdf24ec579b6"
-    "bbc6b26737b24cc93942e5e92d78704ebca2577ea84e80c7bdb77e92a625a02b27eb0c7d830c7bbc3daa8a5f4f01b494d40071f44e1d"
-    "199f630df0de2352d38262f0509e787f852640ae6430b347e589b5eab89e37b7b45250bd602043cae60dd59bccc4993e0f822d6edff0"
-    "def549d3ed0ff1ca109ff6f38a407d4405132400315e04353f1a80c2350a440d153429b7f834932a6b7e305a80053748dc517bd4bebe"
-    "5c9f480af8b35a464c8c818802e2d58d271403844ac881fbc280b289846c42841df0f09963a28904078a1284a41e4bcab9311898c02f"
-    "ebdd66a2b1a49af51a88797c5185ec02d10b3ccd9176a34ec5ba2a521eb8cd4b4df09090b7de4f188a0f80648a7e6c0f2bdbe76179a7"
-    "898435bec4b054d992968a9ac2c191b77a78878df4d5af095654b6a4fa3cd1270d4ff3bcb348eafdaa58c6a8b2e54ba9d222869c74ba"
-    "7254c90bd355d240aa148b97c9e3d13fc324721bbc76f109964878f3bd29e66def9413878652fb901d1ae549be72e025b3de9c5f8d3b"
-    "3156c19d18e3893e84dbeee32684c8823120f421c3f43909ef504da4e56491f126743f4e84d59f3e4bf3cede445a4ec1385363190482"
-    "494806176876c954cee8644e20e1712856bf40cc09e1cc6d8987a3e4599ec84806da74aec7df128e4df1198972c9483b7804e8174866"
-    "d6a5e33195e808a656d3690fd0398ae838fe042f1ca62250c4c2c87e88c34799f4daafc6f385093cd9ae8fd7eee3d97480291145a80d"
-    "0f251aaca24a0a239596c2f0a370684e9a9a97ecd7c48ac57062d2d0c4bc1488d4a1bedce179439c928a941c45aa25174411cb43c4a7"
-    "2fd0d0e10d451b03080665341efde2aca22225640577329a70f831a0e04d18c51708b282311e4abb8f72f4cbc0a0a6437e310a615f14"
-    "68493c2a07f6516f64b787e01111e0c3afd242da2ee1db3df86361fa4301fa64391d93f0c73c787af5adc57b07ee91841e7e236c5ef9"
-    "1059561af75e6c037de2c4126f87bcc3679191cf93d9dd291547a4b0503329cd7b503078772bfcbeef9f45d8fc3f236cbe45a0578e13"
-    "9904c53e0d2ec3b703574f3d9f0f9e79a4ddd0cc9078a3970d7f5afe41cd6ec7d364d998b887ea6e5ea637a1f910440199e2e4ba525c"
-    "58739f8d2aeec0b7eeec9cb2f766b3f87a9e7edc3bb34af90ae48abae97b4855e8211e58d29b180bd1c373d44c6fb9a0e031b8bdf55b"
-    "8afbe6b97b295f4b0f4752821e6dd99271bca6699e225efddadfecfdc6405cab95540ee115303c26a9c05c27877afb91f6cf8e1e39f2"
-    "4b7acc7272593c7ceafbf9bc4a1cbc61d2a44732bd1afce7cdbe272fe111943be2a5c7fbfd05f934b1ec125e4b56a5ab36f42473a5d3"
-    "5ef0193fb31e387f02d5274fe021c0a1101d333dbebcb7799159b38aedebfee4b56a0aec2df34e6ee88166858e30da94ce96ff4c9a38"
-    "9a50f8e4448961c42a30a78c8492568d6a2276825c82ef858017a5e9d376aed65ec1a38b7757c425bc555c94794d776b8e2bdfe7bf01"
-    "f0b0bcad46b78e762fd1759e9bb84f736eb79feed16ceebca1ab43118de16ea568ac797c8c83ee9e44651450fb533bcbe822dde3dba4"
-    "be015e2437889077050945b849c7370c77fb711aa31cda99de3d479fa2fcf2f82f8eb47edaf2f5ff03d65de2c7"
-)
-
-_CACHE: Dict[str, Any] = {}
+TOKEN_MAP: Dict[str, Any] = {'baseline_file_keywords': ['神话', '神话段落', '段落', '底表', '检查'],
+ 'book_banner_substrings': ['末世全能神的话',
+                            '圣经中神的话',
+                            '圣经中的话',
+                            '相关诗歌',
+                            '相关电影',
+                            '相关视频',
+                            '相关经历见证',
+                            '相关讲章',
+                            'слова на всемогъщия бог',
+                            'божии слова от библията',
+                            'слова от библията',
+                            'свързани химни',
+                            'свързани филми',
+                            'свързани откъси от филми',
+                            'свързани свидетелства',
+                            'свързани проповеди',
+                            'words of almighty god of the last days'],
+ 'book_dir_keywords': ['单语', '书稿', '五大项'],
+ 'book_multilingual_banners_exact': ['圣经中的话',
+                                     '圣经中神的话',
+                                     '末世全能神的话语',
+                                     '相关电影',
+                                     '相关电影片段',
+                                     '相关视频',
+                                     '相关经历见证',
+                                     '相关讲章',
+                                     '相关诗歌',
+                                     'слова от библията',
+                                     'божии слова от библията',
+                                     'слова на всемогъщия бог от последните дни',
+                                     'свързани филми',
+                                     'свързани откъси от филми',
+                                     'свързани видеоклипове',
+                                     'свързани видеа',
+                                     'свързани свидетелства за преживяване',
+                                     'свързани проповеди',
+                                     'свързани химни',
+                                     'words from the bible',
+                                     "god's words from the bible",
+                                     'god’s words from the bible',
+                                     'words of almighty god of the last days',
+                                     'related movies',
+                                     'related movie extracts',
+                                     'related movie clips',
+                                     'related videos',
+                                     'related experiential testimonies',
+                                     'related sermons',
+                                     'related hymns',
+                                     'слова из библии',
+                                     'слова бога из библии',
+                                     'слова всемогущего бога последних дней',
+                                     'связанные фильмы',
+                                     'связанные отрывки из фильмов',
+                                     'связанные видео',
+                                     'связанные свидетельства опыта',
+                                     'связанные проповеди',
+                                     'связанные гимны',
+                                     'слова з біблії',
+                                     'слова бога з біблії',
+                                     'слова всемогутнього бога останніх днів',
+                                     'szavak a bibliából',
+                                     'isten szavai a bibliából',
+                                     'az utolsó napok mindenható istenének szavai',
+                                     'kapcsolódó filmek',
+                                     'kapcsolódó filmrészletek',
+                                     'kapcsolódó videók',
+                                     'kapcsolódó tapasztalati tanúságtételek',
+                                     'kapcsolódó prédikációk',
+                                     'kapcsolódó énekek',
+                                     'słowa z biblii',
+                                     'słowa boga z biblii',
+                                     'słowa boga wszechmogącego dni ostatecznych',
+                                     'cuvinte din biblie',
+                                     'cuvintele lui dumnezeu din biblie',
+                                     'cuvintele lui dumnezeu atotputernic din zilele de pe urmă',
+                                     'palabras de la biblia',
+                                     'palabras de dios en la biblia',
+                                     'palabras de dios todopoderoso de los últimos días',
+                                     'películas relacionadas',
+                                     'extractos de películas relacionados',
+                                     'fragmentos de películas relacionados',
+                                     'videos relacionados',
+                                     'vídeos relacionados',
+                                     'testimonios experienciales relacionados',
+                                     'sermones relacionados',
+                                     'himnos relacionados',
+                                     'palavras da bíblia',
+                                     'palavras de deus da bíblia',
+                                     'palavras de deus todo-poderoso dos últimos dias',
+                                     'filmes relacionados',
+                                     'trechos de filmes relacionados',
+                                     'testemunhos experienciais relacionados',
+                                     'sermões relacionados',
+                                     'hinos relacionados',
+                                     'paroles de la bible',
+                                     'paroles de dieu dans la bible',
+                                     'paroles de dieu tout-puissant des derniers jours',
+                                     'films associés',
+                                     'extraits de films associés',
+                                     'vidéos associées',
+                                     "témoignages d'expérience associés",
+                                     'témoignages d’expérience associés',
+                                     'sermons associés',
+                                     'hymnes associés',
+                                     'cantiques associés',
+                                     'worte aus der bibel',
+                                     'gottes worte aus der bibel',
+                                     'worte des allmächtigen gottes der letzten tage',
+                                     'zugehörige filme',
+                                     'zugehörige filmausschnitte',
+                                     'zugehörige videos',
+                                     'zugehörige erfahrungszeugnisse',
+                                     'zugehörige predigten',
+                                     'zugehörige hymnen',
+                                     'parole della bibbia',
+                                     'parole di dio nella bibbia',
+                                     'parole di dio onnipotente degli ultimi giorni',
+                                     '성경 말씀',
+                                     '성경 속 하나님의 말씀',
+                                     '말세 전능하신 하나님의 말씀',
+                                     '관련 영화',
+                                     '관련 영화 클립',
+                                     '관련 동영상',
+                                     '관련 간증',
+                                     '관련 설교',
+                                     '관련 찬송',
+                                     '聖書の中の言葉',
+                                     '聖書の中の神の言葉',
+                                     '終わりの日の全能神の言葉',
+                                     '関連映画',
+                                     '関連映画抜粋',
+                                     '関連動画',
+                                     '関連体験証し',
+                                     '関連説教',
+                                     '関連賛美歌'],
+ 'cc_classic_hint_word': '圣经',
+ 'cc_classic_ref_rx': '(?:创世记|出埃及记|利未记|民数记|申命记|约书亚记|士师记|路得记|撒母耳记[上下]|列王纪[上下]|历代志[上下]|以斯拉记|尼希米记|以斯帖记|约伯记|诗篇|箴言|传道书|雅歌|以赛亚书|耶利米书|耶利米哀歌|以西结书|但以理书|何西阿书|约珥书|阿摩司书|俄巴底亚书|约拿书|弥迦书|那鸿书|哈巴谷书|西番雅书|哈该书|撒迦利亚书|玛拉基书|马太福音|马可福音|路加福音|约翰福音|使徒行传|罗马书|哥林多[前后]书|加拉太书|以弗所书|腓立比书|歌罗西书|帖撒罗尼迦[前后]书|提摩太[前后]书|提多书|腓利门书|希伯来书|雅各书|彼得[前后]书|约翰[一二三]书|犹大书|启示录|[\\u4e00-\\u9fff]{1,3})\\s*\\d+\\s*[:：]\\s*\\d+',
+ 'classic_cn_header_hints': ['中文', '和合本', '经文', '原文', 'cn'],
+ 'classic_db_keywords': ['圣经', '经文', 'bible'],
+ 'classic_sheet_hints': ['圣经', '经文', 'Bible', '经典', '引文', 'Sheet1'],
+ 'default_hymn_doc_name': "update God's words in hymn",
+ 'default_scattered_name': "God's words",
+ 'default_scattered_name_curly': 'God’s Words',
+ 'fa_section_header_rx': '^(?:附篇[\\s\\u3000]*[“\\"]?神向全宇|基督在众教会行走时的说话[\\s\\u3000]*[一二三四五六七八九十\\d]+\\s*$)',
+ 'fa_tail_tag_rx': '（\\s*(?:审判|话|出书用|选段\\s*\\d+\\s*-\\s*\\d+|\\d+\\s*-\\s*\\d+)\\s*）|\\(\\s*(?:审判|话|出书用|选段\\s*\\d+\\s*-\\s*\\d+|\\d+\\s*-\\s*\\d+)\\s*\\)',
+ 'fel_sub_header_cn': '上面的交通',
+ 'fel_sub_header_en': 'Fellowship From',
+ 'fellowship_notice_rx': 'notice\\s+from\\s+the\\s+church',
+ 'generated_quote_artifact_tokens': ['讲道稿排查神话', '神话摘取', '排查神话'],
+ 'generic_series_title_keys': ['话在肉身显现',
+                               '关于认识神',
+                               '末世基督座谈纪要',
+                               '揭露敌基督',
+                               '带领工人的职责',
+                               '关于追求真理',
+                               '基督起初的发表',
+                               '神向全宇的说话',
+                               '对神奥秘的揭示'],
+ 'hymn_anthem_prefix_rx': '^国度礼歌[\\s\\u3000·・\\-—_:：]+(.+)$',
+ 'hymn_article_header_exacts': ['神话篇目', '篇目', '原文篇目'],
+ 'hymn_article_header_substrings': ['涉及的诗歌', '涉及神话', '话涉及', '涉及原文'],
+ 'hymn_bi_anchors': [['以色列', ['israel']],
+                     ['迦南', ['canaan']],
+                     ['东方', ['east']],
+                     ['西方', ['west']],
+                     ['撒但', ['satan']],
+                     ['魔鬼', ['devil']],
+                     ['大红龙', ['great red dragon', 'red dragon']],
+                     ['耶和华', ['jehovah']],
+                     ['弥赛亚', ['messiah']],
+                     ['耶稣', ['jesus']],
+                     ['基督', ['christ']],
+                     ['圣灵', ['holy spirit']],
+                     ['罗得', ['lot']],
+                     ['挪亚', ['noah']],
+                     ['秦国', ['qin']],
+                     ['犹太', ['judea', 'jew']],
+                     ['锡安', ['zion']],
+                     ['非拉铁非', ['philadelphia']],
+                     ['全能神', ['almighty god']],
+                     ['肉身', ['flesh']],
+                     ['国度', ['kingdom']],
+                     ['荣耀', ['glory', 'glorious']],
+                     ['审判', ['judgment', 'judge', 'judged']],
+                     ['饥寒', ['hunger and cold', 'hungry', 'cold']],
+                     ['白云', ['white cloud']],
+                     ['夫子', ['master']],
+                     ['社会学家', ['sociologist']],
+                     ['科学', ['science']],
+                     ['自由', ['freedom', 'free']],
+                     ['民主', ['democracy']]],
+ 'hymn_ignore_header_rx': '^(序号|行号|行数|字数|英文字数|词数|200倍数|倍数|对比|row|no|id|备注|说明|批注|状态|检查|检查人|修改人|登记人|审核人|确认|复查|时间|日期|问题|原因|性质|问题性质|类型|改点数|诗歌题目|神话题目|看稿|谷歌|google|拆词|分词翻译|短语翻译|术语|属灵术语|词条依据|gs|g\\+s|《话》涉及.*)$',
+ 'hymn_non_edit_substr_rx': "(谷歌|google\\s*translate|分词翻译|短语翻译|拆词|属灵术语|词条依据|准确度|\\bg\\+s\\b|看稿|三语稿链接|glossary|original\\s*audio|已设函数|更改原因|问题性质|\\bteam'?s?\\s*notes?\\b|\\btr'?s?\\s*notes?\\b|\\breviewer'?s?\\s*comments?\\b|\\byour\\s*reply\\b|\\bnotes?\\b|\\bcomments?\\b|\\breply\\b)",
+ 'lib_dir_keywords': ['神话', '总库', '七卷', '1-1-1', '中英底稿', '神话库', '定稿', '定稿库', '系列'],
+ 'm6a_lib_docx_keywords': ['话在肉身', '神的显现', '总库', '全宇'],
+ 'msp_citation_tail_rx': '(?:[\\s\\u3000—\\-―·・]*(?:[（\\(]\\s*(?:摘自|选自|出自|改编自)?\\s*《[^》]+》[^）\\)]*[）\\)]|《[^》]+》|(?:摘自|选自|Excerpted\\s+from|Adapted\\s+from|from)\\s*[:：]?\\s*The\\s+Word[^;\\n]*|\\(\\s*(?:The\\s+Word|Vol\\.|Excerpted\\s+from|Adapted\\s+from)[^)]*\\)))+[\\s\\u3000。.，,；;]*$',
+ 'msp_classic_books': [['gen', ['创世记', '创', 'genesis', 'gen']],
+                       ['exod', ['出埃及记', '出', 'exodus', 'exod', 'ex']],
+                       ['lev', ['利未记', '利', 'leviticus', 'lev']],
+                       ['num', ['民数记', '民', 'numbers', 'num']],
+                       ['deut', ['申命记', '申', 'deuteronomy', 'deut']],
+                       ['josh', ['约书亚记', '书', 'joshua', 'josh']],
+                       ['judg', ['士师记', '士', 'judges', 'judg']],
+                       ['ruth', ['路得记', '得', 'ruth']],
+                       ['1sam', ['撒母耳记上', '撒上', '1samuel', '1sam']],
+                       ['2sam', ['撒母耳记下', '撒下', '2samuel', '2sam']],
+                       ['1kgs', ['列王纪上', '王上', '1kings', '1kgs']],
+                       ['2kgs', ['列王纪下', '王下', '2kings', '2kgs']],
+                       ['1chr', ['历代志上', '代上', '1chronicles', '1chr']],
+                       ['2chr', ['历代志下', '代下', '2chronicles', '2chr']],
+                       ['ezra', ['以斯拉记', '拉', 'ezra']],
+                       ['neh', ['尼希米记', '尼', 'nehemiah', 'neh']],
+                       ['esth', ['以斯帖记', '斯', 'esther', 'esth']],
+                       ['job', ['约伯记', '伯', 'job']],
+                       ['ps', ['诗篇', '诗', 'psalms', 'psalm', 'ps']],
+                       ['prov', ['箴言', '箴', 'proverbs', 'prov']],
+                       ['eccl', ['传道书', '传', 'ecclesiastes', 'eccl']],
+                       ['song', ['雅歌', '歌', 'songofsolomon', 'song']],
+                       ['isa', ['以赛亚书', '赛', 'isaiah', 'isa']],
+                       ['jer', ['耶利米书', '耶', 'jeremiah', 'jer']],
+                       ['lam', ['耶利米哀歌', '哀', 'lamentations', 'lam']],
+                       ['ezek', ['以西结书', '结', 'ezekiel', 'ezek']],
+                       ['dan', ['但以理书', '但', 'daniel', 'dan']],
+                       ['hos', ['何西阿书', '何', 'hosea', 'hos']],
+                       ['joel', ['约珥书', '珥', 'joel']],
+                       ['amos', ['阿摩司书', '摩', 'amos']],
+                       ['obad', ['俄巴底亚书', '俄', 'obadiah', 'obad']],
+                       ['jonah', ['约拿书', '拿', 'jonah']],
+                       ['mic', ['弥迦书', '弥', 'micah', 'mic']],
+                       ['nah', ['那鸿书', '鸿', 'nahum', 'nah']],
+                       ['hab', ['哈巴谷书', '哈', 'habakkuk', 'hab']],
+                       ['zeph', ['西番雅书', '番', 'zephaniah', 'zeph']],
+                       ['hag', ['哈该书', '该', 'haggai', 'hag']],
+                       ['zech', ['撒迦利亚书', '亚', 'zechariah', 'zech']],
+                       ['mal', ['玛拉基书', '玛', 'malachi', 'mal']],
+                       ['matt', ['马太福音', '太', 'matthew', 'matt', 'mt']],
+                       ['mark', ['马可福音', '可', 'mark', 'mk']],
+                       ['luke', ['路加福音', '路', 'luke', 'lk']],
+                       ['john', ['约翰福音', '约', 'john', 'jn']],
+                       ['acts', ['使徒行传', '徒', 'acts']],
+                       ['rom', ['罗马书', '罗', 'romans', 'rom']],
+                       ['1cor', ['哥林多前书', '林前', '1corinthians', '1cor']],
+                       ['2cor', ['哥林多后书', '林后', '2corinthians', '2cor']],
+                       ['gal', ['加拉太书', '加', 'galatians', 'gal']],
+                       ['eph', ['以弗所书', '弗', 'ephesians', 'eph']],
+                       ['phil', ['腓立比书', '腓', 'philippians', 'phil']],
+                       ['col', ['歌罗西书', '西', 'colossians', 'col']],
+                       ['1thess', ['帖撒罗尼迦前书', '帖前', '1thessalonians', '1thess']],
+                       ['2thess', ['帖撒罗尼迦后书', '帖后', '2thessalonians', '2thess']],
+                       ['1tim', ['提摩太前书', '提前', '1timothy', '1tim']],
+                       ['2tim', ['提摩太后书', '提后', '2timothy', '2tim']],
+                       ['titus', ['提多书', '多', 'titus']],
+                       ['phlm', ['腓利门书', '门', 'philemon', 'phlm']],
+                       ['heb', ['希伯来书', '来', 'hebrews', 'heb']],
+                       ['jas', ['雅各书', '雅', 'james', 'jas']],
+                       ['1pet', ['彼得前书', '彼前', '1peter', '1pet']],
+                       ['2pet', ['彼得后书', '彼后', '2peter', '2pet']],
+                       ['1jn', ['约翰一书', '约一', '1john', '1jn']],
+                       ['2jn', ['约翰二书', '约二', '2john', '2jn']],
+                       ['3jn', ['约翰三书', '约三', '3john', '3jn']],
+                       ['jude', ['犹大书', '犹', 'jude']],
+                       ['rev', ['启示录', '启', 'revelation', 'rev']]],
+ 'msp_classic_cn_header_tokens': ['chinese', '中文', 'cn', '经文', '引文'],
+ 'msp_classic_ref_header_tokens': ['ref', 'reference', '出处', '经文出处', '引文出处', '章节', '节', '书卷', 'citation'],
+ 'msp_classic_sheet_cand_names': ['bible verses', 'bible verse', 'bible', '圣经经文', '圣经', '聖經經文', '聖經'],
+ 'msp_classic_sheet_pref_tokens': ['bible', '圣经'],
+ 'msp_duration_banner_tok': '神话时长',
+ 'msp_excerpt_from_main_book': '摘自《话在肉身显现》',
+ 'msp_excerpt_from_word_en': 'excerpted from the word',
+ 'msp_extract_tab_excl_tokens': ['god', '神话', 'bible', '经文', 'hymn', '诗歌'],
+ 'msp_extract_tab_pref_tokens': ['gods word', "god's word", 'bible verse', '圣经经文', '神话选段'],
+ 'msp_filter_header_aliases': ['筛选列', '神话圣经筛选列', '神话、圣经筛选列', '筛选', 'filter', 'category'],
+ 'msp_filter_hymn_quote_tok': '神话诗歌',
+ 'msp_filter_primary_tok': '神话',
+ 'msp_filter_verse_tok': '经文',
+ 'msp_from_main_book_en': 'from the word appears in the flesh',
+ 'msp_introducer_cn_rx': '^[\\s\\u3000「『“\\"‘\'，,。；;—\\-]*(?:[^。\\n「『“\\"]{0,24}?)(?:全能神的话|全能神|主耶稣|耶稣基督|耶稣|耶和华神|耶和华|经上|圣经上|经文|使徒保罗|保罗|彼得|约翰|大卫|先知|神的话|神话语|主的话|神|主)[^\\n“”「『\\"。？！：:]{0,16}?(?:说|道|记载|记着说|所说|告诫|教导|应许|预言|警告|启示|回答|问)(?:\\s*[：:,，]\\s*|\\s*(?=[「『“\\"]))',
+ 'msp_introducer_en_rx': '^[\\s,;.\\-—\\"“‘\']*(?:As\\s+)?(?:Almighty\\s+God(?:[\'’]s\\s+words?)?|God(?:[\'’]s\\s+words?)?|Christ(?:\\s+of\\s+the\\s+last\\s+days)?|The\\s+Lord\\s+Jesus|Lord\\s+Jesus|Jesus\\s+Christ|Jesus|Jehovah\\s+God|Jehovah|The\\s+Scriptures?|The\\s+Bible|Paul|Peter|John)[^:\\n“”\\"]{0,36}?(?:says?|said|states?|stated|spoke|wrote|prophesied|taught|declares?|declared|warns?|warned|asked)\\s*(?:[,:—\\-]+\\s*|\\s*(?=[\\"“‘\']))',
+ 'msp_main_book_guillemet': '《话在肉身显现》',
+ 'msp_non_primary_filter_keywords': ['圣经', 'bible', '图解', '书名', '俗语', '撒但毒素', '词汇表', 'hymn'],
+ 'msp_notes_header_aliases': ['church notes', 'church note', "adaptor's notes", 'notes', 'note', '备注'],
+ 'msp_primary_filter_tokens': ["god's word", "god's words", 'gods word', 'gods words', '神话', '神话语', '神的话'],
+ 'msp_primary_sheet_cand_names': ['gods words', 'gods word', "god's words", "god's word", '神话', '神話'],
+ 'msp_primary_sheet_pref_tokens': ['gods word', "god's word", '神话'],
+ 'msp_primary_sheet_sub_tokens': ['gods word', "god's word", '神话选段'],
+ 'msp_pure_citation_line_rx': '^[\\s\\u3000—\\-―·・。.，,；;:：”\\"\'’」』（）\\(\\)]*(?:摘自|选自|出自|改编自|Excerpted\\s+from|Adapted\\s+from|from\\s+)?[\\s\\u3000]*(?:《[^》]*》|The\\s+Word(?:[,\\s]+Vol\\.|\\s+Appears\\s+in\\s+the\\s+Flesh)[^;\\n]*|\\(\\s*(?:The\\s+Word|Vol\\.|Excerpted|Adapted)[^)]*\\))[\\s\\u3000—\\-―·・。.，,；;:：”\\"\'’」』（）\\(\\).]*$',
+ 'msp_pure_introducer_cn_rx': '^[\\s\\u3000「『“\\"‘\'，,。；;—\\-]*(?:正如|就像|诚如|如)?(?:全能神的话|全能神|主耶稣|耶稣基督|耶稣|耶和华神|耶和华|神的话|神话语|主的话|神|主)[^\\n“”「『\\"。？！：:]{0,12}?(?:说|道|所说)\\s*[：:,，]?\\s*$',
+ 'msp_the_word_en': 'the word',
+ 'qc_classic_ref_cn_rx': '[（\\(]\\s*((?:马太福音|马可福音|路加福音|约翰福音|使徒行传|罗马书|哥林多[前后]书|启示录|创世记|出埃及记|诗篇|箴言|约伯记|太|可|路|约[一二三]?|徒|罗|林[前后]|加|弗|腓|西|帖[前后]|提[前后]|多|门|来|雅|彼[前后]|犹|启|创|出|利|民|申|书|士|得|撒[上下]|王[上下]|代[上下]|拉|尼|斯|伯|诗|箴|传|歌|赛|耶|哀|结|但|何|珥|摩|俄|拿|弥|鸿|哈|番|该|亚|玛)\\s*\\d+\\s*[:：]\\s*\\d+(?:\\s*[-–—~～,，]\\s*\\d+)*)\\s*[）\\)]',
+ 'qc_classic_ref_en_rx': '\\(\\s*((?:[123]\\s*)?(?:Matthew|Mark|Luke|John|Acts|Romans|Corinthians|Galatians|Ephesians|Philippians|Colossians|Thessalonians|Timothy|Titus|Philemon|Hebrews|James|Peter|Jude|Revelation|Genesis|Exodus|Leviticus|Numbers|Deuteronomy|Joshua|Judges|Ruth|Samuel|Kings|Chronicles|Ezra|Nehemiah|Esther|Job|Psalms?|Proverbs|Ecclesiastes|Isaiah|Jeremiah|Ezekiel|Daniel)\\s+\\d+:\\d+(?:\\s*[-–—~]\\s*\\d+)*)\\s*\\)',
+ 'qc_en_citation_paren_rx': '\\(\\s*(?:The\\s+Word|Vol\\.|Adapted\\s+from|Excerpted\\s+from|Follow\\s+the\\s+Lamb)[^)]{2,200}\\)',
+ 'qc_leading_intro_cn_rx': '^[\\s\\u3000，,。；;—\\-]*(?:正如|就像|诚如|如)?(?:全能神|主耶稣|耶稣基督|耶稣|耶和华神|耶和华|经上|圣经上|神的话|神话语|主的话|神|主)[^\\n“”\\"『「。？！]{0,14}?(?:说|道|记载|记着说|所说|揭示|警告|告诫|要求|应许|预言|教导|交通|解剖|斥责[^\\n“”\\"：:]{0,10})?\\s*[：:,，]\\s*',
+ 'qc_leading_intro_en_rx': '^[\\s,;.\\-—]*(?:As\\s+)?(?:Almighty\\s+God|The\\s+Lord\\s+Jesus|Lord\\s+Jesus|Jesus\\s+Christ|Jesus|Jehovah\\s+God|Jehovah|God’s\\s+words?|God\'s\\s+words?|God|The\\s+Scriptures?|The\\s+Bible)[^:\\n“”\\"]{0,36}?(?:says?|said|states?|stated|warns?|warned|rebuked[^:\\n“”\\"]{0,25}|prophesied|taught|declares?|declared|fellowshipped|asked)\\s*[,:]\\s*',
+ 'qc_pure_citation_seg_rx': '^[\\s\\u3000—\\-―·・。.，,；;:：”\\"\'’（）\\(\\)]*(?:摘自|选自|出自|改编自)?[\\s\\u3000]*(?:《[^》]*》|\\(\\s*(?:The\\s+Word|Vol\\.|Adapted\\s+from|Excerpted\\s+from|Follow\\s+the\\s+Lamb)[^)]*\\))[\\s\\u3000—\\-―·・。.，,；;:：”\\"\'’（）\\(\\)]*$',
+ 'qc_trailing_citation_strip_rx': '(?:[\\s\\u3000—\\-―·・]*(?:（\\s*(?:摘自|选自|出自|改编自)?\\s*《[^》]+》[^）]*）|《[^》]+》|\\(\\s*(?:The\\s+Word|Vol\\.|Adapted\\s+from|Excerpted\\s+from|Follow\\s+the\\s+Lamb)[^)]*\\)))+[\\s\\u3000。.，,；;]*$',
+ 'sec_classic_primary_words': '圣经中神的话',
+ 'sec_classic_words': '圣经中的话',
+ 'sec_primary_words': '末世全能神的话语',
+ 'sec_primary_words_en': 'words of almighty god of the last days',
+ 'sec_primary_words_short': '末世全能神的话',
+ 'sec_related_articles': '相关讲章',
+ 'sec_related_articles_remark': '讲章标题',
+ 'sec_related_hymns': '相关诗歌',
+ 'sec_related_movie_extracts': '相关电影片段',
+ 'sec_related_movies': '相关电影',
+ 'sec_related_testimonies': '相关经历见证',
+ 'sec_related_videos': '相关视频',
+ 'skip_xlsx_prefixes': ['改前改后句子对照表', '涉及改点段落汇总表', '排版组登记改点', '五大项引文回搜', '书稿引文回搜', '人工复查核对表'],
+ 'st_cit_bg_sample': '„Защото който не е против нас“ (Лука 9:50).',
+ 'st_citation_sample': '到现在《话在肉身显现》已经有七卷书了',
+ 'st_lang_samples': ['神的话语', "God's words", 'Słowa Boga'],
+ 'st_msp_data_filter': "God's word",
+ 'st_msp_hdr_row': ['Chinese',
+                    'English (标you 列)',
+                    '20261009更新英文神话',
+                    '20261009保加语神话',
+                    '',
+                    'Adaptation',
+                    '神話聖經篩選列'],
+ 'st_msp_intro_cn': '全能神的話說：「耶穌來在人中間',
+ 'st_msp_intro_en': 'Almighty God says, "Though Jesus came among man',
+ 'st_msp_intro_tg_lib': 'Въпреки че Исус дойде',
+ 'st_msp_intro_tg_scr': 'Всемогъщият Бог казва: „Въпреки че Исус дойде',
+ 'st_msp_intro_tgt': 'Though Jesus came among man',
+ 'st_t2s_exp': '末后的基督 在于 死尸 家伙 干净 乾坤 著名 因着',
+ 'st_t2s_src': '末後的基督 在於 死屍 傢夥 乾淨 乾坤 著名 因著',
+ 'typeset_article_stem_keywords': ['prédikáció',
+                                   'sermon',
+                                   'sermón',
+                                   'sermão',
+                                   'predigt',
+                                   'проповед',
+                                   'kazani',
+                                   'predic',
+                                   'khotbah',
+                                   'bài giảng',
+                                   '설교',
+                                   '説教'],
+ 'typeset_multilingual_section_exact': {'az utolsó napok mindenható istenének szavai': '末世全能神的话语',
+                                        'cantiques associés': '相关诗歌',
+                                        'extractos de películas relacionados': '相关电影片段',
+                                        'extraits de films associés': '相关电影片段',
+                                        'filmes relacionados': '相关电影',
+                                        'films associés': '相关电影',
+                                        'fragmentos de películas relacionados': '相关电影片段',
+                                        "god's words from the bible": '圣经中神的话',
+                                        'god’s words from the bible': '圣经中神的话',
+                                        'gottes worte aus der bibel': '圣经中神的话',
+                                        'himnos relacionados': '相关诗歌',
+                                        'hinos relacionados': '相关诗歌',
+                                        'hymnes associés': '相关诗歌',
+                                        'isten szavai a bibliából': '圣经中神的话',
+                                        'kapcsolódó filmek': '相关电影',
+                                        'kapcsolódó filmrészletek': '相关电影片段',
+                                        'kapcsolódó prédikációk': '相关讲章',
+                                        'kapcsolódó tapasztalati tanúságtételek': '相关经历见证',
+                                        'kapcsolódó videók': '相关视频',
+                                        'kapcsolódó énekek': '相关诗歌',
+                                        'palabras de dios en la biblia': '圣经中神的话',
+                                        'palabras de dios todopoderoso de los últimos días': '末世全能神的话语',
+                                        'palabras de la biblia': '圣经中的话',
+                                        'palavras da bíblia': '圣经中的话',
+                                        'palavras de deus da bíblia': '圣经中神的话',
+                                        'palavras de deus todo-poderoso dos últimos dias': '末世全能神的话语',
+                                        'paroles de dieu dans la bible': '圣经中神的话',
+                                        'paroles de dieu tout-puissant des derniers jours': '末世全能神的话语',
+                                        'paroles de la bible': '圣经中的话',
+                                        'películas relacionadas': '相关电影',
+                                        'related experiential testimonies': '相关经历见证',
+                                        'related hymns': '相关诗歌',
+                                        'related movie clips': '相关电影片段',
+                                        'related movie extracts': '相关电影片段',
+                                        'related movies': '相关电影',
+                                        'related sermons': '相关讲章',
+                                        'related videos': '相关视频',
+                                        'sermones relacionados': '相关讲章',
+                                        'sermons associés': '相关讲章',
+                                        'sermões relacionados': '相关讲章',
+                                        'szavak a bibliából': '圣经中的话',
+                                        'testemunhos experienciais relacionados': '相关经历见证',
+                                        'testimonios experienciales relacionados': '相关经历见证',
+                                        'trechos de filmes relacionados': '相关电影片段',
+                                        "témoignages d'expérience associés": '相关经历见证',
+                                        'témoignages d’expérience associés': '相关经历见证',
+                                        'videos relacionados': '相关视频',
+                                        'vidéos associées': '相关视频',
+                                        'vídeos relacionados': '相关视频',
+                                        'words from the bible': '圣经中的话',
+                                        'words of almighty god of the last days': '末世全能神的话语',
+                                        'worte aus der bibel': '圣经中的话',
+                                        'worte des allmächtigen gottes der letzten tage': '末世全能神的话语',
+                                        'zugehörige erfahrungszeugnisse': '相关经历见证',
+                                        'zugehörige filmausschnitte': '相关电影片段',
+                                        'zugehörige filme': '相关电影',
+                                        'zugehörige hymnen': '相关诗歌',
+                                        'zugehörige predigten': '相关讲章',
+                                        'zugehörige videos': '相关视频',
+                                        'связанные видео': '相关视频',
+                                        'связанные гимны': '相关诗歌',
+                                        'связанные отрывки из фильмов': '相关电影片段',
+                                        'связанные проповеди': '相关讲章',
+                                        'связанные свидетельства опыта': '相关经历见证',
+                                        'связанные фильмы': '相关电影',
+                                        'слова бога из библии': '圣经中神的话',
+                                        'слова всемогущего бога последних дней': '末世全能神的话语',
+                                        'слова из библии': '圣经中的话',
+                                        '圣经中的话': '圣经中的话',
+                                        '圣经中神的话': '圣经中神的话',
+                                        '末世全能神的话语': '末世全能神的话语',
+                                        '相关电影': '相关电影',
+                                        '相关电影片段': '相关电影片段',
+                                        '相关经历见证': '相关经历见证',
+                                        '相关视频': '相关视频',
+                                        '相关讲章': '相关讲章',
+                                        '相关诗歌': '相关诗歌',
+                                        '終わりの日の全能神の言葉': '末世全能神的话语',
+                                        '聖書の中の神の言葉': '圣经中神的话',
+                                        '聖書の中の言葉': '圣经中的话',
+                                        '関連体験証し': '相关经历见证',
+                                        '関連動画': '相关视频',
+                                        '関連映画': '相关电影',
+                                        '関連映画抜粋': '相关电影片段',
+                                        '関連説教': '相关讲章',
+                                        '関連賛美歌': '相关诗歌',
+                                        '관련 간증': '相关经历见证',
+                                        '관련 동영상': '相关视频',
+                                        '관련 설교': '相关讲章',
+                                        '관련 영화': '相关电影',
+                                        '관련 영화 클립': '相关电影片段',
+                                        '관련 찬송': '相关诗歌',
+                                        '말세 전능하신 하나님의 말씀': '末世全能神的话语',
+                                        '성경 말씀': '圣经中的话',
+                                        '성경 속 하나님의 말씀': '圣经中神的话'},
+ 'v1_part1': '基督起初的发表',
+ 'v1_part2': '神向全宇的说话',
+ 'v1_part3_mystery': '对神奥秘的揭示',
+ 'v1_part3_mystery_alt': '神向全宇说话的奥秘揭示',
+ 'v1_part3_walk': '基督在众教会行走时的说话',
+ 'v1_part3_walk_prefix': '基督在众教会',
+ 'v1_part3_walk_short': '基督在众教会行走',
+ 'vol1_subtitle': '神的显现与作工',
+ 'vol1_with_prefix': '话・卷一 神的显现与作工',
+ 'vol2_title': '关于认识神',
+ 'vol3_title': '末世基督座谈纪要',
+ 'vol4_expose_a': '揭露敌基督',
+ 'vol4_expose_b': '揭示敌基督',
+ 'vol5_title': '带领工人的职责',
+ 'vol6_title': '关于追求真理',
+ 'vol_title_main': '话在肉身显现'}
 
 
 def get_token_map() -> Dict[str, Any]:
-    """Lazily decompress and cache the corpus recognition token dictionary."""
-    if not _CACHE:
-        raw = zlib.decompress(bytes.fromhex(_PAYLOAD_HEX)).decode("utf-8")
-        _CACHE.update(json.loads(raw))
-    return _CACHE
+    return TOKEN_MAP
 
 
-def ctok(key: str, default: Any = None) -> Any:
-    """Return a single token/structure from the corpus recognition table."""
-    return get_token_map().get(key, default)
+def ctok(key: str) -> Any:
+    return TOKEN_MAP[key]

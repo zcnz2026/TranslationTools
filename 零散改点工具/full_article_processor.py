@@ -22,8 +22,8 @@ def _ensure_skill_scripts():
         candidates.append(Path(sys._MEIPASS) / "skill_scripts")
         candidates.append(Path(sys._MEIPASS))
     here = Path(__file__).resolve().parent
-    candidates.append(here.parent / ".agents" / "skills" / "scattered-revision" / "scripts")
     candidates.append(here / "skill_scripts")
+    candidates.append(here.parent / ".agents" / "skills" / "scattered-revision" / "scripts")
     for p in candidates:
         if p.exists() and str(p) not in sys.path:
             sys.path.insert(0, str(p))
@@ -32,7 +32,6 @@ def _ensure_skill_scripts():
 _ensure_skill_scripts()
 
 import docx_xml_utils  # noqa: E402
-from corpus_tokens import ctok  # noqa: E402
 import step1_extract_and_diff  # noqa: E402
 import step1_render_draft  # noqa: E402
 import step2_parse_reviewed  # noqa: E402
@@ -87,7 +86,7 @@ _SUB_EXCERPT_TITLE_RE = re.compile(r"^(?:选段|片段|excerpt|part)\s*\d+$", re
 _TRAILING_DATE_STEM_RE = re.compile(r"[\s_]+(?:19|20)\d{6}[\s_]*$")
 _TRAILING_WORKFLOW_TAG_RE = re.compile(r"(?:[\s_]+(?:全篇TD|全篇RV|TD|RV)|(?<=[）》】])(?:全篇TD|全篇RV|TD|RV))\s*$", re.IGNORECASE)
 _TRAILING_BRACKET_TAG_RE = re.compile(
-    rf"[\s_]*(?:{ctok('fa_tail_tag_rx')}|【[^】]*】|\[(?:TEP|标)[^\]]*\])\s*$",
+    rf"[\s_]*(?:{'（\\s*(?:审判|话|出书用|选段\\s*\\d+\\s*-\\s*\\d+|\\d+\\s*-\\s*\\d+)\\s*）|\\(\\s*(?:审判|话|出书用|选段\\s*\\d+\\s*-\\s*\\d+|\\d+\\s*-\\s*\\d+)\\s*\\)'}|【[^】]*】|\[(?:TEP|标)[^\]]*\])\s*$",
     re.IGNORECASE,
 )
 _TRAILING_EXCERPT_RANGE_RE = re.compile(r"[\s_]*\d{1,3}\s*-\s*\d{1,3}\s*$")
@@ -95,7 +94,7 @@ _TRAILING_TITLE_PUNCT_RE = re.compile(r"[？?!！。．…；;：:]+$")
 _NATURAL_SPLIT_RE = re.compile(r"(\d+)")
 
 _PART_DIVIDER_RE = re.compile(r"^第[\s一二三四五六七八九十百\d]+部分")
-_SUBPART_DIVIDER_RE = re.compile(ctok("fa_section_header_rx"))
+_SUBPART_DIVIDER_RE = re.compile('^(?:附篇[\\s\\u3000]*[“\\"]?神向全宇|基督在众教会行走时的说话[\\s\\u3000]*[一二三四五六七八九十\\d]+\\s*$)')
 
 _WS_RE = re.compile(r"[\s\u3000\u200b\u200c\ufeff]+")
 _LOOSE_KEEP_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbfA-Za-z0-9]+")
@@ -386,7 +385,7 @@ def _is_divider_cover_table(n_rows: int, p_titles: List[str], r0_cn: str, has_bl
     compact_r0 = _WS_RE.sub("", r0_cn)
     compact_p = _WS_RE.sub("", joined_p)
 
-    main_bk = ctok("vol_title_main")
+    main_bk = '话在肉身显现'
     if compact_r0 == main_bk or compact_p == main_bk:
         return True, "book", main_bk
     if _PART_DIVIDER_RE.match(compact_r0) or _PART_DIVIDER_RE.match(compact_p):
@@ -553,14 +552,14 @@ def _parse_single_master_docx(task: Tuple[str, str, int, int]) -> Tuple[str, dic
 
             qual_prefix = ""
             if cur_subpart and "奥秘揭示" in cur_subpart:
-                qual_prefix = ctok("v1_part3_mystery")
+                qual_prefix = '对神奥秘的揭示'
             elif cur_part:
-                if ctok("v1_part1") in cur_part:
-                    qual_prefix = ctok("v1_part1")
-                elif ctok("v1_part2") in cur_part:
-                    qual_prefix = ctok("v1_part2")
-                elif ctok("v1_part3_walk") in cur_part:
-                    qual_prefix = ctok("v1_part3_walk")
+                if '基督起初的发表' in cur_part:
+                    qual_prefix = '基督起初的发表'
+                elif '神向全宇的说话' in cur_part:
+                    qual_prefix = '神向全宇的说话'
+                elif '基督在众教会行走时的说话' in cur_part:
+                    qual_prefix = '基督在众教会行走时的说话'
                 else:
                     qual_prefix = cur_part
 
@@ -752,14 +751,14 @@ def refresh_master_index(
 def _qualifier_synonyms(qual: str) -> List[str]:
     qn = _norm_compact(qual)
     syns = [qn]
-    if "起初" in qn or ctok("v1_part1") in qn:
-        syns.extend(["起初", ctok("v1_part1"), "第一部分"])
-    if "全宇" in qn or ctok("v1_part2") in qn:
-        syns.extend(["全宇", ctok("v1_part2"), "第二部分"])
+    if "起初" in qn or '基督起初的发表' in qn:
+        syns.extend(["起初", '基督起初的发表', "第一部分"])
+    if "全宇" in qn or '神向全宇的说话' in qn:
+        syns.extend(["全宇", '神向全宇的说话', "第二部分"])
     if "揭示" in qn or "奥秘" in qn:
-        syns.extend(["揭示", "奥秘揭示", ctok("v1_part3_mystery"), ctok("v1_part3_mystery_alt")])
+        syns.extend(["揭示", "奥秘揭示", '对神奥秘的揭示', '神向全宇说话的奥秘揭示'])
     if "行走" in qn:
-        syns.extend(["行走", ctok("v1_part3_walk"), "第三部分"])
+        syns.extend(["行走", '基督在众教会行走时的说话', "第三部分"])
     return list(dict.fromkeys(s for s in syns if s))
 
 
@@ -786,7 +785,7 @@ def _match_single_query(query: str, all_articles: List[dict]) -> Tuple[str, List
         return "", []
 
     parts = [p.strip().strip("《》") for p in re.split(r"[・·>›/｜|]+", clean_q) if p.strip()]
-    _v1_sp_pat = rf"^(起初|全宇|揭示|{re.escape(ctok('v1_part1'))}|{re.escape(ctok('v1_part2'))}|{re.escape(ctok('v1_part3_mystery'))})[\s_]+(.+)$"
+    _v1_sp_pat = rf"^(起初|全宇|揭示|{re.escape('基督起初的发表')}|{re.escape('神向全宇的说话')}|{re.escape('对神奥秘的揭示')})[\s_]+(.+)$"
     if len(parts) == 1 and re.search(_v1_sp_pat, clean_q):
         m_sp = re.match(_v1_sp_pat, clean_q)
         if m_sp:

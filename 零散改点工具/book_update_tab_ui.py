@@ -39,15 +39,14 @@ def _ensure_skill_scripts_bui() -> None:
         candidates.append(Path(sys._MEIPASS) / "skill_scripts")
         candidates.append(Path(sys._MEIPASS))
     here = Path(__file__).resolve().parent
-    candidates.append(here.parent / ".agents" / "skills" / "scattered-revision" / "scripts")
     candidates.append(here / "skill_scripts")
+    candidates.append(here.parent / ".agents" / "skills" / "scattered-revision" / "scripts")
     for p in candidates:
         if p.exists() and str(p) not in sys.path:
             sys.path.insert(0, str(p))
 
 
 _ensure_skill_scripts_bui()
-from corpus_tokens import ctok  # noqa: E402
 
 try:
     from book_updater import (
@@ -574,7 +573,7 @@ class BookUpdateTabPanel:
         ).pack(side=tk.LEFT, padx=(0, 16))
         ttk.Checkbutton(
             opt_row2,
-            text="导出最新《引文段落检查底表 (.xlsx/.csv)》留底供下次更新使用",
+            text="导出最新《神话段落检查底表 (.xlsx/.csv)》留底供下次更新使用",
             variable=self.export_baseline_snap_var,
             command=self._save_app_settings,
         ).pack(side=tk.LEFT)
@@ -804,7 +803,7 @@ class BookUpdateTabPanel:
                     if any(k in nm for k in ("输出", "output", "结果")):
                         self.output_dir_var.set(str(rp))
                         applied_parts.append(f"输出目录={rp.name}")
-                    elif any(k in nm for k in ctok("book_dir_keywords")) or not self.book_input_var.get().strip():
+                    elif any(k in nm for k in ['单语', '书稿', '五大项']) or not self.book_input_var.get().strip():
                         self.book_input_var.set(str(rp))
                         applied_parts.append(f"单语书目录={rp.name}")
                         if ref_parent is None:
@@ -903,9 +902,9 @@ class BookUpdateTabPanel:
                 self._auto_default_output_dir(rp.parent)
                 self._refresh_baseline_groups_now()
                 self._refresh_summary_now()
-                self._append_log(f"📥 已填入【旧版引文底表】：{rp.name}")
+                self._append_log(f"📥 已填入【旧版神话底表】：{rp.name}")
                 return
-        messagebox.showwarning("提示", "请拖入 .csv / .xlsx 格式的《旧版引文段落底表》，或包含旧版 .docx 的旧版总库文件夹。")
+        messagebox.showwarning("提示", "请拖入 .csv / .xlsx 格式的《旧版神话段落底表》，或包含旧版 .docx 的旧版总库文件夹。")
 
     def _on_drop_optional_edits_file(self, paths: Sequence[Path]) -> None:
         if not paths:
@@ -987,7 +986,7 @@ class BookUpdateTabPanel:
 
     def _browse_baseline_file(self) -> None:
         f = filedialog.askopenfilename(
-            title="选择《旧版引文段落底表》(.csv / .xlsx)",
+            title="选择《旧版神话段落底表》(.csv / .xlsx)",
             filetypes=[("表格文件 (.csv / .xlsx)", "*.csv *.xlsx"), ("CSV 表格", "*.csv"), ("Excel 表格", "*.xlsx")],
         )
         if f:
@@ -1576,7 +1575,7 @@ class BookUpdateTabPanel:
             f"• 锁定段落原句精准替换：{upd_quotes} 处（共替换 {upd_sents} 条）\n"
             + (f"• 可选改点表全文搜索替换：{opt_rep_cnt} 处\n" if opt_used_str else "")
             + f"────────────────────────────────────\n"
-            f"🔎 更新后全书引文回搜最新总库核对：\n"
+            f"🔎 更新后全书神话回搜最新总库核对：\n"
             f"• 完全匹配 (Match)：{v_exact} 处\n"
             f"• 仅首字母大小写 / 闭合引号微调：{v_case} 处（无需修改）\n"
             f"• 原书改主语 / 删连词（本句本次无改点）：{v_benign} 处（无需修改）\n"

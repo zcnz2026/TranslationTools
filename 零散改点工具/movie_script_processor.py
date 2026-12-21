@@ -2,9 +2,9 @@
 Movie Script & Quote Suite Processor (纯 Python 标准库实现):
   - Pure-stdlib OOXML `.xlsx` reader (with styles/bold, sharedStrings, inlineStr, hidden sheets, dynamic header detection) & multi-sheet writer
   - Built-in 2,000+ character Traditional-to-Simplified Chinese mapping (`t2s`)
-  - 6A 剧本排查引文: Mode A (已有中文选段 .docx) & Mode B (剧本逐行 .xlsx) -> #DDEBF7 标色中英/三语底稿 (+ 可选一键零散改点 + 未匹配报告)
-  - 6B 剧本经典引文提取与《经典引文库》匹配: 提取引文块、T2S/去标点/去前缀、句数差异与断句截取 (`库比中文多` / `库比中文少` / `标点或前缀差异` / `未找到`) -> .xlsx + 三列 .docx
-  - 9A 排查改编稿引文（行级差异登记）: 引文分表与 Script 跨表按时间码/行号关联提取最新 Target/Adaptation，T2S+英文锚点匹配最新三语总库，逐行比对并输出 `改编稿引文改动登记表.xlsx` & `.docx`
+  - 6A 电影剧本排查神话: Mode A (已有中文选段 .docx) & Mode B (剧本逐行 .xlsx) -> #DDEBF7 标色中英/三语底稿 (+ 可选一键零散改点 + 未匹配报告)
+  - 6B 电影剧本圣经经文提取与《圣经库》匹配: 提取引文块、T2S/去标点/去前缀、句数差异与断句截取 (`库比中文多` / `库比中文少` / `标点或前缀差异` / `未找到`) -> .xlsx + 三列 .docx
+  - 9A 排查改编稿神话（行级差异登记）: 引文分表与 Script 跨表按时间码/行号关联提取最新 Target/Adaptation，T2S+英文锚点匹配最新三语总库，逐行比对并输出 `改编稿神话改动登记表.xlsx` & `.docx`
   - 9B 音频稿实质性改点双栏对比: 逐段对比音频稿英文/外文与最新总库，过滤完全一致与纯标点差异，输出 `音频稿实质性改点对比表.xlsx` & `.docx`
 """
 
@@ -36,8 +36,8 @@ def _ensure_skill_scripts() -> None:
         candidates.append(meipass / "skill_scripts")
         candidates.append(meipass)
     here = Path(__file__).resolve().parent
-    candidates.append(here.parent / ".agents" / "skills" / "scattered-revision" / "scripts")
     candidates.append(here / "skill_scripts")
+    candidates.append(here.parent / ".agents" / "skills" / "scattered-revision" / "scripts")
     for p in candidates:
         if p.exists() and str(p) not in sys.path:
             sys.path.insert(0, str(p))
@@ -46,7 +46,6 @@ def _ensure_skill_scripts() -> None:
 _ensure_skill_scripts()
 
 from ai_client import ApiKeyPool, call_gemini_json, format_friendly_api_error, get_shared_key_pool  # noqa: E402
-from corpus_tokens import ctok  # noqa: E402
 import docx_xml_utils  # noqa: E402
 from library_index import normalize_cn, normalize_cn_loose, split_cn_sentences, t2s  # noqa: E402
 import pipeline as _pipeline_mod  # noqa: E402
@@ -80,16 +79,16 @@ _GDOC_URL_ID_RE = re.compile(r"/document/(?:u/\d+/)?d/([a-zA-Z0-9_-]{15,})")
 _GDRIVE_FILE_ID_RE = re.compile(r"/file/(?:u/\d+/)?d/([a-zA-Z0-9_-]{15,})")
 _GOOGLE_URL_EXTRACT_RE = re.compile(r"(https?://(?:docs|drive)\.google\.com/\S+)", re.IGNORECASE)
 
-_CITATION_TAIL_RE = re.compile(ctok("msp_citation_tail_rx"), re.IGNORECASE)
-_PURE_CITATION_LINE_RE = re.compile(ctok("msp_pure_citation_line_rx"), re.IGNORECASE)
+_CITATION_TAIL_RE = re.compile('(?:[\\s\\u3000—\\-―·・]*(?:[（\\(]\\s*(?:摘自|选自|出自|改编自)?\\s*《[^》]+》[^）\\)]*[）\\)]|《[^》]+》|(?:摘自|选自|Excerpted\\s+from|Adapted\\s+from|from)\\s*[:：]?\\s*The\\s+Word[^;\\n]*|\\(\\s*(?:The\\s+Word|Vol\\.|Excerpted\\s+from|Adapted\\s+from)[^)]*\\)))+[\\s\\u3000。.，,；;]*$', re.IGNORECASE)
+_PURE_CITATION_LINE_RE = re.compile('^[\\s\\u3000—\\-―·・。.，,；;:：”\\"\'’」』（）\\(\\)]*(?:摘自|选自|出自|改编自|Excerpted\\s+from|Adapted\\s+from|from\\s+)?[\\s\\u3000]*(?:《[^》]*》|The\\s+Word(?:[,\\s]+Vol\\.|\\s+Appears\\s+in\\s+the\\s+Flesh)[^;\\n]*|\\(\\s*(?:The\\s+Word|Vol\\.|Excerpted|Adapted)[^)]*\\))[\\s\\u3000—\\-―·・。.，,；;:：”\\"\'’」』（）\\(\\).]*$', re.IGNORECASE)
 _BOOK_CIT_EXTRACT_RE = re.compile(r"《([^》]{2,120})》")
 _OUTER_QUOTE_CHARS = "“”\"'‘’「」『』«»„‚"
 
-_INTRODUCER_CN_RE = re.compile(ctok("msp_introducer_cn_rx"))
-_PURE_INTRODUCER_CN_LINE_RE = re.compile(ctok("msp_pure_introducer_cn_rx"))
-_INTRODUCER_EN_RE = re.compile(ctok("msp_introducer_en_rx"), re.IGNORECASE)
+_INTRODUCER_CN_RE = re.compile('^[\\s\\u3000「『“\\"‘\'，,。；;—\\-]*(?:[^。\\n「『“\\"]{0,24}?)(?:全能神的话|全能神|主耶稣|耶稣基督|耶稣|耶和华神|耶和华|经上|圣经上|经文|使徒保罗|保罗|彼得|约翰|大卫|先知|神的话|神话语|主的话|神|主)[^\\n“”「『\\"。？！：:]{0,16}?(?:说|道|记载|记着说|所说|告诫|教导|应许|预言|警告|启示|回答|问)(?:\\s*[：:,，]\\s*|\\s*(?=[「『“\\"]))')
+_PURE_INTRODUCER_CN_LINE_RE = re.compile('^[\\s\\u3000「『“\\"‘\'，,。；;—\\-]*(?:正如|就像|诚如|如)?(?:全能神的话|全能神|主耶稣|耶稣基督|耶稣|耶和华神|耶和华|神的话|神话语|主的话|神|主)[^\\n“”「『\\"。？！：:]{0,12}?(?:说|道|所说)\\s*[：:,，]?\\s*$')
+_INTRODUCER_EN_RE = re.compile('^[\\s,;.\\-—\\"“‘\']*(?:As\\s+)?(?:Almighty\\s+God(?:[\'’]s\\s+words?)?|God(?:[\'’]s\\s+words?)?|Christ(?:\\s+of\\s+the\\s+last\\s+days)?|The\\s+Lord\\s+Jesus|Lord\\s+Jesus|Jesus\\s+Christ|Jesus|Jehovah\\s+God|Jehovah|The\\s+Scriptures?|The\\s+Bible|Paul|Peter|John)[^:\\n“”\\"]{0,36}?(?:says?|said|states?|stated|spoke|wrote|prophesied|taught|declares?|declared|warns?|warned|asked)\\s*(?:[,:—\\-]+\\s*|\\s*(?=[\\"“‘\']))', re.IGNORECASE)
 
-_NON_PRIMARY_FILTER_KEYWORDS = tuple(ctok("msp_non_primary_filter_keywords"))
+_NON_PRIMARY_FILTER_KEYWORDS = tuple(['圣经', 'bible', '图解', '书名', '俗语', '撒但毒素', '词汇表', 'hymn'])
 
 _LIB_CACHE_LOCK = threading.Lock()
 _TRI_INDEX_CACHE: Dict[str, Tuple[tuple, Any]] = {}
@@ -892,9 +891,9 @@ def detect_script_columns(
         ("cn", ("chinese", "中文", "中文原文", "cn")),
         ("en", ("english", "英文", "en")),
         ("target", ("target language", "target lnaguage", "target", "目标语言", "外文", "译文", "外语")),
-        ("filter", tuple(ctok("msp_filter_header_aliases"))),
+        ("filter", tuple(['筛选列', '神话圣经筛选列', '神话、圣经筛选列', '筛选', 'filter', 'category'])),
         ("adaptation", ("adaptation", "改编", "改编后", "adapted")),
-        ("notes", tuple(ctok("msp_notes_header_aliases"))),
+        ("notes", tuple(['church notes', 'church note', "adaptor's notes", 'notes', 'note', '备注'])),
     ]
 
     best_hdr_idx = -1
@@ -1176,7 +1175,7 @@ def _parse_single_lib_docx_trilingual(task: Tuple[int, str, str]) -> List[Dict[s
     p = Path(abs_path_str)
     stem_disp = _quote_mod._clean_library_article_display_title(p.stem)
     is_vol3_part3 = bool(re.match(r"^3-\d+", p.name.strip()))
-    main_vol_rx = re.compile(rf"^(?:{re.escape(ctok('vol_title_main'))}|第[一二三四五六七八九十]+卷|卷[一二三四五六七八九十]+)")
+    main_vol_rx = re.compile(rf"^(?:{re.escape('话在肉身显现')}|第[一二三四五六七八九十]+卷|卷[一二三四五六七八九十]+)")
     try:
         with zipfile.ZipFile(abs_path_str, "r") as zf:
             docx_xml_utils._validate_docx_zip(zf)
@@ -1405,7 +1404,7 @@ def load_trilingual_library_index(
         for root_d, dirnames, filenames in os.walk(lib_p):
             dirnames[:] = [
                 d for d in sorted(dirnames)
-                if not d.startswith(".") and not any(k in d.lower() for k in ("output", "temp", "初筛", *ctok("generated_quote_artifact_tokens")))
+                if not d.startswith(".") and not any(k in d.lower() for k in ("output", "temp", "初筛", *['讲道稿排查神话', '神话摘取', '排查神话']))
             ]
             for fn in sorted(filenames):
                 if not fn.lower().endswith(".docx") or _quote_mod._is_generated_quote_artifact(fn):
@@ -1799,12 +1798,12 @@ def _is_citation_only_row(cn_txt: str, en_txt: str, char_txt: str) -> bool:
     ch_s = (char_txt or "").strip().lower()
     if _PURE_CITATION_LINE_RE.match(cn_s) or (not cn_s and _PURE_CITATION_LINE_RE.match(en_s)):
         return True
-    if ch_s == "subtitle" and ("摘自" in cn_s or "excerpted" in en_s.lower() or "《话" in cn_s or ctok("msp_the_word_en") in en_s.lower()):
+    if ch_s == "subtitle" and ("摘自" in cn_s or "excerpted" in en_s.lower() or "《话" in cn_s or 'the word' in en_s.lower()):
         return True
     return False
 
 
-_GENERIC_PRIMARY_FILTER_LABELS = frozenset(ctok("msp_primary_filter_tokens"))
+_GENERIC_PRIMARY_FILTER_LABELS = frozenset(["god's word", "god's words", 'gods word', 'gods words', '神话', '神话语', '神的话'])
 
 
 def _is_non_primary_filter_value(flt_t2s: str, cn_t2s: str = "") -> bool:
@@ -1813,9 +1812,9 @@ def _is_non_primary_filter_value(flt_t2s: str, cn_t2s: str = "") -> bool:
         return False
     if any(k in flt_low for k in _NON_PRIMARY_FILTER_KEYWORDS):
         return True
-    if "诗歌" in flt_low and (ctok("msp_filter_hymn_quote_tok") not in flt_low or "。" not in (cn_t2s or "")):
+    if "诗歌" in flt_low and ('神话诗歌' not in flt_low or "。" not in (cn_t2s or "")):
         return True
-    if ctok("msp_filter_verse_tok") in flt_low and ctok("msp_filter_primary_tok") not in flt_low:
+    if '经文' in flt_low and '神话' not in flt_low:
         return True
     return False
 
@@ -1830,7 +1829,7 @@ def _extract_citation_hint_from_text(cn_txt: str, en_txt: str = "", filter_val: 
     m = _BOOK_CIT_EXTRACT_RE.search(t2s(cn_txt or ""))
     if m:
         inner = m.group(1).strip()
-        if inner not in (ctok("vol_title_main"), ctok("vol1_with_prefix")):
+        if inner not in ('话在肉身显现', '话・卷一 神的显现与作工'):
             return inner
     return ""
 
@@ -1848,8 +1847,8 @@ def _build_script_crossref_indices(
     """
     script_sh = None
     pref_low = (preferred_sheet_name or "").strip().lower()
-    extract_pref_toks = tuple(ctok("msp_extract_tab_pref_tokens"))
-    extract_excl_toks = tuple(ctok("msp_extract_tab_excl_tokens"))
+    extract_pref_toks = tuple(['gods word', "god's word", 'bible verse', '圣经经文', '神话选段'])
+    extract_excl_toks = tuple(['god', '神话', 'bible', '经文', 'hymn', '诗歌'])
     if pref_low and pref_low in wb["sheets_by_name"]:
         cand_sh = wb["sheets_by_name"][pref_low]
         if not any(x in pref_low for x in extract_pref_toks):
@@ -2008,7 +2007,7 @@ def _is_book_title_dialogue_only(rows_in_block: Sequence[Dict[str, Any]]) -> boo
     if "书名" in flt:
         return True
     cn = t2s(r.get("cn", "")).strip()
-    main_bk = ctok("msp_main_book_guillemet")
+    main_bk = '《话在肉身显现》'
     if main_bk in cn and "摘自" not in cn and not re.search(r"^[「“]", cn):
         return True
     if main_bk in cn and "这本书" in cn and "摘自" not in cn:
@@ -2054,17 +2053,17 @@ def extract_script_quote_blocks(
     gw_sheet = None
     pref_low = (preferred_sheet_name or "").strip().lower()
     if pref_low and pref_low in wb["sheets_by_name"] and any(
-        k in t2s(pref_low) for k in ctok("msp_primary_sheet_pref_tokens")
+        k in t2s(pref_low) for k in ['gods word', "god's word", '神话']
     ):
         gw_sheet = wb["sheets_by_name"][pref_low]
     if gw_sheet is None:
-        for cand_nm in ctok("msp_primary_sheet_cand_names"):
+        for cand_nm in ['gods words', 'gods word', "god's words", "god's word", '神话', '神話']:
             if cand_nm.lower() in wb["sheets_by_name"]:
                 gw_sheet = wb["sheets_by_name"][cand_nm.lower()]
                 break
     if gw_sheet is None:
         for nm_low, sh in wb["sheets_by_name"].items():
-            if any(k in t2s(nm_low) for k in ctok("msp_primary_sheet_sub_tokens")):
+            if any(k in t2s(nm_low) for k in ['gods word', "god's word", '神话选段']):
                 gw_sheet = sh
                 break
 
@@ -2117,7 +2116,7 @@ def extract_script_quote_blocks(
             # Skip summary/header banner rows
             if not line_s and not _TIMECODE_RE.match(in_t) and not cn_s:
                 continue
-            dur_tok = ctok("msp_duration_banner_tok")
+            dur_tok = '神话时长'
             if dur_tok in en_s or dur_tok in cn_s:
                 continue
 
@@ -2214,9 +2213,9 @@ def extract_script_quote_blocks(
                 (bool(flt) and not is_non_primary)
                 or ((sr.get("cn_bold") or sr.get("en_bold")) and not is_non_primary and bool(cn_t or en_s))
                 or is_cit_row
-                or (ctok("msp_excerpt_from_main_book") in cn_t)
-                or (ctok("msp_from_main_book_en") in en_s.lower())
-                or (ctok("msp_excerpt_from_word_en") in en_s.lower())
+                or ('摘自《话在肉身显现》' in cn_t)
+                or ('from the word appears in the flesh' in en_s.lower())
+                or ('excerpted from the word' in en_s.lower())
             )
             if not is_primary_row:
                 if cur_blk:
@@ -2310,7 +2309,7 @@ def extract_script_quote_blocks(
 
 
 # ---------------------------------------------------------------------------
-# 6. Function 6A — 剧本前期排查引文 (Mode A .docx & Mode B .xlsx)
+# 6. Function 6A — 电影剧本前期排查神话 (Mode A .docx & Mode B .xlsx)
 # ---------------------------------------------------------------------------
 
 def _extract_mode_a_docx_blocks(docx_path: Path) -> List[Dict[str, Any]]:
@@ -2568,7 +2567,7 @@ def align_movie_shaded_spans_with_ai(
     enable_ai: bool = True,
     align_target: bool = False,
     strict_ai: bool = False,
-    task_label: str = "剧本排查引文",
+    task_label: str = "电影剧本排查神话",
     log_fn: Optional[Callable[[str], None]] = None,
     progress_fn: Optional[Callable[[float, str], None]] = None,
 ) -> Dict[str, Any]:
@@ -2921,7 +2920,7 @@ def run_movie_quotes_pipeline(
     progress_fn: Optional[Callable[[float, str], None]] = None,
 ) -> Dict[str, Any]:
     """
-    Function 6A — 剧本前期排查引文:
+    Function 6A — 电影剧本前期排查神话:
       - Supports local `.docx`/`.xlsx` files AND direct Google Sheets / Google Docs / Google Drive Word/Excel links!
       - Mode A (`docx`): 已有中文选段 `.docx` -> 匹配中英总库 / 三语总库 -> 输出 `#DDEBF7` 标色底稿
       - Mode B (`xlsx`): 剧本逐行 `.xlsx` / Google Sheet -> 提取引文块 -> T2S 合并 -> 匹配总库 -> 输出 `#DDEBF7` 标色底稿 (+ 可选三语对照稿 & 一键零散改点)
@@ -3023,7 +3022,7 @@ def run_movie_quotes_pipeline(
         )
         shaded_cn_en_path = render_movie_shaded_docx(
             para_records=para_records,
-            out_path=out_d / f"{safe_stem}_中英引文排查底稿_{eff_date}.docx",
+            out_path=out_d / f"{safe_stem}_中英神话排查底稿_{eff_date}.docx",
             include_target_col=False,
         )
         saved_files: List[str] = [str(shaded_cn_en_path)]
@@ -3032,7 +3031,7 @@ def run_movie_quotes_pipeline(
         if export_trilingual_copy and lib_idx.has_trilingual:
             shaded_tri_path = render_movie_shaded_docx(
                 para_records=para_records,
-                out_path=out_d / f"{safe_stem}_三语引文排查底稿_{eff_date}.docx",
+                out_path=out_d / f"{safe_stem}_三语神话排查底稿_{eff_date}.docx",
                 include_target_col=True,
             )
             saved_files.append(str(shaded_tri_path))
@@ -3057,8 +3056,8 @@ def run_movie_quotes_pipeline(
                     )
                 )
             unmatched_xlsx_path = write_xlsx_workbook(
-                out_d / f"{safe_stem}_未匹配引文报告_{eff_date}.xlsx",
-                [{"name": "未匹配引文清单", "rows": um_rows, "col_widths": (8, 16, 22, 26, 55, 55)}],
+                out_d / f"{safe_stem}_未匹配神话报告_{eff_date}.xlsx",
+                [{"name": "未匹配神话清单", "rows": um_rows, "col_widths": (8, 16, 22, 26, 55, 55)}],
             )
             saved_files.append(str(unmatched_xlsx_path))
 
@@ -3093,7 +3092,7 @@ def run_movie_quotes_pipeline(
                     saved_files.append(str(sf))
 
         if progress_fn:
-            progress_fn(100.0, "6A 剧本排查引文完成")
+            progress_fn(100.0, "6A 电影剧本排查神话完成")
         if log_fn:
             log_fn(
                 f"✅ 6A 完成：提取 {len(blocks)} 处，成功匹配 {len(matched_blocks)} 处（合并为 {len(para_records)} 个总库段落），"
@@ -3118,11 +3117,11 @@ def run_movie_quotes_pipeline(
 
 
 # ---------------------------------------------------------------------------
-# 7. Function 6B — 剧本经典引文提取与《经典引文库》匹配
+# 7. Function 6B — 电影剧本圣经经文提取与《圣经库》匹配
 # ---------------------------------------------------------------------------
 
 _CLASSIC_BOOKS: List[Tuple[str, Tuple[str, ...]]] = [
-    (str(code), tuple(aliases)) for code, aliases in ctok("msp_classic_books")
+    (str(code), tuple(aliases)) for code, aliases in [['gen', ['创世记', '创', 'genesis', 'gen']], ['exod', ['出埃及记', '出', 'exodus', 'exod', 'ex']], ['lev', ['利未记', '利', 'leviticus', 'lev']], ['num', ['民数记', '民', 'numbers', 'num']], ['deut', ['申命记', '申', 'deuteronomy', 'deut']], ['josh', ['约书亚记', '书', 'joshua', 'josh']], ['judg', ['士师记', '士', 'judges', 'judg']], ['ruth', ['路得记', '得', 'ruth']], ['1sam', ['撒母耳记上', '撒上', '1samuel', '1sam']], ['2sam', ['撒母耳记下', '撒下', '2samuel', '2sam']], ['1kgs', ['列王纪上', '王上', '1kings', '1kgs']], ['2kgs', ['列王纪下', '王下', '2kings', '2kgs']], ['1chr', ['历代志上', '代上', '1chronicles', '1chr']], ['2chr', ['历代志下', '代下', '2chronicles', '2chr']], ['ezra', ['以斯拉记', '拉', 'ezra']], ['neh', ['尼希米记', '尼', 'nehemiah', 'neh']], ['esth', ['以斯帖记', '斯', 'esther', 'esth']], ['job', ['约伯记', '伯', 'job']], ['ps', ['诗篇', '诗', 'psalms', 'psalm', 'ps']], ['prov', ['箴言', '箴', 'proverbs', 'prov']], ['eccl', ['传道书', '传', 'ecclesiastes', 'eccl']], ['song', ['雅歌', '歌', 'songofsolomon', 'song']], ['isa', ['以赛亚书', '赛', 'isaiah', 'isa']], ['jer', ['耶利米书', '耶', 'jeremiah', 'jer']], ['lam', ['耶利米哀歌', '哀', 'lamentations', 'lam']], ['ezek', ['以西结书', '结', 'ezekiel', 'ezek']], ['dan', ['但以理书', '但', 'daniel', 'dan']], ['hos', ['何西阿书', '何', 'hosea', 'hos']], ['joel', ['约珥书', '珥', 'joel']], ['amos', ['阿摩司书', '摩', 'amos']], ['obad', ['俄巴底亚书', '俄', 'obadiah', 'obad']], ['jonah', ['约拿书', '拿', 'jonah']], ['mic', ['弥迦书', '弥', 'micah', 'mic']], ['nah', ['那鸿书', '鸿', 'nahum', 'nah']], ['hab', ['哈巴谷书', '哈', 'habakkuk', 'hab']], ['zeph', ['西番雅书', '番', 'zephaniah', 'zeph']], ['hag', ['哈该书', '该', 'haggai', 'hag']], ['zech', ['撒迦利亚书', '亚', 'zechariah', 'zech']], ['mal', ['玛拉基书', '玛', 'malachi', 'mal']], ['matt', ['马太福音', '太', 'matthew', 'matt', 'mt']], ['mark', ['马可福音', '可', 'mark', 'mk']], ['luke', ['路加福音', '路', 'luke', 'lk']], ['john', ['约翰福音', '约', 'john', 'jn']], ['acts', ['使徒行传', '徒', 'acts']], ['rom', ['罗马书', '罗', 'romans', 'rom']], ['1cor', ['哥林多前书', '林前', '1corinthians', '1cor']], ['2cor', ['哥林多后书', '林后', '2corinthians', '2cor']], ['gal', ['加拉太书', '加', 'galatians', 'gal']], ['eph', ['以弗所书', '弗', 'ephesians', 'eph']], ['phil', ['腓立比书', '腓', 'philippians', 'phil']], ['col', ['歌罗西书', '西', 'colossians', 'col']], ['1thess', ['帖撒罗尼迦前书', '帖前', '1thessalonians', '1thess']], ['2thess', ['帖撒罗尼迦后书', '帖后', '2thessalonians', '2thess']], ['1tim', ['提摩太前书', '提前', '1timothy', '1tim']], ['2tim', ['提摩太后书', '提后', '2timothy', '2tim']], ['titus', ['提多书', '多', 'titus']], ['phlm', ['腓利门书', '门', 'philemon', 'phlm']], ['heb', ['希伯来书', '来', 'hebrews', 'heb']], ['jas', ['雅各书', '雅', 'james', 'jas']], ['1pet', ['彼得前书', '彼前', '1peter', '1pet']], ['2pet', ['彼得后书', '彼后', '2peter', '2pet']], ['1jn', ['约翰一书', '约一', '1john', '1jn']], ['2jn', ['约翰二书', '约二', '2john', '2jn']], ['3jn', ['约翰三书', '约三', '3john', '3jn']], ['jude', ['犹大书', '犹', 'jude']], ['rev', ['启示录', '启', 'revelation', 'rev']]]
 ]
 
 _BOOK_ALIAS_TO_CODE: Dict[str, str] = {}
@@ -3220,13 +3219,13 @@ def extract_script_classic_quote_blocks(
     _, script_indices, _ = _build_script_crossref_indices(wb, preferred_sheet_name=preferred_sheet_name)
     bv_sheet = None
     pref_low = (preferred_sheet_name or "").strip().lower()
-    classic_pref_toks = tuple(ctok("msp_classic_sheet_pref_tokens"))
+    classic_pref_toks = tuple(['bible', '圣经'])
     if pref_low and pref_low in wb["sheets_by_name"] and any(
         k in t2s(pref_low) for k in classic_pref_toks
     ):
         bv_sheet = wb["sheets_by_name"][pref_low]
     if bv_sheet is None:
-        for cand_nm in ctok("msp_classic_sheet_cand_names"):
+        for cand_nm in ['bible verses', 'bible verse', 'bible', '圣经经文', '圣经', '聖經經文', '聖經']:
             if cand_nm.lower() in wb["sheets_by_name"]:
                 bv_sheet = wb["sheets_by_name"][cand_nm.lower()]
                 break
@@ -3352,15 +3351,15 @@ def extract_script_classic_quote_blocks(
 
 def load_classic_quote_library_entries(quote_lib_path: Union[str, Path]) -> List[Dict[str, Any]]:
     """
-    Load user-provided《经典引文库》(`.xlsx` or `.docx` 3-col CN/EN/Target or 4-col Ref/CN/EN/Target).
+    Load user-provided《圣经库》(`.xlsx` or `.docx` 3-col CN/EN/Target or 4-col Ref/CN/EN/Target).
     """
     p = Path(quote_lib_path).resolve()
     if not p.is_file():
-        raise FileNotFoundError(f"找不到《经典引文库》文件：{p}")
+        raise FileNotFoundError(f"找不到《圣经库》文件：{p}")
 
     raw_records: List[Tuple[str, str, str, str]] = []
-    ref_hdr_toks = tuple(ctok("msp_classic_ref_header_tokens"))
-    cn_hdr_toks = tuple(ctok("msp_classic_cn_header_tokens"))
+    ref_hdr_toks = tuple(['ref', 'reference', '出处', '经文出处', '引文出处', '章节', '节', '书卷', 'citation'])
+    cn_hdr_toks = tuple(['chinese', '中文', 'cn', '经文', '引文'])
     if p.suffix.lower() == ".docx":
         with zipfile.ZipFile(p, "r") as zf:
             docx_xml_utils._validate_docx_zip(zf)
@@ -3518,7 +3517,7 @@ def _attempt_sentence_extract_quote(
         if en_core and m_tg:
             return en_core, m_tg.group(1).strip(), True, "已剥离库句首叙述引导语精确截取"
 
-    return lib_en, lib_target, False, "句数/断句无法一对一消歧，已附完整《经典引文库》条文供人工复核"
+    return lib_en, lib_target, False, "句数/断句无法一对一消歧，已附完整《圣经库》条文供人工复核"
 
 
 def match_classic_block_to_library(
@@ -3571,7 +3570,7 @@ def match_classic_block_to_library(
             "entry": None,
             "extracted_en": "",
             "extracted_target": "",
-            "note": "《经典引文库》中未找到匹配条目",
+            "note": "《圣经库》中未找到匹配条目",
             "score": round(best_score, 4),
         }
 
@@ -3599,16 +3598,16 @@ def match_classic_block_to_library(
         status = "库比中文多"
         if enable_sentence_extract:
             ext_en, ext_tgt, ok_ex, ex_note = _attempt_sentence_extract_quote(scr_core, lib_cn, lib_en, lib_tgt)
-            note = f"《经典引文库》包含更多字句（库 {len(lib_sents)} 句 vs 剧本 {len(scr_sents)} 句）；{ex_note}"
+            note = f"《圣经库》包含更多字句（库 {len(lib_sents)} 句 vs 剧本 {len(scr_sents)} 句）；{ex_note}"
         else:
             ext_en, ext_tgt = lib_en, lib_tgt
-            note = f"《经典引文库》包含更多字句（库 {len(lib_sents)} 句 vs 剧本 {len(scr_sents)} 句）"
+            note = f"《圣经库》包含更多字句（库 {len(lib_sents)} 句 vs 剧本 {len(scr_sents)} 句）"
     elif (lib_core_loose in scr_core_loose and len(scr_core_loose) > len(lib_core_loose) + 2) or (
         len(scr_sents) > len(lib_sents) and len(scr_core_loose) > len(lib_core_loose)
     ):
         status = "库比中文少"
         ext_en, ext_tgt = lib_en, lib_tgt
-        note = f"剧本引用多于《经典引文库》单条范围（剧本 {len(scr_sents)} 句 vs 库 {len(lib_sents)} 句），需核对漏句"
+        note = f"剧本引用多于《圣经库》单条范围（剧本 {len(scr_sents)} 句 vs 库 {len(lib_sents)} 句），需核对漏句"
     elif scr_loose != lib_loose and difflib.SequenceMatcher(None, scr_core_loose, lib_core_loose).ratio() >= 0.88:
         status = "标点或前缀差异"
         ext_en, ext_tgt = lib_en, lib_tgt
@@ -3656,7 +3655,7 @@ def _render_classic_quote_trilingual_docx(
         body.append(tbl)
 
     if not matched_items:
-        body.append(_quote_mod._make_article_heading_paragraph("未在剧本中检出经典引文段落", space_before=60))
+        body.append(_quote_mod._make_article_heading_paragraph("未在剧本中检出圣经经文段落", space_before=60))
 
     body.append(ET.Element(f"{W}p"))
     _quote_mod._append_landscape_sectpr(body)
@@ -3673,7 +3672,7 @@ def run_movie_classic_quotes_pipeline(
     log_fn: Optional[Callable[[str], None]] = None,
     progress_fn: Optional[Callable[[float, str], None]] = None,
 ) -> Dict[str, Any]:
-    """Function 6B — 剧本经典引文提取与《经典引文库》匹配（支持本地文件与 Google 链接，导出 .xlsx 与 三列 .docx）。"""
+    """Function 6B — 电影剧本圣经经文提取与《圣经库》匹配（支持本地文件与 Google 链接，导出 .xlsx 与 三列 .docx）。"""
     t0 = time.perf_counter()
     out_d = Path(output_dir).resolve()
     out_d.mkdir(parents=True, exist_ok=True)
@@ -3685,19 +3684,19 @@ def run_movie_classic_quotes_pipeline(
         inp_p = res_script.local_path
         lib_p = res_qlib.local_path
         if progress_fn:
-            progress_fn(10.0, "正在从剧本提取经典引文段落...")
+            progress_fn(10.0, "正在从剧本提取圣经经文段落...")
         blocks = extract_script_classic_quote_blocks(inp_p, preferred_sheet_name=res_script.preferred_sheet_name)
         if log_fn:
-            log_fn(f"📖 剧本经典引文提取完成：共 {len(blocks)} 段")
+            log_fn(f"📖 电影剧本圣经经文提取完成：共 {len(blocks)} 段")
 
         if progress_fn:
-            progress_fn(30.0, "正在加载目标语种《经典引文库》...")
+            progress_fn(30.0, "正在加载目标语种《圣经库》...")
         entries = load_classic_quote_library_entries(lib_p)
         if log_fn:
-            log_fn(f"📚 《经典引文库》加载完成：共 {len(entries)} 条（含连续节合并条目）")
+            log_fn(f"📚 《圣经库》加载完成：共 {len(entries)} 条（含连续节合并条目）")
 
         if progress_fn:
-            progress_fn(55.0, "正在比对经典引文并检测句数差异...")
+            progress_fn(55.0, "正在比对圣经经文并检测句数差异...")
         items: List[Dict[str, Any]] = []
         status_counts: Dict[str, int] = {
             "完全一致": 0,
@@ -3715,7 +3714,7 @@ def run_movie_classic_quotes_pipeline(
                 log_fn(f"  [{blk['line_range']}] {blk.get('citation_text') or '引文'} -> {st}（{res['note']}）")
 
         if progress_fn:
-            progress_fn(80.0, "正在导出经典引文匹配 .xlsx 与 3 列 .docx...")
+            progress_fn(80.0, "正在导出圣经匹配 .xlsx 与 3 列 .docx...")
         safe_stem = docx_xml_utils.sanitize_filename_part(
             res_script.display_name or inp_p.stem, fallback="MovieQuotes", max_len=90
         )
@@ -3779,7 +3778,7 @@ def run_movie_classic_quotes_pipeline(
     summary_rows: List[Tuple[Sequence[Any], int]] = [
         (("统计项目", "数量 / 说明"), 1),
         (("剧本文档", script_disp), 0),
-        (("《经典引文库》文件", qlib_disp), 0),
+        (("《圣经库》文件", qlib_disp), 0),
         (("提取引文总段数", str(len(blocks))), 0),
         (("完全一致", str(status_counts["完全一致"])), 5),
         (("标点或前缀差异", str(status_counts["标点或前缀差异"])), 6),
@@ -3789,7 +3788,7 @@ def run_movie_classic_quotes_pipeline(
     ]
 
     xlsx_out = write_xlsx_workbook(
-        out_d / f"{safe_stem}_经典引文匹配_{eff_date}.xlsx",
+        out_d / f"{safe_stem}_圣经匹配_{eff_date}.xlsx",
         [
             {
                 "name": "引文匹配明细",
@@ -3805,11 +3804,11 @@ def run_movie_classic_quotes_pipeline(
     )
     docx_out = _render_classic_quote_trilingual_docx(
         items,
-        out_d / f"{safe_stem}_经典引文匹配_{eff_date}.docx",
+        out_d / f"{safe_stem}_圣经匹配_{eff_date}.docx",
     )
 
     if progress_fn:
-        progress_fn(100.0, "6B 经典引文匹配完成")
+        progress_fn(100.0, "6B 电影剧本圣经匹配完成")
     if log_fn:
         log_fn(
             f"✅ 6B 完成：共 {len(blocks)} 段 | 一致 {status_counts['完全一致']} | 标点/前缀 {status_counts['标点或前缀差异']} | "
@@ -4177,7 +4176,7 @@ def _format_word_diff_summary(
 
 
 # ---------------------------------------------------------------------------
-# 9. Function 9A — 排查改编稿引文（行级差异登记）
+# 9. Function 9A — 排查改编稿神话（行级差异登记）
 # ---------------------------------------------------------------------------
 
 def _render_adapted_diff_docx(
@@ -4187,7 +4186,7 @@ def _render_adapted_diff_docx(
 ) -> Path:
     doc_root = ET.Element(f"{W}document")
     body = ET.SubElement(doc_root, f"{W}body")
-    body.append(_quote_mod._make_article_heading_paragraph("改编稿引文改动登记表", space_before=40))
+    body.append(_quote_mod._make_article_heading_paragraph("改编稿神话改动登记表", space_before=40))
 
     col_w = (900, 1400, 2100, 2540, 2540, 2540, 2540)  # 14560 dxa
     tbl = _quote_mod._make_bordered_table(col_w)
@@ -4208,7 +4207,7 @@ def _render_adapted_diff_docx(
     body.append(tbl)
 
     if not changed_rows:
-        body.append(_quote_mod._make_article_heading_paragraph("所有引文台词行均与最新三语总库一致，无改动", space_before=120))
+        body.append(_quote_mod._make_article_heading_paragraph("所有神话台词行均与最新三语总库一致，无改动", space_before=120))
 
     body.append(ET.Element(f"{W}p"))
     _quote_mod._append_landscape_sectpr(body)
@@ -4249,12 +4248,12 @@ def run_adapted_script_diff_pipeline(
     progress_fn: Optional[Callable[[float, str], None]] = None,
 ) -> Dict[str, Any]:
     """
-    Function 9A — 排查改编稿引文（行级差异登记）:
+    Function 9A — 排查改编稿神话（行级差异登记）:
       - Supports local `.xlsx`/`.docx` files AND direct Google Sheets / Google Docs / Google Drive links!
       - Defaults to recognizing columns `E` (Chinese), `F` (English), `J` (Target Language) (customizable)
       - Maps contiguous blocks (including multi-paragraph blocks) to latest trilingual library via T2S + English anchor fallback
       - Ignores `you` <-> `you(s)`/`you(pl)`/`you(s)'ve` pronoun markers, speaker introducers, and dialogue quote wrappers
-      - Diffs line-by-line, skips identical lines, and outputs `改编稿引文改动登记表.xlsx` & `.docx`
+      - Diffs line-by-line, skips identical lines, and outputs `改编稿神话改动登记表.xlsx` & `.docx`
     """
     t0 = time.perf_counter()
     lib_p = Path(library_dir).resolve()
@@ -4272,7 +4271,7 @@ def run_adapted_script_diff_pipeline(
         inp_p = resolved_src.local_path
         script_disp_name = resolved_src.display_name or inp_p.name
         if progress_fn:
-            progress_fn(10.0, "正在提取改编稿引文行（默认识别 E/F/J 列）...")
+            progress_fn(10.0, "正在提取改编稿神话行（默认识别 E/F/J 列）...")
         if inp_p.suffix.lower() == ".docx":
             raw_doc_blocks = _extract_mode_a_docx_blocks(inp_p)
             blocks = []
@@ -4306,7 +4305,7 @@ def run_adapted_script_diff_pipeline(
         if log_fn:
             col_desc = f"中文={col_overrides['cn'] or '自动'}/英文={col_overrides['en'] or '自动'}/外文={col_overrides['target'] or '自动'}"
             log_fn(
-                f"🎬 提取改编稿引文块：{len(blocks)} 块（识别列 {col_desc}；已跳过 {skipped_mentions} 条纯书名对白）"
+                f"🎬 提取改编稿神话块：{len(blocks)} 块（识别列 {col_desc}；已跳过 {skipped_mentions} 条纯书名对白）"
             )
     finally:
         resolved_src.cleanup()
@@ -4477,7 +4476,7 @@ def run_adapted_script_diff_pipeline(
             changed_rows.append(item)
 
     if progress_fn:
-        progress_fn(82.0, "正在生成 改编稿引文改动登记表.xlsx 与 .docx...")
+        progress_fn(82.0, "正在生成 改编稿神话改动登记表.xlsx 与 .docx...")
 
     xlsx_rows: List[Tuple[Sequence[Any], int]] = [
         (
@@ -4532,10 +4531,10 @@ def run_adapted_script_diff_pipeline(
     ]
 
     xlsx_out = write_xlsx_workbook(
-        out_d / "改编稿引文改动登记表.xlsx",
+        out_d / "改编稿神话改动登记表.xlsx",
         [
             {
-                "name": "改编稿引文改动登记表",
+                "name": "改编稿神话改动登记表",
                 "rows": xlsx_rows,
                 "col_widths": (9, 14, 14, 18, 34, 40, 40, 34, 40, 40, 34, 24),
             },
@@ -4546,10 +4545,10 @@ def run_adapted_script_diff_pipeline(
             },
         ],
     )
-    docx_out = _render_adapted_diff_docx(changed_rows, out_d / "改编稿引文改动登记表.docx")
+    docx_out = _render_adapted_diff_docx(changed_rows, out_d / "改编稿神话改动登记表.docx")
 
     if progress_fn:
-        progress_fn(100.0, "9A 排查改编稿引文完成")
+        progress_fn(100.0, "9A 排查改编稿神话完成")
     if log_fn:
         log_fn(
             f"✅ 9A 完成：核对 {len(blocks)} 块 / {total_lines_checked} 行 | "

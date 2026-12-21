@@ -1,6 +1,6 @@
 """
 Pure Python stdlib trilingual consistency & terminology QA checker
-(单篇 & 跨篇术语 / 红蓝字 / 高频词 / 俗语库 / 经典引文库 一致性巡检).
+(单篇 & 跨篇术语 / 红蓝字 / 高频词 / 俗语库 / 圣经库 一致性巡检).
 
 Features:
   1. Accepts 1 or multiple trilingual `.docx` files or folders (chapters/volumes).
@@ -13,8 +13,8 @@ Features:
   4. Applies inflection/morphology tolerance (lowercase, strip articles/prepositions, stem & common-prefix ratio)
      to distinguish `合法词形变形` from genuine `译法不一致`, across both single-article and cross-article scopes.
   5. Optional AI-assisted clustering verification via `ai_client.ApiKeyPool`.
-  6. Optional scanning against 《俗语库》 (`.xlsx`/`.docx`) and 《经典引文库》 (`.xlsx`/`.docx`).
-  7. Exports multi-sheet `一致性巡检报告.xlsx` (汇总概览 / 高频词与红蓝字不一致 / 跨篇术语分布 / 俗语与经典引文库异常)
+  6. Optional scanning against 《俗语库》 (`.xlsx`/`.docx`) and 《圣经库》 (`.xlsx`/`.docx`).
+  7. Exports multi-sheet `一致性巡检报告.xlsx` (汇总概览 / 高频词与红蓝字不一致 / 跨篇术语分布 / 俗语与圣经库异常)
      and `一致性巡检报告.docx` summary report using pure stdlib OOXML.
 """
 
@@ -40,8 +40,8 @@ def _ensure_skill_scripts() -> None:
         candidates.append(Path(sys._MEIPASS) / "skill_scripts")
         candidates.append(Path(sys._MEIPASS))
     here = Path(__file__).resolve().parent
-    candidates.append(here.parent / ".agents" / "skills" / "scattered-revision" / "scripts")
     candidates.append(here / "skill_scripts")
+    candidates.append(here.parent / ".agents" / "skills" / "scattered-revision" / "scripts")
     for p in candidates:
         if p.exists() and str(p) not in sys.path:
             sys.path.insert(0, str(p))
@@ -50,7 +50,6 @@ def _ensure_skill_scripts() -> None:
 _ensure_skill_scripts()
 
 import docx_xml_utils  # noqa: E402
-from corpus_tokens import ctok  # noqa: E402
 from ai_client import ApiKeyPool, call_gemini_json  # noqa: E402
 from lang_registry import load_languages  # noqa: E402
 from sheets_reader import read_xlsx_rows  # noqa: E402
@@ -70,7 +69,7 @@ _SENT_SPLIT_FOR_RE = re.compile(r"(?<=[.!?;\n])(?:[”’\"'»\)\]]*)\s+")
 _TOKEN_RE = re.compile(
     r"[^\s\u3000.,;:!?¡¿()\[\]{}\"“”«»„‚‹›—–\-/\\|<>@#$%^&*+=~`。，、；：？！（）【】《》「」『』]+"
 )
-_CLASSIC_REF_RE = re.compile(ctok("cc_classic_ref_rx"))
+_CLASSIC_REF_RE = re.compile('(?:创世记|出埃及记|利未记|民数记|申命记|约书亚记|士师记|路得记|撒母耳记[上下]|列王纪[上下]|历代志[上下]|以斯拉记|尼希米记|以斯帖记|约伯记|诗篇|箴言|传道书|雅歌|以赛亚书|耶利米书|耶利米哀歌|以西结书|但以理书|何西阿书|约珥书|阿摩司书|俄巴底亚书|约拿书|弥迦书|那鸿书|哈巴谷书|西番雅书|哈该书|撒迦利亚书|玛拉基书|马太福音|马可福音|路加福音|约翰福音|使徒行传|罗马书|哥林多[前后]书|加拉太书|以弗所书|腓立比书|歌罗西书|帖撒罗尼迦[前后]书|提摩太[前后]书|提多书|腓利门书|希伯来书|雅各书|彼得[前后]书|约翰[一二三]书|犹大书|启示录|[\\u4e00-\\u9fff]{1,3})\\s*\\d+\\s*[:：]\\s*\\d+')
 
 # Chinese boundary characters that rarely start/end a standalone domain term
 _CN_EDGE_STOPS = frozenset(
@@ -989,7 +988,7 @@ def _ai_verify_inconsistent_terms(
 
 
 # ---------------------------------------------------------------------------
-# 《俗语库》 & 《经典引文库》 Loaders and Scanners
+# 《俗语库》 & 《圣经库》 Loaders and Scanners
 # ---------------------------------------------------------------------------
 
 def _detect_header_col(row: Sequence[str], hints: Sequence[str]) -> Optional[int]:
@@ -1060,16 +1059,16 @@ def load_idiom_library(path: Union[str, Path]) -> List[IdiomEntry]:
 def load_classic_quote_library(path: Union[str, Path]) -> List[ClassicQuoteEntry]:
     p = Path(path).resolve()
     if not p.is_file():
-        raise FileNotFoundError(f"找不到《经典引文库》文件：{p}")
+        raise FileNotFoundError(f"找不到《圣经库》文件：{p}")
     entries: List[ClassicQuoteEntry] = []
 
     if p.suffix.lower() in (".xlsx", ".csv"):
-        _, rows = read_xlsx_rows(p, preferred_hints=tuple(ctok("classic_sheet_hints")))
+        _, rows = read_xlsx_rows(p, preferred_hints=tuple(['圣经', '经文', 'Bible', '经典', '引文', 'Sheet1']))
         if not rows:
             return []
         hdr = rows[0]
         ref_i = _detect_header_col(hdr, ("出处", "章节", "节", "ref", "verse"))
-        cn_i = _detect_header_col(hdr, tuple(ctok("classic_cn_header_hints")))
+        cn_i = _detect_header_col(hdr, tuple(['中文', '和合本', '经文', '原文', 'cn']))
         en_i = _detect_header_col(hdr, ("英文", "english", "en"))
         tgt_i = _detect_header_col(hdr, ("外文", "目标语", "译文", "定稿", "target"))
         has_hdr = any(x is not None for x in (ref_i, cn_i, en_i, tgt_i))
@@ -1105,7 +1104,7 @@ def load_classic_quote_library(path: Union[str, Path]) -> List[ClassicQuoteEntry
             else:
                 entries.append(ClassicQuoteEntry(ref="", cn=vals[0], en="", target=vals[1]))
     else:
-        raise ValueError(f"《经典引文库》仅支持 .xlsx / .csv / .docx 格式：{p.name}")
+        raise ValueError(f"《圣经库》仅支持 .xlsx / .csv / .docx 格式：{p.name}")
 
     return entries
 
@@ -1179,7 +1178,7 @@ def _scan_idioms_and_quotes(
             for i in range(max(0, len(nv) - 2)):
                 gram_index[nv[i : i + 3]].append(idx_v)
 
-        hint_word = ctok("cc_classic_hint_word")
+        hint_word = '圣经'
         for rec in records:
             nc = "".join(_CN_NORM_RE.findall(rec.cn_text))
             if len(nc) < 6:
@@ -1211,23 +1210,23 @@ def _scan_idioms_and_quotes(
                     t_score = _fuzzy_phrase_in_text(entry.target, rec.tgt_text)
                     if t_score < 0.70:
                         anomalies.append({
-                            "kind": "经典引文外文异常",
+                            "kind": "圣经经文外文异常",
                             "location": f"{rec.doc_name} 表{rec.table_no}第{rec.row_no}行",
                             "cn_or_ref": f"{entry.ref} {entry.cn[:60]}".strip(),
                             "expected": entry.target[:220],
                             "actual": rec.tgt_text[:220],
-                            "detail": f"外文引文与《经典引文库》匹配度偏低（{t_score:.0%}），疑为旧译或错译",
+                            "detail": f"外文引文与《圣经库》匹配度偏低（{t_score:.0%}），疑为旧译或错译",
                         })
                 elif entry.en and rec.en_text:
                     e_score = _fuzzy_phrase_in_text(entry.en, rec.en_text)
                     if e_score < 0.72:
                         anomalies.append({
-                            "kind": "经典引文英文异常",
+                            "kind": "圣经经文英文异常",
                             "location": f"{rec.doc_name} 表{rec.table_no}第{rec.row_no}行",
                             "cn_or_ref": f"{entry.ref} {entry.cn[:60]}".strip(),
                             "expected": entry.en[:220],
                             "actual": rec.en_text[:220],
-                            "detail": f"英文引文与《经典引文库》匹配度偏低（{e_score:.0%}）",
+                            "detail": f"英文引文与《圣经库》匹配度偏低（{e_score:.0%}）",
                         })
 
     return anomalies
@@ -1565,10 +1564,10 @@ def run_consistency_check(
     if quote_db_path and str(quote_db_path).strip():
         verses = load_classic_quote_library(quote_db_path)
         if log_fn:
-            log_fn(f"📖 已加载《经典引文库》：{len(verses)} 条")
+            log_fn(f"📖 已加载《圣经库》：{len(verses)} 条")
 
     if progress_fn:
-        progress_fn(86.0, "正在扫描《俗语库》与《经典引文库》匹配异常...")
+        progress_fn(86.0, "正在扫描《俗语库》与《圣经库》匹配异常...")
     lib_anomalies = _scan_idioms_and_quotes(records, idioms, verses)
 
     # Metrics summary
@@ -1588,7 +1587,7 @@ def run_consistency_check(
         (("提取术语与红蓝字总数", f"{len(term_results)} 项（红字 {len(red_terms_seen)} / 蓝字 {len(blue_terms_seen)} / 高频词 {len(stat_terms)} / 自定义 {len(custom_list)}）"), 0),
         (("译法不一致（需统一）", f"{len(inconsistent_items)} 项（其中跨篇不一致 {len(cross_doc_inconsistent)} 项）"), 2 if inconsistent_items else 0),
         (("合法词形变形（已容错归并）", f"{len(morph_items)} 项"), 3 if morph_items else 0),
-        (("《俗语库》&《经典引文库》异常", f"{len(lib_anomalies)} 处（俗语库 {len(idioms)} 条 / 经典引文库 {len(verses)} 条）"), 2 if lib_anomalies else 0),
+        (("《俗语库》&《圣经库》异常", f"{len(lib_anomalies)} 处（俗语库 {len(idioms)} 条 / 圣经库 {len(verses)} 条）"), 2 if lib_anomalies else 0),
         (("逐文档扫描明细", ""), 4),
         (("文档名称", "段落数 / 红字数 / 蓝字数"), 1),
     ]
@@ -1663,7 +1662,7 @@ def run_consistency_check(
                 st_id,
             ))
 
-    # Build Sheet 4: 俗语与经典引文库异常
+    # Build Sheet 4: 俗语与圣经库异常
     s4_rows: List[Tuple[Sequence[str], int]] = [
         (("异常类型", "所在文档与位置", "中文词条 / 引文出处", "标准库参考译文", "文档实际译文", "异常说明"), 1)
     ]
@@ -1675,9 +1674,9 @@ def run_consistency_check(
             ))
     else:
         note_msg = (
-            "未检出《俗语库》或《经典引文库》异常"
+            "未检出《俗语库》或《圣经库》异常"
             if (idioms or verses)
-            else "本次未提供《俗语库》或《经典引文库》文件"
+            else "本次未提供《俗语库》或《圣经库》文件"
         )
         s4_rows.append((("提示", "—", "—", "—", "—", note_msg), 0))
 
@@ -1690,7 +1689,7 @@ def run_consistency_check(
             ("汇总概览", s1_rows, (34.0, 72.0)),
             ("高频词与红蓝字不一致", s2_rows, (18.0, 14.0, 10.0, 10.0, 15.0, 34.0, 34.0, 52.0)),
             ("跨篇术语分布", s3_rows, (18.0, 14.0, 34.0, 10.0, 30.0, 30.0, 16.0)),
-            ("俗语与经典引文库异常", s4_rows, (18.0, 30.0, 28.0, 36.0, 36.0, 34.0)),
+            ("俗语与圣经库异常", s4_rows, (18.0, 30.0, 28.0, 36.0, 36.0, 34.0)),
         ],
     )
 
@@ -1721,11 +1720,11 @@ def run_consistency_check(
         f"巡检日期：{datetime.now().strftime('%Y-%m-%d')}   ｜   语种：{eff_lang}   ｜   "
         f"文档：{len(doc_files)} 份（{len(records)} 段）   ｜   "
         f"译法不一致：{len(inconsistent_items)} 项   ｜   合法词形变形：{len(morph_items)} 项   ｜   "
-        f"俗语/经典引文异常：{len(lib_anomalies)} 处"
+        f"俗语/圣经经文异常：{len(lib_anomalies)} 处"
     )
     docx_out = docx_xml_utils.write_standalone_landscape_report_docx(
         report_path=out_d / f"{_REPORT_PREFIX}.docx",
-        title_text="多语种术语 / 俗语 / 经典引文一致性巡检汇总报告",
+        title_text="多语种术语 / 俗语 / 圣经一致性巡检汇总报告",
         subtitle_text=subtitle,
         col_specs=[
             ("序号", 750),
@@ -1743,7 +1742,7 @@ def run_consistency_check(
     if log_fn:
         log_fn(
             f"✅ 巡检完成！译法不一致 {len(inconsistent_items)} 项（跨篇 {len(cross_doc_inconsistent)} 项），"
-            f"合法词形变形 {len(morph_items)} 项，俗语/经典引文异常 {len(lib_anomalies)} 处。\n"
+            f"合法词形变形 {len(morph_items)} 项，俗语/圣经经文异常 {len(lib_anomalies)} 处。\n"
             f"📊 Excel 报告：{xlsx_out}\n📄 Word 报告：{docx_out}"
         )
 

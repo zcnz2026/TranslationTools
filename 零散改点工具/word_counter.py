@@ -16,8 +16,8 @@ def _ensure_skill_scripts():
         candidates.append(Path(sys._MEIPASS) / "skill_scripts")
         candidates.append(Path(sys._MEIPASS))
     here = Path(__file__).resolve().parent
-    candidates.append(here.parent / ".agents" / "skills" / "scattered-revision" / "scripts")
     candidates.append(here / "skill_scripts")
+    candidates.append(here.parent / ".agents" / "skills" / "scattered-revision" / "scripts")
     for p in candidates:
         if p.exists() and str(p) not in sys.path:
             sys.path.insert(0, str(p))
@@ -26,7 +26,6 @@ def _ensure_skill_scripts():
 _ensure_skill_scripts()
 
 import docx_xml_utils  # noqa: E402
-from corpus_tokens import ctok  # noqa: E402
 from lang_registry import load_languages  # noqa: E402
 
 # Matches new & legacy word-count tags, including:
@@ -1150,7 +1149,7 @@ def resolve_doc_naming_label(
     """
     mode = (naming_mode or "keep").strip().lower()
     if mode == "scattered":
-        base_lbl = ctok("default_scattered_name")
+        base_lbl = "God's words"
         kw = (scattered_keyword or "").strip()
         return f"{base_lbl} in {kw}" if kw else base_lbl
     if mode == "full":

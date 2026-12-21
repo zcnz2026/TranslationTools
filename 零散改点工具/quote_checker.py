@@ -1,4 +1,4 @@
-"""Scenario 7 — Document Blue-Quote Extraction, Bilingual Library Matching & Dedup Report (文稿引文排查).
+"""Scenario 7 — Document Blue-Quote Extraction, Bilingual Library Matching & Dedup Report (讲道稿排查神话).
 
 Workflow:
 1. Locate input document `.docx` files (中英两列文稿):
@@ -44,8 +44,8 @@ def _ensure_skill_scripts():
         candidates.append(Path(sys._MEIPASS) / "skill_scripts")
         candidates.append(Path(sys._MEIPASS))
     here = Path(__file__).resolve().parent
-    candidates.append(here.parent / ".agents" / "skills" / "scattered-revision" / "scripts")
     candidates.append(here / "skill_scripts")
+    candidates.append(here.parent / ".agents" / "skills" / "scattered-revision" / "scripts")
     for p in candidates:
         if p.exists() and str(p) not in sys.path:
             sys.path.insert(0, str(p))
@@ -53,7 +53,6 @@ def _ensure_skill_scripts():
 
 _ensure_skill_scripts()
 
-from corpus_tokens import ctok  # noqa: E402
 import docx_xml_utils  # noqa: E402
 from library_index import normalize_cn, normalize_cn_loose, t2s  # noqa: E402
 
@@ -94,13 +93,13 @@ _PUNCT_BRIDGE_ONLY_RE = re.compile(
 _QUOTE_BOUNDARY_SPLIT_RE = re.compile(r'[”"』」]\s*(?:《[^》]*》|\([^)]*\)|（[^）]*）)?\s*[“"『「]')
 _OUTER_QUOTES_CHARS = "“”\"'‘’「」『』«»"
 _CITATION_BOOK_RE = re.compile(r"《([^》]{1,120})》")
-_EN_CITATION_PAREN_RE = re.compile(ctok("qc_en_citation_paren_rx"), re.IGNORECASE)
-_LEADING_QUOTE_INTRO_CN_RE = re.compile(ctok("qc_leading_intro_cn_rx"))
-_LEADING_QUOTE_INTRO_EN_RE = re.compile(ctok("qc_leading_intro_en_rx"), re.IGNORECASE)
-_TRAILING_CITATION_STRIP_RE = re.compile(ctok("qc_trailing_citation_strip_rx"), re.IGNORECASE)
-_PURE_CITATION_SEGMENT_RE = re.compile(ctok("qc_pure_citation_seg_rx"), re.IGNORECASE)
-_CLASSIC_REF_CN_RE = re.compile(ctok("qc_classic_ref_cn_rx"))
-_CLASSIC_REF_EN_RE = re.compile(ctok("qc_classic_ref_en_rx"), re.IGNORECASE)
+_EN_CITATION_PAREN_RE = re.compile('\\(\\s*(?:The\\s+Word|Vol\\.|Adapted\\s+from|Excerpted\\s+from|Follow\\s+the\\s+Lamb)[^)]{2,200}\\)', re.IGNORECASE)
+_LEADING_QUOTE_INTRO_CN_RE = re.compile('^[\\s\\u3000，,。；;—\\-]*(?:正如|就像|诚如|如)?(?:全能神|主耶稣|耶稣基督|耶稣|耶和华神|耶和华|经上|圣经上|神的话|神话语|主的话|神|主)[^\\n“”\\"『「。？！]{0,14}?(?:说|道|记载|记着说|所说|揭示|警告|告诫|要求|应许|预言|教导|交通|解剖|斥责[^\\n“”\\"：:]{0,10})?\\s*[：:,，]\\s*')
+_LEADING_QUOTE_INTRO_EN_RE = re.compile('^[\\s,;.\\-—]*(?:As\\s+)?(?:Almighty\\s+God|The\\s+Lord\\s+Jesus|Lord\\s+Jesus|Jesus\\s+Christ|Jesus|Jehovah\\s+God|Jehovah|God’s\\s+words?|God\'s\\s+words?|God|The\\s+Scriptures?|The\\s+Bible)[^:\\n“”\\"]{0,36}?(?:says?|said|states?|stated|warns?|warned|rebuked[^:\\n“”\\"]{0,25}|prophesied|taught|declares?|declared|fellowshipped|asked)\\s*[,:]\\s*', re.IGNORECASE)
+_TRAILING_CITATION_STRIP_RE = re.compile('(?:[\\s\\u3000—\\-―·・]*(?:（\\s*(?:摘自|选自|出自|改编自)?\\s*《[^》]+》[^）]*）|《[^》]+》|\\(\\s*(?:The\\s+Word|Vol\\.|Adapted\\s+from|Excerpted\\s+from|Follow\\s+the\\s+Lamb)[^)]*\\)))+[\\s\\u3000。.，,；;]*$', re.IGNORECASE)
+_PURE_CITATION_SEGMENT_RE = re.compile('^[\\s\\u3000—\\-―·・。.，,；;:：”\\"\'’（）\\(\\)]*(?:摘自|选自|出自|改编自)?[\\s\\u3000]*(?:《[^》]*》|\\(\\s*(?:The\\s+Word|Vol\\.|Adapted\\s+from|Excerpted\\s+from|Follow\\s+the\\s+Lamb)[^)]*\\))[\\s\\u3000—\\-―·・。.，,；;:：”\\"\'’（）\\(\\)]*$', re.IGNORECASE)
+_CLASSIC_REF_CN_RE = re.compile('[（\\(]\\s*((?:马太福音|马可福音|路加福音|约翰福音|使徒行传|罗马书|哥林多[前后]书|启示录|创世记|出埃及记|诗篇|箴言|约伯记|太|可|路|约[一二三]?|徒|罗|林[前后]|加|弗|腓|西|帖[前后]|提[前后]|多|门|来|雅|彼[前后]|犹|启|创|出|利|民|申|书|士|得|撒[上下]|王[上下]|代[上下]|拉|尼|斯|伯|诗|箴|传|歌|赛|耶|哀|结|但|何|珥|摩|俄|拿|弥|鸿|哈|番|该|亚|玛)\\s*\\d+\\s*[:：]\\s*\\d+(?:\\s*[-–—~～,，]\\s*\\d+)*)\\s*[）\\)]')
+_CLASSIC_REF_EN_RE = re.compile('\\(\\s*((?:[123]\\s*)?(?:Matthew|Mark|Luke|John|Acts|Romans|Corinthians|Galatians|Ephesians|Philippians|Colossians|Thessalonians|Timothy|Titus|Philemon|Hebrews|James|Peter|Jude|Revelation|Genesis|Exodus|Leviticus|Numbers|Deuteronomy|Joshua|Judges|Ruth|Samuel|Kings|Chronicles|Ezra|Nehemiah|Esther|Job|Psalms?|Proverbs|Ecclesiastes|Isaiah|Jeremiah|Ezekiel|Daniel)\\s+\\d+:\\d+(?:\\s*[-–—~]\\s*\\d+)*)\\s*\\)', re.IGNORECASE)
 _ELLIPSIS_SPLIT_RE = re.compile(r"(?:…+|\.{3,}|(?:\.\s+){2,}\.)")
 _PRONOUN_TAG_RE = re.compile(r"\(\s*(?:s|pl)\s*\)", re.IGNORECASE)
 _FOOTNOTE_BRACKET_TAG_RE = re.compile(r"\[[a-z]\]", re.IGNORECASE)
@@ -170,7 +169,7 @@ def _is_generated_quote_artifact(name: str) -> bool:
     if not nm or nm.startswith("~$") or nm.startswith("."):
         return True
     skip_toks = (
-        *ctok("generated_quote_artifact_tokens"),
+        *['讲道稿排查神话', '神话摘取', '排查神话'],
         "中文蓝色文字",
         "重复引用报告",
         "_提取三语原稿_",
@@ -272,14 +271,14 @@ def resolve_doc_input_files(
 
     clean_titles = [t.strip() for t in (titles_list or ()) if str(t or "").strip()]
     sdir_str = str(doc_search_dir or "").strip()
-    skip_dir_toks = ("output", "temp", *ctok("generated_quote_artifact_tokens"))
+    skip_dir_toks = ("output", "temp", *['讲道稿排查神话', '神话摘取', '排查神话'])
 
     if clean_titles:
         if not sdir_str:
-            raise ValueError("已输入文稿篇目名单，请同时指定【文稿所在文件夹】以便自动搜索定位文档。")
+            raise ValueError("已输入讲道稿篇目名单，请同时指定【讲道稿所在文件夹】以便自动搜索定位文档。")
         sdir = Path(sdir_str).resolve()
         if not sdir.is_dir():
-            raise FileNotFoundError(f"找不到文稿所在文件夹：{sdir}")
+            raise FileNotFoundError(f"找不到讲道稿所在文件夹：{sdir}")
 
         all_candidates: List[Dict] = []
         for root_d, dirnames, filenames in os.walk(sdir):
@@ -300,7 +299,7 @@ def resolve_doc_input_files(
                 })
 
         if log_fn:
-            log_fn(f"🔎 已扫描文稿目录：{len(all_candidates)} 份候选 .docx 文档，开始匹配 {len(clean_titles)} 个篇目...")
+            log_fn(f"🔎 已扫描讲道稿目录：{len(all_candidates)} 份候选 .docx 文档，开始匹配 {len(clean_titles)} 个篇目...")
 
         for q_title in clean_titles:
             q_full, q_num, q_core = _norm_doc_title_pair(q_title)
@@ -1153,7 +1152,7 @@ def _parse_single_bilingual_lib_docx(task: Tuple[int, str, str]) -> List[Dict]:
     pending_headings: List[str] = []
     section_topic_title: str = ""
     tbl_seq = 0
-    main_vol_rx = re.compile(rf"^(?:{re.escape(ctok('vol_title_main'))}|第[一二三四五六七八九十]+卷|卷[一二三四五六七八九十]+)")
+    main_vol_rx = re.compile(rf"^(?:{re.escape('话在肉身显现')}|第[一二三四五六七八九十]+卷|卷[一二三四五六七八九十]+)")
 
     for ch in body:
         loc = _local_name(ch.tag)
@@ -1326,7 +1325,7 @@ def load_bilingual_library_index(
         raise FileNotFoundError(f"找不到中英总库路径：{lib_p}")
 
     files_meta: List[Tuple[str, str, int, int]] = []
-    skip_dir_toks = ("output", "temp", "初筛", *ctok("generated_quote_artifact_tokens"))
+    skip_dir_toks = ("output", "temp", "初筛", *['讲道稿排查神话', '神话摘取', '排查神话'])
     if lib_p.is_file():
         st = lib_p.stat()
         files_meta.append((lib_p.name, str(lib_p), st.st_mtime_ns, st.st_size))
@@ -2100,7 +2099,7 @@ def verify_doc_spans_with_ai(
         return {"audited": 0, "adjusted": 0, "failed_batches": 0}
 
     sys_prompt = (
-        "你是专业的中英文献校对与双语对齐核查专家。现在正在执行【文稿引文排查】的标色核对任务：\n"
+        "你是专业的中英文献校对与双语对齐核查专家。现在正在执行【讲道稿排查神话】的标色核对任务：\n"
         "每个条目包含：\n"
         "1. `lib_cn` 与 `lib_en`：从中英总库提取出的完整中文段落与完整英文段落（`lib_en` 带有 `you(s)`/`you(pl)` 等标记）；\n"
         "2. `doc_quotes`：文稿中实际引用的蓝色中英片段（注意：文稿中的英文可能是旧版译文，与总库新版英译措辞/语序存在改译差异）；\n"
@@ -2704,7 +2703,7 @@ def render_chinese_blue_text_docx(
 
     rendered_any = False
     for idx_s, s_rec in enumerate(doc_blue_records):
-        s_title = (s_rec.get("doc_title") or "").strip() or "未命名文稿"
+        s_title = (s_rec.get("doc_title") or "").strip() or "未命名讲道稿"
         items = [x.strip() for x in (s_rec.get("zh_blue_items") or ()) if x and x.strip()]
         body.append(_make_article_heading_paragraph(s_title, space_before=40 if idx_s == 0 else 240))
         rendered_any = True
@@ -2736,7 +2735,7 @@ def render_chinese_blue_text_docx(
                 body.append(p)
 
     if not rendered_any:
-        body.append(_make_article_heading_paragraph("未在所选文稿中检出中文蓝色文字", space_before=60))
+        body.append(_make_article_heading_paragraph("未在所选讲道稿中检出中文蓝色文字", space_before=60))
 
     body.append(ET.Element(f"{W}p"))
     _append_portrait_sectpr(body)
@@ -2797,7 +2796,7 @@ def render_extracted_quotes_docx(
         body.append(tbl)
 
     if not grouped:
-        body.append(_make_article_heading_paragraph("未在所选文稿中检出可匹配总库的蓝色引文段落", space_before=60))
+        body.append(_make_article_heading_paragraph("未在所选讲道稿中检出可匹配总库的蓝色神话段落", space_before=60))
 
     body.append(ET.Element(f"{W}p"))
     _append_landscape_sectpr(body)
@@ -2824,11 +2823,11 @@ def render_doc_dedup_report_docx(
     doc_root = ET.Element(f"{W}document")
     body = ET.SubElement(doc_root, f"{W}body")
 
-    body.append(_make_article_heading_paragraph("文稿引文排查 · 跨篇重复引用与排查报告", space_before=40))
+    body.append(_make_article_heading_paragraph("讲道稿排查神话 · 跨篇重复引用与排查报告", space_before=40))
 
     summary_lines = (
-        f"排查文稿篇数：{len(doc_summaries)} 篇  ｜  "
-        f"识别总库引文引用：{total_quotes_found} 处  ｜  "
+        f"排查讲道稿篇数：{len(doc_summaries)} 篇  ｜  "
+        f"识别神话引用：{total_quotes_found} 处  ｜  "
         f"去重摘取总库唯一段落：{unique_paras_extracted} 段  ｜  "
         f"不同篇目重复引用段落：{len(cross_duplicate_records)} 段"
     )
@@ -2842,7 +2841,7 @@ def render_doc_dedup_report_docx(
     body.append(p_sum)
 
     if unmatched_titles:
-        body.append(_make_article_heading_paragraph(f"未在指定文件夹找到的文稿篇目（共 {len(unmatched_titles)} 篇）", space_before=120))
+        body.append(_make_article_heading_paragraph(f"未在指定文件夹找到的讲道稿篇目（共 {len(unmatched_titles)} 篇）", space_before=120))
         for ut in unmatched_titles:
             pu = ET.Element(f"{W}p")
             pu.append(docx_xml_utils.make_run(f"• {ut}"))
@@ -2854,7 +2853,7 @@ def render_doc_dedup_report_docx(
         hdr_tr = ET.SubElement(tbl, f"{W}tr")
         for w_c, h_txt in zip(
             col_w,
-            ("序号", "总库来源篇目名", "涉及文稿篇名及各自引用内容（每篇仅列一次）", "总库完整段落（深青淡色80%底纹为合并标色范围）"),
+            ("序号", "总库来源篇目名", "涉及讲道稿篇名及各自引用内容（每篇仅列一次）", "总库完整段落（深青淡色80%底纹为合并标色范围）"),
         ):
             hdr_tr.append(
                 _make_shaded_cell(
@@ -2900,7 +2899,7 @@ def render_doc_dedup_report_docx(
                 joined_q = " …… ".join(entry["quotes"])
                 if len(joined_q) > 110:
                     joined_q = joined_q[:108] + "……"
-                occ_lines.append(f"{o_i}. 文稿《{entry['doc_title']}》：\n   “{joined_q}”")
+                occ_lines.append(f"{o_i}. 讲道稿《{entry['doc_title']}》：\n   “{joined_q}”")
 
             tr = ET.SubElement(tbl, f"{W}tr")
             tr.append(_make_shaded_cell(col_w[0], str(idx), [], first_line_indent=0, font_sz_half_pt="21"))
@@ -2921,7 +2920,7 @@ def render_doc_dedup_report_docx(
     sec1_title = (
         f"一、不同篇目跨篇重复引用明细（共 {len(cross_duplicate_records)} 段，已自动去重并合并标色）"
         if cross_duplicate_records
-        else f"一、不同篇目跨篇重复引用明细（本次排查的 {len(doc_summaries)} 篇文稿之间无跨篇重复引用的总库段落）"
+        else f"一、不同篇目跨篇重复引用明细（本次排查的 {len(doc_summaries)} 篇讲道稿之间无跨篇重复引用的神话段落）"
     )
     body.append(_make_article_heading_paragraph(sec1_title, space_before=140))
     if cross_duplicate_records:
@@ -2931,14 +2930,14 @@ def render_doc_dedup_report_docx(
     if unmatched_quotes:
         body.append(
             _make_article_heading_paragraph(
-                f"附一：未在当前中英总库匹配到的引文片段（共 {len(unmatched_quotes)} 处，请核查总库是否缺少对应分篇）",
+                f"附一：未在当前中英总库匹配到的神话片段（共 {len(unmatched_quotes)} 处，请核查总库是否缺少对应分篇）",
                 space_before=180,
             )
         )
         u_col_w = (900, 3200, 5235, 5235)
         u_tbl = _make_bordered_table(u_col_w)
         u_hdr = ET.SubElement(u_tbl, f"{W}tr")
-        for w_c, h_txt in zip(u_col_w, ("序号", "文稿篇名与标注出处", "文稿蓝色中文内容", "文稿蓝色英文内容")):
+        for w_c, h_txt in zip(u_col_w, ("序号", "讲道稿篇名与标注出处", "讲道稿蓝色中文内容", "讲道稿蓝色英文内容")):
             u_hdr.append(
                 _make_shaded_cell(
                     width_dxa=w_c,
@@ -2963,14 +2962,14 @@ def render_doc_dedup_report_docx(
         sec_b_prefix = "附二" if unmatched_quotes else "附"
         body.append(
             _make_article_heading_paragraph(
-                f"{sec_b_prefix}：识别到的外部经典引文（共 {len(classic_quotes)} 处，非当前总库段落，不纳入摘取）",
+                f"{sec_b_prefix}：识别到的圣经经文引文（共 {len(classic_quotes)} 处，非当前总库段落，不纳入摘取）",
                 space_before=160,
             )
         )
         b_col_w = (900, 3200, 5235, 5235)
         b_tbl = _make_bordered_table(b_col_w)
         b_hdr = ET.SubElement(b_tbl, f"{W}tr")
-        for w_c, h_txt in zip(b_col_w, ("序号", "文稿篇名与引文出处", "蓝色中文引文", "蓝色英文引文")):
+        for w_c, h_txt in zip(b_col_w, ("序号", "讲道稿篇名与经文出处", "蓝色中文引文", "蓝色英文引文")):
             b_hdr.append(
                 _make_shaded_cell(
                     width_dxa=w_c,
@@ -2985,7 +2984,7 @@ def render_doc_dedup_report_docx(
         for b_i, bq in enumerate(classic_quotes, start=1):
             btr = ET.SubElement(b_tbl, f"{W}tr")
             btr.append(_make_shaded_cell(b_col_w[0], str(b_i), [], first_line_indent=0, font_sz_half_pt="21"))
-            bref = f"\n（引文出处：{bq['classic_ref']}）" if bq.get("classic_ref") else "\n（外部经典引文）"
+            bref = f"\n（引文出处：{bq['classic_ref']}）" if bq.get("classic_ref") else "\n（圣经经文）"
             btr.append(_make_shaded_cell(b_col_w[1], f"{bq['doc_title']}{bref}", [], first_line_indent=0, font_sz_half_pt="21"))
             btr.append(_make_shaded_cell(b_col_w[2], bq["zh_quote"], [], first_line_indent=0, font_sz_half_pt="21"))
             btr.append(_make_shaded_cell(b_col_w[3], bq.get("en_quote") or "", [], is_english=True, first_line_indent=0, font_sz_half_pt="21"))
@@ -3017,7 +3016,7 @@ def run_doc_quotes_pipeline(
     progress_fn: Optional[Callable[[float, str], None]] = None,
 ) -> Dict:
     """
-    Execute the complete 文稿引文排查 pipeline:
+    Execute the complete 讲道稿排查神话 pipeline:
       - Resolves input `.docx` files via title search and/or direct paths;
       - Indexes the 2-column `[中文 | 英文]` master library;
       - Extracts ALL Blue text (regardless of bold), strips speaker introducers & citation attributions, skips author byline;
@@ -3048,7 +3047,7 @@ def run_doc_quotes_pipeline(
         except Exception:
             pool = None
 
-    _prog(3.0, "正在定位待排查的文稿文档...")
+    _prog(3.0, "正在定位待排查的讲道稿文档...")
     disc = resolve_doc_input_files(
         titles_list=titles_list,
         doc_search_dir=doc_search_dir,
@@ -3060,9 +3059,9 @@ def run_doc_quotes_pipeline(
     if not doc_files:
         if unmatched_titles:
             raise FileNotFoundError(
-                f"未能在指定文件夹中找到任何匹配的文稿文档（未找到篇目：{', '.join(unmatched_titles[:5])}）。"
+                f"未能在指定文件夹中找到任何匹配的讲道稿文档（未找到篇目：{', '.join(unmatched_titles[:5])}）。"
             )
-        raise ValueError("未找到任何待排查的文稿 .docx 文档，请先输入篇目名单并指定文件夹，或直接拖入文稿文档。")
+        raise ValueError("未找到任何待排查的讲道稿 .docx 文档，请先输入篇目名单并指定文件夹，或直接拖入讲道稿文档。")
 
     _prog(10.0, "正在加载中英总库检索索引...")
     lib_idx = load_bilingual_library_index(bilingual_lib_dir, log_fn=log_fn)
@@ -3112,8 +3111,8 @@ def run_doc_quotes_pipeline(
     total_docs = len(doc_files)
     for s_idx, s_path in enumerate(doc_files):
         pct = 15.0 + (s_idx / max(1, total_docs)) * 45.0
-        _prog(pct, f"[{s_idx + 1}/{total_docs}] 正在排查文稿：{s_path.name}...")
-        _log(f"\n📄 === [{s_idx + 1}/{total_docs}] 排查文稿：{s_path.name} ===")
+        _prog(pct, f"[{s_idx + 1}/{total_docs}] 正在排查讲道稿：{s_path.name}...")
+        _log(f"\n📄 === [{s_idx + 1}/{total_docs}] 排查讲道稿：{s_path.name} ===")
 
         ext = extract_doc_quotes(s_path)
         s_title = ext["doc_title"]
@@ -3177,7 +3176,7 @@ def run_doc_quotes_pipeline(
                     "en_quote": q_item["en_quote"],
                     "classic_ref": q_item["classic_ref"],
                 })
-                _log(f"  📖 识别为外部经典引文（{q_item['classic_ref']}），自动跳过总库摘取")
+                _log(f"  📖 识别为圣经经文（{q_item['classic_ref']}），自动跳过总库摘取")
                 continue
 
             # Short unbolded unattributed proverbs belong in the Chinese Blue-Text
@@ -3213,9 +3212,9 @@ def run_doc_quotes_pipeline(
                             "doc_file": s_path.name,
                             "zh_quote": q_item["zh_quote"],
                             "en_quote": q_item["en_quote"],
-                            "classic_ref": "AI 识别外部经典引文",
+                            "classic_ref": "AI 识别圣经经文",
                         })
-                        _log(f"  📖 AI 核实为外部经典引文，自动跳过总库摘取：“{q_item['zh_quote'][:35]}……”")
+                        _log(f"  📖 AI 核实为圣经经文，自动跳过总库摘取：“{q_item['zh_quote'][:35]}……”")
                         continue
                     hits = [ai_resc]
 
@@ -3297,10 +3296,10 @@ def run_doc_quotes_pipeline(
     _prog(84.0, "正在生成中文蓝色文字整理文档...")
     if mode_norm in ("merged", "both"):
         if len(doc_blue_records) == 1:
-            s_lbl = docx_xml_utils.sanitize_filename_part(doc_blue_records[0]["doc_title"], fallback="文稿", max_len=80)
+            s_lbl = docx_xml_utils.sanitize_filename_part(doc_blue_records[0]["doc_title"], fallback="讲道稿", max_len=80)
             blue_merged_name = f"中文蓝色文字_{s_lbl}_{eff_date}.docx"
         else:
-            blue_merged_name = f"文稿中文蓝色文字汇总_共{len(doc_blue_records)}篇_{eff_date}.docx"
+            blue_merged_name = f"讲道稿中文蓝色文字汇总_共{len(doc_blue_records)}篇_{eff_date}.docx"
         blue_merged_path = docx_xml_utils.safe_join_output_file(out_d, blue_merged_name)
         blue_merged_path = render_chinese_blue_text_docx(doc_blue_records, blue_merged_path)
         blue_text_files.append(str(blue_merged_path))
@@ -3312,7 +3311,7 @@ def run_doc_quotes_pipeline(
         blue_per_dir = (out_d / "单篇中文蓝色文字") if mode_norm == "both" else out_d
         blue_per_dir.mkdir(parents=True, exist_ok=True)
         for b_rec in doc_blue_records:
-            s_lbl = docx_xml_utils.sanitize_filename_part(b_rec["doc_title"], fallback="文稿", max_len=90)
+            s_lbl = docx_xml_utils.sanitize_filename_part(b_rec["doc_title"], fallback="讲道稿", max_len=90)
             b_out_name = f"中文蓝色文字_{s_lbl}_{eff_date}.docx"
             b_out_p = docx_xml_utils.safe_join_output_file(blue_per_dir, b_out_name)
             b_out_p = render_chinese_blue_text_docx([b_rec], b_out_p)
@@ -3320,35 +3319,35 @@ def run_doc_quotes_pipeline(
             saved_files.append(str(b_out_p))
             _log(f"  🟦 已生成单篇中文蓝字文档：{b_out_p.name}（提取 {len(b_rec['zh_blue_items'])} 段）")
 
-    _prog(89.0, "正在生成引文摘取标色文档...")
+    _prog(89.0, "正在生成讲道稿神话摘取标色文档...")
     if mode_norm in ("merged", "both"):
         if len(doc_summaries) == 1:
-            s_lbl = docx_xml_utils.sanitize_filename_part(doc_summaries[0]["doc_title"], fallback="文稿", max_len=80)
-            merged_name = f"引文摘取_{s_lbl}_{eff_date}.docx"
+            s_lbl = docx_xml_utils.sanitize_filename_part(doc_summaries[0]["doc_title"], fallback="讲道稿", max_len=80)
+            merged_name = f"讲道稿神话摘取_{s_lbl}_{eff_date}.docx"
         else:
-            merged_name = f"文稿引文摘取汇总_共{len(doc_summaries)}篇_{eff_date}.docx"
+            merged_name = f"讲道稿神话摘取汇总_共{len(doc_summaries)}篇_{eff_date}.docx"
         merged_path = docx_xml_utils.safe_join_output_file(out_d, merged_name)
         merged_path = render_extracted_quotes_docx(all_unique_records, merged_path)
         saved_files.append(str(merged_path))
-        _log(f"📘 已生成引文摘取汇总文档：{merged_path.name}（共去重摘取 {len(all_unique_records)} 段）")
+        _log(f"📘 已生成讲道稿神话摘取汇总文档：{merged_path.name}（共去重摘取 {len(all_unique_records)} 段）")
 
     if mode_norm in ("per_doc", "both"):
-        per_dir = (out_d / "单篇引文摘取") if mode_norm == "both" else out_d
+        per_dir = (out_d / "单篇讲道稿神话摘取") if mode_norm == "both" else out_d
         per_dir.mkdir(parents=True, exist_ok=True)
         for s_sum in doc_summaries:
             owned_recs = [para_registry[k] for k in s_sum["first_owned_keys"]]
-            s_lbl = docx_xml_utils.sanitize_filename_part(s_sum["doc_title"], fallback="文稿", max_len=90)
+            s_lbl = docx_xml_utils.sanitize_filename_part(s_sum["doc_title"], fallback="讲道稿", max_len=90)
             if not owned_recs and s_sum["matched_count"] > 0:
                 _log(f"  ℹ️ 《{s_sum['doc_title']}》引用的总库段落均已在前序文稿中摘取合并，跳过重复生成单篇文档（详见报告）。")
                 continue
-            s_out_name = f"引文摘取_{s_lbl}_{eff_date}.docx"
+            s_out_name = f"讲道稿神话摘取_{s_lbl}_{eff_date}.docx"
             s_out_p = docx_xml_utils.safe_join_output_file(per_dir, s_out_name)
             s_out_p = render_extracted_quotes_docx(owned_recs, s_out_p)
             saved_files.append(str(s_out_p))
             _log(f"  📄 已生成单篇摘取文档：{s_out_p.name}（摘取 {len(owned_recs)} 段）")
 
     _prog(95.0, "正在生成跨篇重复引用报告...")
-    rep_name = f"文稿引文排查_重复引用报告_{eff_date}.docx"
+    rep_name = f"讲道稿排查神话_重复引用报告_{eff_date}.docx"
     rep_path = docx_xml_utils.safe_join_output_file(out_d, rep_name)
     rep_path = render_doc_dedup_report_docx(
         report_path=rep_path,

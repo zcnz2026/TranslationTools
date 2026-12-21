@@ -34,8 +34,9 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Un
 def _ensure_skill_scripts_on_path() -> None:
     here = Path(__file__).resolve()
     candidates = [
-        here.parent.parent / ".agents" / "skills" / "scattered-revision" / "scripts",
+        here / "skill_scripts",
         here.parent / "skill_scripts",
+        here.parent.parent / ".agents" / "skills" / "scattered-revision" / "scripts",
     ]
     if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
         meipass = Path(getattr(sys, "_MEIPASS"))
@@ -48,7 +49,6 @@ def _ensure_skill_scripts_on_path() -> None:
 _ensure_skill_scripts_on_path()
 
 import docx_xml_utils  # noqa: E402
-from corpus_tokens import ctok  # noqa: E402
 from library_index import normalize_cn, normalize_cn_loose, split_cn_sentences  # noqa: E402
 import master_sync  # noqa: E402
 import pipeline  # noqa: E402
@@ -59,7 +59,7 @@ W = docx_xml_utils.W
 NS = docx_xml_utils.NS
 SOFT_BLUE_SHD_HEX = "DDEBF7"
 SOFT_BLUE_MARK = f"shd:{SOFT_BLUE_SHD_HEX}"
-DEFAULT_HYMN_DOC_NAME = ctok("default_hymn_doc_name")
+DEFAULT_HYMN_DOC_NAME = "update God's words in hymn"
 
 _LEADING_NUM_RE = re.compile(r"^\s*\d{1,4}[\s\u3000\.．、]+")
 _VARIANT_TAG_RE = re.compile(r"(?:【[^】]+】|\[[^\]]+\]|（[^）]*(?:版|套曲|合唱|独唱|朗诵)[^）]*）|\([^\)]*(?:版|套曲)[^\)]*\))\s*$")
@@ -68,7 +68,7 @@ _ELLIPSIS_RE = re.compile(r"(?:……|…|\.{3,})")
 
 _BI_ANCHORS: Tuple[Tuple[str, Tuple[str, ...]], ...] = tuple(
     (str(pair[0]), tuple(str(x) for x in pair[1]))
-    for pair in ctok("hymn_bi_anchors")
+    for pair in [['以色列', ['israel']], ['迦南', ['canaan']], ['东方', ['east']], ['西方', ['west']], ['撒但', ['satan']], ['魔鬼', ['devil']], ['大红龙', ['great red dragon', 'red dragon']], ['耶和华', ['jehovah']], ['弥赛亚', ['messiah']], ['耶稣', ['jesus']], ['基督', ['christ']], ['圣灵', ['holy spirit']], ['罗得', ['lot']], ['挪亚', ['noah']], ['秦国', ['qin']], ['犹太', ['judea', 'jew']], ['锡安', ['zion']], ['非拉铁非', ['philadelphia']], ['全能神', ['almighty god']], ['肉身', ['flesh']], ['国度', ['kingdom']], ['荣耀', ['glory', 'glorious']], ['审判', ['judgment', 'judge', 'judged']], ['饥寒', ['hunger and cold', 'hungry', 'cold']], ['白云', ['white cloud']], ['夫子', ['master']], ['社会学家', ['sociologist']], ['科学', ['science']], ['自由', ['freedom', 'free']], ['民主', ['democracy']]]
 )
 
 
@@ -97,7 +97,7 @@ def _norm_hymn_title_key(title: str) -> str:
 
 def _extract_anthem_subtitle_key(clean_title: str) -> str:
     """Allow exact sub-title matching for prefixed anthem headings (strictly exact, never fuzzy)."""
-    m = re.match(ctok("hymn_anthem_prefix_rx"), (clean_title or "").strip())
+    m = re.match('^国度礼歌[\\s\\u3000·・\\-—_:：]+(.+)$', (clean_title or "").strip())
     return _norm_hymn_title_key(m.group(1)) if m else ""
 
 
@@ -216,9 +216,9 @@ def derive_short_source_label(citation_line: str) -> str:
 
     part_pfx = ""
     for p in parts[:-1]:
-        if ctok("v1_part1") in p:
+        if '基督起初的发表' in p:
             part_pfx = "起初"
-        elif ctok("v1_part2") in p:
+        elif '神向全宇的说话' in p:
             part_pfx = "全宇"
         elif "奥秘" in p and "揭示" in p:
             part_pfx = "揭示"
@@ -730,26 +730,26 @@ def _parse_citation_hints(citation_line: str) -> Tuple[str, str]:
 
     part_hint = ""
     for p in parts[:-1]:
-        if ctok("v1_part1") in p:
+        if '基督起初的发表' in p:
             part_hint = "起初"
-        elif ctok("v1_part2") in p:
+        elif '神向全宇的说话' in p:
             part_hint = "全宇"
         elif "奥秘" in p and "揭示" in p:
             part_hint = "揭示"
-        elif ctok("v1_part3_walk_short") in p:
+        elif '基督在众教会行走' in p:
             part_hint = "三部分"
     return part_hint, leaf_clean
 
 
 def _detect_part_from_heading(heading_text: str, rel_path: str = "") -> str:
     combined = f"{rel_path} {heading_text}"
-    if ctok("v1_part1") in combined or "起初" in rel_path:
+    if '基督起初的发表' in combined or "起初" in rel_path:
         return "起初"
-    if ctok("v1_part2") in combined and "奥秘" not in combined:
+    if '神向全宇的说话' in combined and "奥秘" not in combined:
         return "全宇"
     if ("奥秘" in combined and "揭示" in combined) or "揭示" in rel_path:
         return "揭示"
-    if ctok("v1_part3_walk_short") in combined or "三部分" in rel_path:
+    if '基督在众教会行走' in combined or "三部分" in rel_path:
         return "三部分"
     return ""
 

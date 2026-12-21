@@ -55,8 +55,8 @@ def _ensure_skill_scripts_fp():
         candidates.append(Path(sys._MEIPASS) / "skill_scripts")
         candidates.append(Path(sys._MEIPASS))
     here = Path(__file__).resolve().parent
-    candidates.append(here.parent / ".agents" / "skills" / "scattered-revision" / "scripts")
     candidates.append(here / "skill_scripts")
+    candidates.append(here.parent / ".agents" / "skills" / "scattered-revision" / "scripts")
     for p in candidates:
         if p.exists() and str(p) not in sys.path:
             sys.path.insert(0, str(p))
@@ -64,7 +64,6 @@ def _ensure_skill_scripts_fp():
 
 _ensure_skill_scripts_fp()
 import docx_xml_utils  # noqa: E402
-from corpus_tokens import ctok  # noqa: E402
 
 from ai_client import (
     ApiKeyPool,
@@ -306,7 +305,7 @@ BRACKET_PAIRS: Dict[str, str] = {
 CLOSING_TO_OPENING_BRACKET: Dict[str, str] = {v: k for k, v in BRACKET_PAIRS.items()}
 
 BOILERPLATE_HEADER_PATTERNS = [
-    re.compile(ctok("fellowship_notice_rx"), re.I),
+    re.compile('notice\\s+from\\s+the\\s+church', re.I),
     re.compile(r"three\s+types\s+of\s+[“\"']?you", re.I),
     re.compile(r"you\(pl\)", re.I),
     re.compile(r"you\(s\)", re.I),
@@ -5135,7 +5134,7 @@ def _is_main_title_table_row(tr: ET.Element, next_tr: Optional[ET.Element] = Non
     c2_txt = _get_tc_text(tcs[1]).strip()
     if not c1_txt or len(c1_txt) > 80 or len(c2_txt) > 180:
         return False
-    if ctok("fel_sub_header_cn") in c1_txt or ctok("fel_sub_header_en") in c2_txt:
+    if '上面的交通' in c1_txt or 'Fellowship From' in c2_txt:
         return False
     # Exclude numbered subheadings / questions
     if re.match(r"^(?:[0-9IVX]+[．.、]|第[一二三四五六七八九十0-9]+条|问题\s*\d+|Question\s+\d+)", c1_txt, re.I):

@@ -94,7 +94,6 @@ get_lang_typography = getattr(_lang_reg_mod, "get_lang_typography", None)
 _ext_get_prioritized_combo_values = getattr(_lang_reg_mod, "get_prioritized_combo_values", None)
 _ext_record_recent_language = getattr(_lang_reg_mod, "record_recent_language", None)
 
-from corpus_tokens import ctok
 import pipeline as _pipeline_mod
 
 run_oneclick_pipeline = getattr(_pipeline_mod, "run_oneclick_pipeline", None)
@@ -236,7 +235,7 @@ try:
 except ImportError:
     _updater_mod = None
 
-RAW_APP_VERSION = "2.2.2"
+RAW_APP_VERSION = "2.2.3"
 APP_VERSION = f"v{RAW_APP_VERSION}"
 check_for_updates = getattr(_updater_mod, "check_for_updates", None)
 download_and_apply_update = getattr(_updater_mod, "download_and_apply_update", None)
@@ -2181,20 +2180,20 @@ class ScatteredRevisionApp:
         "ingest": "改点入库与通读定稿",
         "wc": "英文字数统计",
         "fel": "分part稿整理/合并",
-        "quote_check": "文稿引文排查",
+        "quote_check": "讲道稿排查神话",
         "typeset": "排版组登记改点（改前/改后对比 · 五号字与九类栏目分类 · 双方案登记表 · 黄底对比稿 · 闭环自检）",
         "book_update": "书籍改点更新（旧版表格/旧版Word库兼容 · 1拆N防错位完整句提取 · 锁定段落原句替换 · 回搜最新总库复查表）",
         "hymn_rev": "诗歌改点（歌名检索 · 汇总稿定稿寻址 · 最新中英标蓝 · 一键零散改点）",
         "hymn_ingest": "诗歌改底稿（汇总表/Google表格批量拉取 · 忽略隐藏列 · 双列回写 · 改前不一致预警）",
-        "movie_suite": "剧本排查与改编稿（剧本排查引文 · 经典引文库匹配 · 改编稿行级差异 · 音频稿改点对比）",
-        "quality_suite": "术语一致性与防卡顿（高频/红蓝词/俗语/经典引文库一致性 · 复杂文字防卡顿瘦身）",
+        "movie_suite": "电影排查与改编稿（6A 电影剧本排查神话 · 6B 电影剧本圣经匹配 · 9A 排查改编稿神话 · 9B 音频稿改点对比）",
+        "quality_suite": "术语一致性与防卡顿（高频/红蓝词/俗语/圣经库一致性 · 复杂文字防卡顿瘦身）",
         "settings": "系统设置",
     }
 
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title(
-            f"多语种整理工作台 {APP_VERSION}  (零散改点 · 同步标色 · 全篇对比 · 改点查重 · 改点入库 · 字数统计 · 分part合并 · 文稿引文排查 · 排版组登记改点 · 书籍改点更新)"
+            f"多语种整理工作台 {APP_VERSION}  (零散改点 · 同步标色 · 全篇对比 · 改点查重 · 改点入库 · 字数统计 · 分part合并 · 讲道稿排查神话 · 排版组登记改点 · 书籍改点更新)"
         )
 
         self.log_queue: queue.Queue = queue.Queue()
@@ -2469,7 +2468,7 @@ class ScatteredRevisionApp:
         self.fel_stage_var = tk.StringVar(value="状态：就绪（拖入分篇文件夹或含多 Part 表格的 .docx 稿件后点击执行）")
         self.fel_pct_timer_var = tk.StringVar(value="0%")
 
-        # Tab 7: Document Blue-Quote Checker (文稿引文排查) — all task inputs start empty on fresh launch
+        # Tab 7: Sermon God's-Words Checker (讲道稿排查神话) — all task inputs start empty on fresh launch
         self.sm_direct_files: list[str] = []
         self.sm_search_dir_var = tk.StringVar(value="")
         self.sm_lib_dir_var = tk.StringVar(value="")
@@ -2477,9 +2476,9 @@ class ScatteredRevisionApp:
         self.sm_output_mode_var = tk.StringVar(value="merged")
         self.sm_enable_ai_var = tk.BooleanVar(value=True)
         self.sm_date_var = tk.StringVar(value=datetime.now().strftime("%Y%m%d"))
-        self.sm_summary_var = tk.StringVar(value="当前共输入 0 个文稿篇名  ｜  直接选入 0 份文稿文档")
+        self.sm_summary_var = tk.StringVar(value="当前共输入 0 个讲道稿篇名  ｜  直接选入 0 份讲道稿文档")
         self.sm_progress_var = tk.DoubleVar(value=0.0)
-        self.sm_stage_var = tk.StringVar(value="状态：就绪（输入文稿篇目并指定文件夹，或直接拖入文稿与中英总库后开始排查）")
+        self.sm_stage_var = tk.StringVar(value="状态：就绪（输入讲道稿篇目并指定文件夹，或直接拖入讲道稿与中英神话总库后开始排查）")
         self.sm_pct_timer_var = tk.StringVar(value="0%")
         self.btn_sm_run = None
         self.btn_sm_refresh_lib = None
@@ -3149,14 +3148,14 @@ class ScatteredRevisionApp:
         self._create_sidebar_group_header("字数与分篇定稿", group_key="final", first=False)
         self.nav_btn_wc = self._create_sidebar_tab(key="wc", title="英文字数统计", group_key="final")
         self.nav_btn_fel = self._create_sidebar_tab(key="fel", title="分part稿合并/拆分", group_key="final")
-        self.nav_btn_quote_check = self._create_sidebar_tab(key="quote_check", title="文稿引文排查", group_key="final")
+        self.nav_btn_quote_check = self._create_sidebar_tab(key="quote_check", title="讲道稿排查神话", group_key="final")
         self.nav_btn_typeset = self._create_sidebar_tab(key="typeset", title="排版组登记改点", group_key="final")
         self.nav_btn_book_update = self._create_sidebar_tab(key="book_update", title="书籍改点更新", group_key="final")
 
         self._create_sidebar_group_header("影视诗歌与质检", group_key="media", first=False)
         self.nav_btn_hymn_rev = self._create_sidebar_tab(key="hymn_rev", title="诗歌改点", group_key="media")
         self.nav_btn_hymn_ingest = self._create_sidebar_tab(key="hymn_ingest", title="诗歌改底稿", group_key="media")
-        self.nav_btn_movie_suite = self._create_sidebar_tab(key="movie_suite", title="剧本排查与改编稿", group_key="media")
+        self.nav_btn_movie_suite = self._create_sidebar_tab(key="movie_suite", title="电影排查与改编稿", group_key="media")
         self.nav_btn_quality_suite = self._create_sidebar_tab(key="quality_suite", title="术语一致性与防卡顿", group_key="media")
 
         self._create_sidebar_group_header("全局配置", group_key="config", first=False)
@@ -3565,7 +3564,7 @@ class ScatteredRevisionApp:
             self._sm_update_summary()
             self.sm_progress_var.set(0.0)
             self.sm_pct_timer_var.set("0%")
-            self.sm_stage_var.set("状态：就绪（上次任务记录已自动清空，请设定文稿与中英总库后开始排查）")
+            self.sm_stage_var.set("状态：就绪（上次任务记录已自动清空，请设定讲道稿与中英神话总库后开始排查）")
             if getattr(self, "sm_log_text", None) is not None:
                 self._clear_log_widget(self.sm_log_text)
         elif tab_key == "typeset":
@@ -3979,7 +3978,7 @@ class ScatteredRevisionApp:
         ttk.Label(opt_row_name, text="命名模式：").pack(side=tk.LEFT)
         ttk.Radiobutton(
             opt_row_name,
-            text=f"零散标准命名 ({ctok('default_scattered_name')} [in 关键词])",
+            text=f"零散标准命名 ({"God's words"} [in 关键词])",
             value="scattered",
             variable=self.sc1_naming_mode_var,
             command=self._save_settings,
@@ -4815,7 +4814,7 @@ class ScatteredRevisionApp:
             banner,
             text=(
                 "• 统计口径：仅统计表格【第 2 列（英文列）】修订后正文的英文单词数（标点不计，已删除修订自动排除；UP = 黄色高亮，RV = 青色高亮）。\n"
-                f"• 0 词省略与命名：RV=0 或 UP=0 时自动省略 0 词项；支持保留原名、取首行加粗英文标题、或零散标准命名 {ctok('default_scattered_name')} [in 关键词]。"
+                f"• 0 词省略与命名：RV=0 或 UP=0 时自动省略 0 词项；支持保留原名、取首行加粗英文标题、或零散标准命名 {"God's words"} [in 关键词]。"
             ),
             foreground="#334155",
         ).pack(fill=tk.X)
@@ -4893,7 +4892,7 @@ class ScatteredRevisionApp:
         ).pack(side=tk.LEFT, padx=(0, 12))
         ttk.Radiobutton(
             row_naming,
-            text=f"零散改点：{ctok('default_scattered_name')} [in 关键词]",
+            text=f"零散改点：{"God's words"} [in 关键词]",
             value="scattered",
             variable=self.wc_naming_mode_var,
             command=self._wc_refresh_previews,
@@ -5580,7 +5579,7 @@ class ScatteredRevisionApp:
         self.settings_key_editor.bind("<KeyRelease>", self._on_settings_key_editor_modified)
         self.settings_key_editor.bind("<<Paste>>", lambda _e: self.root.after(20, self._on_settings_key_editor_modified))
 
-    # ---------------- Tab 7: 文稿引文排查 ----------------
+    # ---------------- Tab 7: 讲道稿排查神话 ----------------
 
     def _build_tab7_quote_checker(self, parent: ttk.Frame):
         _pw, upper, lower = _make_vertical_paned(
@@ -5590,14 +5589,14 @@ class ScatteredRevisionApp:
         # 1. Document Titles & Direct Files Input Frame
         src_frame = ttk.LabelFrame(
             upper,
-            text=" 1. 待排查文稿来源（输入篇目名单去指定文件夹自动搜索，或直接拖入/选择中英文稿 .docx 与文件夹） ",
+            text=" 1. 待排查讲道稿来源（输入篇目名单去指定文件夹自动搜索，或直接拖入/选择中英讲道稿 .docx 与文件夹） ",
             padding=8,
         )
         src_frame.pack(side=tk.TOP, fill=tk.BOTH, expand=True, pady=(0, 6))
 
         drop_zone = self._make_interactive_drop_zone(
             src_frame,
-            "直接拖入中英文稿 .docx、文稿文件夹或中英总库文件夹即可载入（点击也可选择文稿文件）",
+            "直接拖入中英讲道稿 .docx、讲道稿文件夹或中英神话总库文件夹即可载入（点击也可选择讲道稿文件）",
             self._sm_add_files,
         )
         drop_zone.pack(fill=tk.X, pady=(0, 6))
@@ -5612,13 +5611,13 @@ class ScatteredRevisionApp:
         ).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(
             btn_bar,
-            text="直接选择文稿 (.docx)...",
+            text="直接选择讲道稿 (.docx)...",
             style="Action.TButton",
             command=self._sm_add_files,
         ).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(
             btn_bar,
-            text="选择文稿文件夹...",
+            text="选择讲道稿文件夹...",
             style="Action.TButton",
             command=self._sm_add_folder,
         ).pack(side=tk.LEFT, padx=(0, 6))
@@ -5655,13 +5654,13 @@ class ScatteredRevisionApp:
         # 2. Directories & Output Mode Frame
         cfg_frame = ttk.LabelFrame(
             upper,
-            text=" 2. 文稿搜索目录、中英总库与输出方式（提取全部蓝色字并单独导出中文蓝字稿，总库使用部分标记深青淡色80%底纹） ",
+            text=" 2. 讲道稿搜索目录、中英神话总库与输出方式（提取全部蓝色字并单独导出中文蓝字稿，神话使用部分标记深青淡色80%底纹） ",
             padding=8,
         )
         cfg_frame.pack(side=tk.TOP, fill=tk.X, pady=(0, 6))
         cfg_frame.columnconfigure(1, weight=1)
 
-        self.lbl_sm_search_dir = ttk.Label(cfg_frame, text="文稿所在文件夹：")
+        self.lbl_sm_search_dir = ttk.Label(cfg_frame, text="讲道稿所在文件夹：")
         self.lbl_sm_search_dir.grid(row=0, column=0, sticky=tk.W, pady=2)
         self.ent_sm_search_dir = ttk.Entry(cfg_frame, textvariable=self.sm_search_dir_var)
         self.ent_sm_search_dir.grid(row=0, column=1, columnspan=2, sticky=tk.EW, pady=2, padx=(4, 6))
@@ -5693,7 +5692,7 @@ class ScatteredRevisionApp:
         ).pack(side=tk.LEFT, padx=(4, 10))
         ttk.Radiobutton(
             opt_row,
-            text="按文稿分别单独输出",
+            text="按讲道稿分别单独输出",
             value="per_doc",
             variable=self.sm_output_mode_var,
         ).pack(side=tk.LEFT, padx=(0, 10))
@@ -5717,7 +5716,7 @@ class ScatteredRevisionApp:
         run_frame.pack(side=tk.TOP, fill=tk.X, pady=(2, 2))
         self.btn_sm_run = _make_primary_btn(
             run_frame,
-            text="▶ 开始排查文稿引文并导出",
+            text="▶ 开始排查讲道稿神话并导出",
             padx=18,
             pady=6,
             command=self._on_run_quote_checker,
@@ -5749,7 +5748,7 @@ class ScatteredRevisionApp:
         ).pack(fill=tk.X, pady=(3, 0))
 
         # 4. Log Pane
-        log_frame = ttk.LabelFrame(lower, text=" 3. 文稿引文排查与去重合并实时日志 ", padding=6)
+        log_frame = ttk.LabelFrame(lower, text=" 3. 讲道稿排查神话与去重合并实时日志 ", padding=6)
         log_frame.pack(fill=tk.BOTH, expand=True, pady=(2, 0))
         log_top = ttk.Frame(log_frame)
         log_top.pack(fill=tk.X, pady=(0, 4))
@@ -5761,7 +5760,7 @@ class ScatteredRevisionApp:
         ).pack(side=tk.RIGHT)
         ttk.Label(
             log_top,
-            text="文稿检索定位、蓝色文字提取导出、中英总库段落匹配、深青淡色80%底纹标色与跨篇重复报告详情：",
+            text="讲道稿检索定位、蓝色文字提取导出、中英神话总库段落匹配、深青淡色80%底纹标色与跨篇重复报告详情：",
             foreground="#475569",
         ).pack(side=tk.LEFT)
         log_body = ttk.Frame(log_frame)
@@ -6454,7 +6453,7 @@ class ScatteredRevisionApp:
             )
 
         def _looks_like_library_dir(dir_p: Path) -> bool:
-            return any(tok in dir_p.name for tok in ctok("lib_dir_keywords"))
+            return any(tok in dir_p.name for tok in ['神话', '总库', '七卷', '1-1-1', '中英底稿', '神话库', '定稿', '定稿库', '系列'])
 
         if len(dirs) == 1:
             d = dirs[0]
@@ -9318,7 +9317,7 @@ class ScatteredRevisionApp:
             mode_summary = f"{hl_label} | 本地位置估算模式（免 API Key | 黄标连片 ≤{yellow_gap_words}词）"
         if exclude_blue:
             mode_summary += " | 排除英文蓝字算词"
-        def_sc_name = ctok("default_scattered_name")
+        def_sc_name = "God's words"
         name_desc = (
             f"{def_sc_name} in {sc_kw}"
             if (naming_mode == "scattered" and sc_kw)
@@ -9472,7 +9471,7 @@ class ScatteredRevisionApp:
 
     _on_run_all = _on_run_oneclick
 
-    # ---- Tab 7 (文稿引文排查) Methods & Runner ----
+    # ---- Tab 7 (讲道稿排查神话) Methods & Runner ----
 
     def _sm_get_titles_list(self) -> list[str]:
         if getattr(self, "sm_titles_text", None) is None:
@@ -9485,7 +9484,7 @@ class ScatteredRevisionApp:
     def _sm_update_summary(self):
         titles = self._sm_get_titles_list()
         f_cnt = len(self.sm_direct_files)
-        self.sm_summary_var.set(f"当前共输入 {len(titles)} 个文稿篇名  ｜  直接选入 {f_cnt} 份文稿文档")
+        self.sm_summary_var.set(f"当前共输入 {len(titles)} 个讲道稿篇名  ｜  直接选入 {f_cnt} 份讲道稿文档")
 
     def _sm_append_titles(self, new_titles: list[str], source_label: str = ""):
         self._consume_tab_autoclear("quote_check")
@@ -9503,11 +9502,11 @@ class ScatteredRevisionApp:
             self.sm_titles_text.insert("1.0", "\n".join(merged) + "\n")
         self._sm_update_summary()
         if source_label:
-            self._append_log(f"📥 已从《{source_label}》导入 {added} 个文稿篇名（当前共 {len(merged)} 个）。", target_tab="quote_check")
+            self._append_log(f"📥 已从《{source_label}》导入 {added} 个讲道稿篇名（当前共 {len(merged)} 个）。", target_tab="quote_check")
 
     def _sm_import_titles_file(self):
         p = filedialog.askopenfilename(
-            title="选择包含文稿篇目名单的 .docx 或 .txt 文档",
+            title="选择包含讲道稿篇目名单的 .docx 或 .txt 文档",
             filetypes=[("标题清单文档", "*.docx *.txt"), ("Word 文档", "*.docx"), ("文本文档", "*.txt")],
         )
         if not p:
@@ -9516,13 +9515,13 @@ class ScatteredRevisionApp:
             titles = parse_doc_titles_file(p) if callable(parse_doc_titles_file) else _fallback_parse_titles_file(p)
             self._sm_append_titles(titles, source_label=Path(p).name)
             if not self.sm_output_dir_var.get().strip():
-                self.sm_output_dir_var.set(str(Path(p).resolve().parent / "文稿引文排查输出"))
+                self.sm_output_dir_var.set(str(Path(p).resolve().parent / "讲道稿排查神话输出"))
         except Exception as ex:
             messagebox.showerror("导入失败", _format_exception_concise(ex))
 
     def _sm_add_files(self):
         ps = filedialog.askopenfilenames(
-            title="选择待排查的中英文稿 Word 文档（可多选）",
+            title="选择待排查的中英讲道稿 Word 文档（可多选）",
             filetypes=[("Word 文档", "*.docx")],
         )
         if not ps:
@@ -9539,36 +9538,36 @@ class ScatteredRevisionApp:
                 added += 1
         self._sm_update_summary()
         if not self.sm_output_dir_var.get().strip():
-            self.sm_output_dir_var.set(str(Path(ps[0]).resolve().parent / "文稿引文排查输出"))
-        self._append_log(f"📥 已直接添加 {added} 份文稿文档（当前共 {len(self.sm_direct_files)} 份）。", target_tab="quote_check")
+            self.sm_output_dir_var.set(str(Path(ps[0]).resolve().parent / "讲道稿排查神话输出"))
+        self._append_log(f"📥 已直接添加 {added} 份讲道稿文档（当前共 {len(self.sm_direct_files)} 份）。", target_tab="quote_check")
 
     def _sm_add_folder(self):
-        d = filedialog.askdirectory(title="选择包含待排查文稿的文件夹")
+        d = filedialog.askdirectory(title="选择包含待排查讲道稿的文件夹")
         if not d:
             return
         self._consume_tab_autoclear("quote_check")
         dp = Path(d).resolve()
         self.sm_search_dir_var.set(str(dp))
         if not self.sm_output_dir_var.get().strip():
-            self.sm_output_dir_var.set(str(dp.parent / f"{dp.name}_引文排查输出"))
-        self._append_log(f"📥 已设定【文稿所在文件夹】：{dp}", target_tab="quote_check")
-        self.sm_stage_var.set(f"📥 已设定文稿文件夹：{dp.name}")
+            self.sm_output_dir_var.set(str(dp.parent / f"{dp.name}_排查神话输出"))
+        self._append_log(f"📥 已设定【讲道稿所在文件夹】：{dp}", target_tab="quote_check")
+        self.sm_stage_var.set(f"📥 已设定讲道稿文件夹：{dp.name}")
 
     def _sm_clear_all(self):
         self.sm_direct_files.clear()
         if getattr(self, "sm_titles_text", None) is not None:
             self.sm_titles_text.delete("1.0", tk.END)
         self._sm_update_summary()
-        self.sm_stage_var.set("状态：已清空文稿篇目名单与直接选入列表")
+        self.sm_stage_var.set("状态：已清空讲道稿篇目名单与直接选入列表")
 
     def _sm_browse_search_dir(self):
-        d = filedialog.askdirectory(title="选择待搜索的文稿所在文件夹")
+        d = filedialog.askdirectory(title="选择待搜索的讲道稿所在文件夹")
         if d:
             self._consume_tab_autoclear("quote_check")
             dp = Path(d).resolve()
             self.sm_search_dir_var.set(str(dp))
             if not self.sm_output_dir_var.get().strip():
-                self.sm_output_dir_var.set(str(dp.parent / "文稿引文排查输出"))
+                self.sm_output_dir_var.set(str(dp.parent / "讲道稿排查神话输出"))
 
     def _sm_browse_lib_dir(self):
         d = filedialog.askdirectory(title="选择中英两列总库目录")
@@ -9600,7 +9599,7 @@ class ScatteredRevisionApp:
         self._sm_warm_lib_async(self.sm_lib_dir_var.get().strip(), force_rebuild=True)
 
     def _sm_browse_output_dir(self):
-        d = filedialog.askdirectory(title="选择文稿引文排查输出保存目录")
+        d = filedialog.askdirectory(title="选择讲道稿排查神话输出保存目录")
         if d:
             self._consume_tab_autoclear("quote_check")
             self.sm_output_dir_var.set(str(Path(d).resolve()))
@@ -9633,7 +9632,7 @@ class ScatteredRevisionApp:
         if target.is_dir():
             self._consume_tab_autoclear("quote_check")
             self.sm_search_dir_var.set(str(target))
-            self._append_log(f"📥 已设定【文稿所在文件夹】：{target}", target_tab="quote_check")
+            self._append_log(f"📥 已设定【讲道稿所在文件夹】：{target}", target_tab="quote_check")
 
     def _on_drop_sm_lib_dir(self, paths: list[Path]):
         p = paths[0].resolve()
@@ -9677,10 +9676,10 @@ class ScatteredRevisionApp:
                     added += 1
             self._sm_update_summary()
             if not self.sm_output_dir_var.get().strip():
-                self.sm_output_dir_var.set(str(docx_files[0].parent / "文稿引文排查输出"))
-            self._append_log(f"📥 已拖入 {added} 份文稿文档（当前共 {len(self.sm_direct_files)} 份）。", target_tab="quote_check")
+                self.sm_output_dir_var.set(str(docx_files[0].parent / "讲道稿排查神话输出"))
+            self._append_log(f"📥 已拖入 {added} 份讲道稿文档（当前共 {len(self.sm_direct_files)} 份）。", target_tab="quote_check")
 
-        lib_kw = tuple(ctok("lib_dir_keywords"))
+        lib_kw = tuple(['神话', '总库', '七卷', '1-1-1', '中英底稿', '神话库', '定稿', '定稿库', '系列'])
         for d in dirs:
             if any(k in d.name for k in lib_kw):
                 self.sm_lib_dir_var.set(str(d))
@@ -9689,8 +9688,8 @@ class ScatteredRevisionApp:
             elif not self.sm_search_dir_var.get().strip():
                 self.sm_search_dir_var.set(str(d))
                 if not self.sm_output_dir_var.get().strip():
-                    self.sm_output_dir_var.set(str(d.parent / f"{d.name}_引文排查输出"))
-                self._append_log(f"📥 已设定【文稿所在文件夹】：{d}", target_tab="quote_check")
+                    self.sm_output_dir_var.set(str(d.parent / f"{d.name}_排查神话输出"))
+                self._append_log(f"📥 已设定【讲道稿所在文件夹】：{d}", target_tab="quote_check")
             elif not self.sm_lib_dir_var.get().strip():
                 self.sm_lib_dir_var.set(str(d))
                 self._append_log(f"📥 已设定【中英总库目录】：{d}", target_tab="quote_check")
@@ -9712,22 +9711,22 @@ class ScatteredRevisionApp:
         dt_str = self.sm_date_var.get().strip()
 
         if not titles and not direct_files and not search_dir:
-            messagebox.showwarning("提示", "请先粘贴【文稿篇目名单】并选择【文稿所在文件夹】，或直接拖入/选择文稿文档。")
+            messagebox.showwarning("提示", "请先粘贴【讲道稿篇目名单】并选择【讲道稿所在文件夹】，或直接拖入/选择讲道稿文档。")
             return
         if titles and not search_dir and not direct_files:
-            messagebox.showwarning("提示", "已输入文稿篇目名单，请选择【文稿所在文件夹】以便自动搜索文档。")
+            messagebox.showwarning("提示", "已输入讲道稿篇目名单，请选择【讲道稿所在文件夹】以便自动搜索文档。")
             return
         if not lib_dir or not Path(lib_dir).exists():
             messagebox.showwarning("提示", "请选择真实存在的【中英总库目录】（两列中英 Word 总库）。")
             return
         if not out_dir:
             base_ref = Path(search_dir) if search_dir else (Path(direct_files[0]).parent if direct_files else Path(lib_dir).parent)
-            out_dir = str(base_ref / "文稿引文排查输出")
+            out_dir = str(base_ref / "讲道稿排查神话输出")
             self.sm_output_dir_var.set(out_dir)
 
         mode_label_map = {
             "merged": "汇总为一个总文档",
-            "per_doc": "按文稿分别单独输出",
+            "per_doc": "按讲道稿分别单独输出",
             "both": "同时输出汇总与单篇文档",
         }
         want_ai = bool(self.sm_enable_ai_var.get())
@@ -9743,10 +9742,10 @@ class ScatteredRevisionApp:
             else ("未填 API Key，自动高精度本地对齐" if want_ai else "本地对齐模式")
         )
 
-        self._set_running(True, final_stage="正在启动文稿引文排查...", tab_key="quote_check")
+        self._set_running(True, final_stage="正在启动讲道稿排查神话...", tab_key="quote_check")
         self._log("=" * 64, target_tab="quote_check")
         self._log(
-            f"⚡ 启动【文稿引文排查】 ｜ 篇目名单：{len(titles)} 个 ｜ 直接选入：{len(direct_files)} 份 ｜ 模式：{mode_label_map.get(out_mode, out_mode)} ｜ {ai_tag}",
+            f"⚡ 启动【讲道稿排查神话】 ｜ 篇目名单：{len(titles)} 个 ｜ 直接选入：{len(direct_files)} 份 ｜ 模式：{mode_label_map.get(out_mode, out_mode)} ｜ {ai_tag}",
             target_tab="quote_check",
         )
 
@@ -9782,15 +9781,15 @@ class ScatteredRevisionApp:
 
                 files_str = "\n".join(saved[:14]) + (f"\n...（其余 {len(saved) - 14} 份见输出目录）" if len(saved) > 14 else "")
                 summary = (
-                    f"排查完成！共排查 {s_cnt} 篇文稿，导出中文蓝字稿并去重摘取总库唯一段落 {u_cnt} 段"
+                    f"排查完成！共排查 {s_cnt} 篇讲道稿，导出中文蓝字稿并去重摘取神话唯一段落 {u_cnt} 段"
                     f"（不同篇目跨篇重复 {d_cnt} 段"
                     + (f"，AI 校准边界 {ai_adj} 段）" if effective_enable_ai else "）")
                 )
                 extra = []
                 if cls_q:
-                    extra.append(f"📖 已自动过滤外部经典引文：{cls_q} 处（详见报告）")
+                    extra.append(f"📖 已自动过滤圣经经文引文：{cls_q} 处（详见报告）")
                 if unm_t:
-                    extra.append(f"⚠️ 未找到篇目的文稿：{len(unm_t)} 篇（已列入报告）")
+                    extra.append(f"⚠️ 未找到篇目的讲道稿：{len(unm_t)} 篇（已列入报告）")
                 if unm_q:
                     extra.append(f"⚠️ 未在总库匹配到的片段：{unm_q} 处（已列入报告供核对）")
                 extra_txt = ("\n\n" + "\n".join(extra)) if extra else ""
@@ -9801,7 +9800,7 @@ class ScatteredRevisionApp:
                     (
                         "popup_info",
                         (
-                            "文稿引文排查完成",
+                            "讲道稿排查神话完成",
                             f"{summary}\n\n已生成文件：\n{files_str}{extra_txt}",
                         ),
                     )
@@ -10376,8 +10375,8 @@ def _run_frozen_self_test() -> int:
     from ai_client import format_friendly_api_error as _ai_friendly_err
     from ai_client import local_align_col3_spans
 
-    if RAW_APP_VERSION != "2.2.2":
-        raise RuntimeError(f"RAW_APP_VERSION expected '2.2.2', got {RAW_APP_VERSION!r}")
+    if RAW_APP_VERSION != "2.2.3":
+        raise RuntimeError(f"RAW_APP_VERSION expected '2.2.3', got {RAW_APP_VERSION!r}")
 
     is_frozen = bool(getattr(sys, "frozen", False))
     if is_frozen and hasattr(sys, "_MEIPASS"):
@@ -10456,7 +10455,7 @@ def _run_frozen_self_test() -> int:
         raise RuntimeError(f"local_align_col3_spans self-test failed: {local_res!r}")
 
     # Verify word_counter filename parser & formatter (RV first, UP second, cleaning `( words)` & `_完整版`)
-    _sc_curly = ctok("default_scattered_name_curly")
+    _sc_curly = 'God’s Words'
     p1 = parse_doc_filename(f"GR_{_sc_curly}_(UP 10 words, RV 20 words)_20261114", known_codes={"GR"})
     if p1["orig_name"] != _sc_curly or p1["existing_lang"] != "GR" or not p1["had_word_count"]:
         raise RuntimeError(f"Filename parser self-test failed: {p1}")
@@ -10508,7 +10507,7 @@ def _run_frozen_self_test() -> int:
         _test_body = ET.SubElement(_test_doc, f"{docx_xml_utils.W}body")
         _test_tbl = ET.SubElement(_test_body, f"{docx_xml_utils.W}tbl")
         _test_tr = ET.SubElement(_test_tbl, f"{docx_xml_utils.W}tr")
-        for _sample_txt in ctok("st_lang_samples"):
+        for _sample_txt in ['神的话语', "God's words", 'Słowa Boga']:
             _c = ET.SubElement(_test_tr, f"{docx_xml_utils.W}tc")
             _p = ET.SubElement(_c, f"{docx_xml_utils.W}p")
             _p.append(docx_xml_utils.make_run(_sample_txt))
@@ -10553,7 +10552,7 @@ def _run_frozen_self_test() -> int:
             raise RuntimeError("pipeline.resolve_sc1_input_docx_list missing in self-test")
 
         upd_ver = str(getattr(_upd_test, "APP_VERSION", "")).lstrip("vV")
-        expected_vers = ("2.2.2",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0", "2.0.1", "2.0.2", "2.0.3", "2.0.4", "2.0.5", "2.0.6", "2.0.7", "2.0.8", "2.0.9", "2.1.0", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.1.9", "2.2.0", "2.2.1", "2.2.2")
+        expected_vers = ("2.2.3",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0", "2.0.1", "2.0.2", "2.0.3", "2.0.4", "2.0.5", "2.0.6", "2.0.7", "2.0.8", "2.0.9", "2.1.0", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.1.9", "2.2.0", "2.2.1", "2.2.2", "2.2.3")
         if upd_ver not in expected_vers:
             raise RuntimeError(f"updater.APP_VERSION mismatch: {getattr(_upd_test, 'APP_VERSION', None)!r}")
         if is_frozen or (base_d / "typeset_registrar.py").is_file():
@@ -10563,7 +10562,7 @@ def _run_frozen_self_test() -> int:
                 getattr(_ts_test, "write_typeset_registration_docx", None)
             ):
                 raise RuntimeError("typeset_registrar pipeline or docx writer missing in self-test")
-            if _ts_test.classify_section_heading_text("Kapcsolódó énekek") != ctok("sec_related_hymns"):
+            if _ts_test.classify_section_heading_text("Kapcsolódó énekek") != '相关诗歌':
                 raise RuntimeError("typeset_registrar Hungarian section heading classification self-test failed")
             _, _, _ts_cands = _ts_test.compute_paragraph_units_and_candidates(
                 "Quote old. (Vol. 14:6)",
@@ -10713,10 +10712,10 @@ def _run_frozen_self_test() -> int:
     fel_fn = build_fellowship_output_name("中英缅", "《专题文稿选编（二）》-讨论纪要 2026年11月2日", "20261115", part_num=1)
     if fel_fn != "中英缅_《专题文稿选编（二）》-讨论纪要 2026年11月2日-01-三语稿-20261115.docx":
         raise RuntimeError(f"Fellowship filename self-test failed: {fel_fn}")
-    cit_s = find_post_quote_citation_spans(ctok("st_cit_bg_sample"))
+    cit_s = find_post_quote_citation_spans('„Защото който не е против нас“ (Лука 9:50).')
     if cit_s != [(31, 42)]:
         raise RuntimeError(f"Fellowship citation self-test failed: {cit_s}")
-    if find_post_quote_citation_spans(ctok("st_citation_sample")) != []:
+    if find_post_quote_citation_spans('到现在《话在肉身显现》已经有七卷书了') != []:
         raise RuntimeError("Fellowship narrative exclusion self-test failed")
 
     # Verify New Workflows & Quality Suite (Modules 6-9 + Consistency & Anti-Lag)
@@ -10771,7 +10770,7 @@ def _run_frozen_self_test() -> int:
         ):
             if not callable(getattr(_msp_test, _m_fn, None)):
                 raise RuntimeError(f"movie_script_processor.{_m_fn} missing in self-test")
-        if _msp_test.t2s(ctok("st_t2s_src")) != ctok("st_t2s_exp"):
+        if _msp_test.t2s('末後的基督 在於 死屍 傢夥 乾淨 乾坤 著名 因著') != '末后的基督 在于 死尸 家伙 干净 乾坤 著名 因着':
             raise RuntimeError("t2s comprehensive Traditional-to-Simplified self-test failed")
         for _g_url in (
             "https://docs.google.com/spreadsheets/d/1erZDjm4UkGGP05CrbVUmR0UEUqQXTtyK0TNEBFhNFCI/edit?gid=1004",
@@ -10781,7 +10780,7 @@ def _run_frozen_self_test() -> int:
         ):
             if not _msp_test.is_google_doc_or_sheet_url(_g_url):
                 raise RuntimeError(f"is_google_doc_or_sheet_url failed on {_g_url}")
-        _st_hdr_tail = ctok("st_msp_hdr_row")
+        _st_hdr_tail = ['Chinese', 'English (标you 列)', '20261009更新英文神话', '20261009保加语神话', '', 'Adaptation', '神話聖經篩選列']
         _m_hdr_rows = [[
             {"value": "Line"}, {"value": "In Time"}, {"value": "Out Time"}, {"value": "Character"},
             {"value": _st_hdr_tail[0]}, {"value": _st_hdr_tail[1]}, {"value": _st_hdr_tail[2]},
@@ -10790,7 +10789,7 @@ def _run_frozen_self_test() -> int:
         ], [
             {"value": "1"}, {"value": "00:00:01:00"}, {"value": "00:00:02:00"}, {"value": "A"},
             {"value": "兩千年前"}, {"value": "Two thousand"}, {"value": ""}, {"value": ""}, {"value": ""},
-            {"value": "Преди"}, {"value": ""}, {"value": ""}, {"value": "Преди 2000"}, {"value": ctok("st_msp_data_filter")},
+            {"value": "Преди"}, {"value": ""}, {"value": ""}, {"value": "Преди 2000"}, {"value": "God's word"},
         ]]
         _, _m_cmap = _msp_test.detect_script_columns(_m_hdr_rows, col_overrides={"cn": "E", "en": "F", "target": "J"})
         if _m_cmap.get("cn") != 4 or _m_cmap.get("en") != 5 or _m_cmap.get("target") != 9 or _m_cmap.get("filter") != 13:
@@ -10805,15 +10804,15 @@ def _run_frozen_self_test() -> int:
             if _d_str != "无变动":
                 raise RuntimeError(f"pronoun diff filter self-test failed on {_old_en!r} vs {_new_en!r}: {_d_str}")
         _st_en, _st_tg = _msp_test._strip_spoken_introducers_for_line(
-            ctok("st_msp_intro_cn"),
-            ctok("st_msp_intro_en"),
-            ctok("st_msp_intro_tgt"),
-            ctok("st_msp_intro_tg_scr"),
-            ctok("st_msp_intro_tg_lib"),
+            '全能神的話說：「耶穌來在人中間',
+            'Almighty God says, "Though Jesus came among man',
+            'Though Jesus came among man',
+            'Всемогъщият Бог казва: „Въпреки че Исус дойде',
+            'Въпреки че Исус дойде',
         )
-        if _msp_test._format_word_diff_summary(_st_en, ctok("st_msp_intro_tgt"), is_english=True)[0] != "无变动":
+        if _msp_test._format_word_diff_summary(_st_en, 'Though Jesus came among man', is_english=True)[0] != "无变动":
             raise RuntimeError(f"Spoken introducer filter self-test failed: {_st_en!r}")
-        if _msp_test._format_word_diff_summary(_st_tg, ctok("st_msp_intro_tg_lib"), is_english=False)[0] != "无变动":
+        if _msp_test._format_word_diff_summary(_st_tg, 'Въпреки че Исус дойде', is_english=False)[0] != "无变动":
             raise RuntimeError(f"Target spoken introducer filter self-test failed: {_st_tg!r}")
         _local_movie_recs = [
             {

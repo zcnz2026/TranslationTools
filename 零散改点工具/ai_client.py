@@ -1034,6 +1034,9 @@ def create_verified_ssl_context() -> ssl.SSLContext:
             candidate_files.append(str(exe_p.parent.parent / "Resources" / "resources" / "cacert.pem"))
             candidate_files.append(str(exe_p.parent.parent / "Frameworks" / "resources" / "cacert.pem"))
         candidate_files.append(
+            str(Path(__file__).resolve().parent / "resources" / "cacert.pem")
+        )
+        candidate_files.append(
             str(Path(__file__).resolve().parents[1] / ".agents" / "skills" / "scattered-revision" / "resources" / "cacert.pem")
         )
 
