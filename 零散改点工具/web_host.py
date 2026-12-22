@@ -1,22 +1,38 @@
 # -*- coding: utf-8 -*-
 """
 Pure-stdlib Native Desktop WebView2 (Windows) Host for Multi-Language Document Workbench.
-  - Zero third-party Python dependencies (100% ctypes COM on Windows, Python 3.10–3.15+ compatible).
-  - Zero open TCP/HTTP ports (loads local bundled `resources/web_ui/index.html` and communicates via
-    in-memory `PostWebMessageAsJson` <-> `window.chrome.webview.postMessage[WithAdditionalObjects]`).
+  - Zero bundled third-party DLLs (loads Windows 10/11 built-in Microsoft-signed
+    `EmbeddedBrowserWebView.dll` directly from the system EdgeWebView runtime directory).
+  - Zero temporary `.html` / `.js` / `.css` files extracted to `%TEMP%` (renders the complete
+    Scheme A UI directly from memory via `ICoreWebView2::NavigateToString`).
+  - Zero open TCP/HTTP ports (communicates via in-memory `PostWebMessageAsJson` <->
+    `window.chrome.webview.postMessage[WithAdditionalObjects]`).
   - Extracts real local file AND folder paths from HTML5 drag-and-drop via `ICoreWebView2File::get_Path`.
   - Strictly enqueues all COM callback events into a lock-free `queue.SimpleQueue` drained by Tkinter's
-    normal event loop (never calling `_tkinter` re-entrantly inside a Win32/COM callback, which prevents
-    `PyEval_RestoreThread` GIL state corruption in `Tcl_DoOneEvent`).
-  - Supports instant lossless toggle (`set_visible(False/True)`) and automatic fallback to classic UI.
+    normal event loop.
 """
 from __future__ import annotations
 
 import ctypes
-from ctypes import POINTER, Structure, byref, c_int, c_long, c_longlong, c_ubyte, c_uint, c_ulong, c_ushort, c_void_p, c_wchar_p
+from ctypes import (
+    POINTER,
+    Structure,
+    byref,
+    c_bool,
+    c_int,
+    c_long,
+    c_longlong,
+    c_ubyte,
+    c_uint,
+    c_ulong,
+    c_ushort,
+    c_void_p,
+    c_wchar_p,
+)
 import json
 import os
 from pathlib import Path
+import platform
 import queue
 import sys
 import tkinter as tk
@@ -26,9 +42,11 @@ import uuid
 from security_utils import get_user_app_data_dir
 
 IS_WIN = sys.platform == "win32"
+WEBVIEW2_CLIENT_GUID = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 
 if IS_WIN:
     from ctypes import wintypes
+    import winreg
 
     HRESULT = c_long
     WINFUNCTYPE = ctypes.WINFUNCTYPE
@@ -111,62 +129,101 @@ if IS_WIN:
         return WINFUNCTYPE(restype, *argtypes)(vtbl_ptr[index])(*args)
 
 
-def _find_webview2_loader_dll() -> Optional[Path]:
-    candidates: List[Path] = []
-    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
-        meipass = Path(getattr(sys, "_MEIPASS"))
-        candidates.append(meipass / "resources" / "WebView2Loader.dll")
-        candidates.append(meipass / "WebView2Loader.dll")
-    here = Path(__file__).resolve().parent
-    candidates.append(here / "resources" / "WebView2Loader.dll")
-    candidates.append(here.parent / ".agents" / "skills" / "scattered-revision" / "resources" / "WebView2Loader.dll")
-    for c in candidates:
-        if c.is_file():
-            return c
-    return None
+def _process_eb_arch() -> str:
+    mach = (platform.machine() or "").strip().lower()
+    if mach in ("arm64", "aarch64"):
+        return "arm64"
+    return "x64" if ctypes.sizeof(c_void_p) == 8 else "x86"
+
+
+def _parse_ver_tuple(ver_name: str) -> Tuple[int, ...]:
+    parts = [int(x) for x in ver_name.split(".") if x.isdigit()]
+    return tuple(parts) if len(parts) >= 2 else ()
+
+
+def find_system_webview2_core_dll() -> Optional[Path]:
+    """
+    Locate Microsoft's system-installed `EmbeddedBrowserWebView.dll` directly in Windows's
+    EdgeWebView runtime folders (zero bundled third-party DLLs unpacked to `%TEMP%`).
+    """
+    if not IS_WIN:
+        return None
+    arch = _process_eb_arch()
+    app_roots: List[Path] = []
+
+    # 1. Check official EdgeUpdate Registry keys (Per-Machine & Per-User)
+    reg_targets = [
+        (winreg.HKEY_LOCAL_MACHINE, rf"SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{WEBVIEW2_CLIENT_GUID}"),
+        (winreg.HKEY_LOCAL_MACHINE, rf"SOFTWARE\Microsoft\EdgeUpdate\Clients\{WEBVIEW2_CLIENT_GUID}"),
+        (winreg.HKEY_CURRENT_USER, rf"Software\Microsoft\EdgeUpdate\Clients\{WEBVIEW2_CLIENT_GUID}"),
+    ]
+    for hive, subkey in reg_targets:
+        try:
+            with winreg.OpenKey(hive, subkey) as k:
+                loc, _ = winreg.QueryValueEx(k, "location")
+                pv, _ = winreg.QueryValueEx(k, "pv")
+                if loc and pv and str(pv) != "0.0.0.0":
+                    cand = Path(str(loc)) / str(pv) / "EBWebView" / arch / "EmbeddedBrowserWebView.dll"
+                    if cand.is_file():
+                        return cand
+                if loc:
+                    p_loc = Path(str(loc))
+                    if p_loc.is_dir() and p_loc not in app_roots:
+                        app_roots.append(p_loc)
+        except OSError:
+            pass
+
+    # 2. Check standard Evergreen WebView2 installation directories
+    for env_key, default_base in (
+        ("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+        ("ProgramFiles", r"C:\Program Files"),
+        ("LOCALAPPDATA", ""),
+    ):
+        base = os.environ.get(env_key, default_base)
+        if base:
+            ap = Path(base) / "Microsoft" / "EdgeWebView" / "Application"
+            if ap.is_dir() and ap not in app_roots:
+                app_roots.append(ap)
+
+    versioned: List[Tuple[Tuple[int, ...], Path]] = []
+    for root_dir in app_roots:
+        try:
+            for child in root_dir.iterdir():
+                if not child.is_dir():
+                    continue
+                vt = _parse_ver_tuple(child.name)
+                if not vt:
+                    continue
+                dll_p = child / "EBWebView" / arch / "EmbeddedBrowserWebView.dll"
+                if dll_p.is_file():
+                    versioned.append((vt, dll_p))
+        except OSError:
+            pass
+
+    if not versioned:
+        return None
+    versioned.sort(key=lambda item: item[0], reverse=True)
+    return versioned[0][1]
 
 
 def is_webview2_runtime_installed() -> bool:
-    """Quick filesystem check so systems without Edge WebView2 fallback cleanly."""
-    if not IS_WIN:
-        return False
-    eb_x86 = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Microsoft" / "EdgeWebView" / "Application"
-    if eb_x86.is_dir() and any(eb_x86.glob("*/msedgewebview2.exe")):
-        return True
-    local_eb = Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "EdgeWebView" / "Application"
-    if local_eb.is_dir() and any(local_eb.glob("*/msedgewebview2.exe")):
-        return True
-    return False
-
-
-def resolve_web_ui_index_html() -> Optional[Path]:
-    candidates: List[Path] = []
-    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
-        meipass = Path(getattr(sys, "_MEIPASS"))
-        candidates.append(meipass / "resources" / "web_ui" / "index.html")
-    here = Path(__file__).resolve().parent
-    candidates.append(here / "resources" / "web_ui" / "index.html")
-    candidates.append(here.parent / ".agents" / "skills" / "scattered-revision" / "resources" / "web_ui" / "index.html")
-    for c in candidates:
-        if c.is_file():
-            return c
-    return None
+    return find_system_webview2_core_dll() is not None
 
 
 class DesktopWebViewHost:
-    """Embeds Edge WebView2 seamlessly over `root` with full resize, native file-drop path extraction & JSON IPC."""
+    """Embeds Edge WebView2 seamlessly over `root` using pure in-memory HTML & system runtime DLL."""
 
     def __init__(
         self,
         root: tk.Tk,
-        index_html: Path,
+        html_content: str,
         on_message: Callable[[Dict[str, Any], List[str]], None],
         on_ready: Optional[Callable[[], None]] = None,
         on_failed: Optional[Callable[[str], None]] = None,
         on_visibility_changed: Optional[Callable[[bool], None]] = None,
     ):
         self.root = root
-        self.index_html = index_html.resolve()
+        self.html_content = html_content
         self.on_message = on_message
         self.on_ready = on_ready
         self.on_failed = on_failed
@@ -194,13 +251,15 @@ class DesktopWebViewHost:
         return bool(self._ctrl_ptr and self._wv_ptr and self._visible and not self._closed)
 
     def start(self) -> bool:
-        if not IS_WIN or not is_webview2_runtime_installed():
+        if not IS_WIN or not self.html_content:
             return False
-        loader = _find_webview2_loader_dll()
-        if loader is None or not self.index_html.is_file():
+        sys_dll_path = find_system_webview2_core_dll()
+        if sys_dll_path is None:
             return False
 
         try:
+            # Ensure Apartment-Threaded COM is initialized on the UI thread
+            ctypes.windll.ole32.CoInitializeEx(None, 2)
             self.root.update_idletasks()
             self._cached_w = max(800, int(self.root.winfo_width() or 1200))
             self._cached_h = max(600, int(self.root.winfo_height() or 850))
@@ -208,17 +267,17 @@ class DesktopWebViewHost:
             if not self._hwnd:
                 return False
 
-            self._dll = ctypes.WinDLL(str(loader))
-            create_env = self._dll.CreateCoreWebView2EnvironmentWithOptions
-            create_env.argtypes = [c_wchar_p, c_wchar_p, c_void_p, c_void_p]
-            create_env.restype = HRESULT
+            self._dll = ctypes.WinDLL(str(sys_dll_path))
+            create_env_internal = self._dll.CreateWebViewEnvironmentWithOptionsInternal
+            create_env_internal.argtypes = [c_bool, c_int, c_wchar_p, c_void_p, c_void_p]
+            create_env_internal.restype = HRESULT
 
             udf_dir = get_user_app_data_dir() / "webview2_data"
             udf_dir.mkdir(parents=True, exist_ok=True)
 
             env_cb = _ComHandler(_EnvDoneProto, self._on_env_created)
             self._handlers.append(env_cb)
-            hr = create_env(None, str(udf_dir), None, env_cb.ptr)
+            hr = create_env_internal(True, 0, str(udf_dir), None, env_cb.ptr)
             if hr != 0:
                 return False
 
@@ -273,7 +332,6 @@ class DesktopWebViewHost:
             self._schedule_inbound_drain()
 
     def _get_client_rect_pure_win32(self) -> "wintypes.RECT":
-        """Pure Win32 GetClientRect — safe inside COM callbacks (zero _tkinter calls!)."""
         rc = wintypes.RECT(0, 0, self._cached_w, self._cached_h)
         if self._hwnd:
             ctypes.windll.user32.GetClientRect(wintypes.HWND(self._hwnd), byref(rc))
@@ -283,7 +341,6 @@ class DesktopWebViewHost:
         return rc
 
     def _on_env_created(self, err: int, env_ptr: int) -> int:
-        # IMPORTANT: Runs inside Win32/COM dispatch — NEVER call self.root.* here!
         if self._closed or err != 0 or not env_ptr:
             self._inbound_queue.put(("failed", f"WebView2 Environment init failed: {hex(err & 0xFFFFFFFF)}"))
             return 0
@@ -298,7 +355,6 @@ class DesktopWebViewHost:
         return 0
 
     def _on_ctrl_created(self, err: int, ctrl_ptr: int) -> int:
-        # IMPORTANT: Runs inside Win32/COM dispatch — NEVER call self.root.* here!
         if self._closed or err != 0 or not ctrl_ptr:
             self._inbound_queue.put(("failed", f"WebView2 Controller creation failed: {hex(err & 0xFFFFFFFF)}"))
             return 0
@@ -337,11 +393,11 @@ class DesktopWebViewHost:
         tok = EventRegistrationToken()
         _vtbl_call(wv.value, 34, HRESULT, (c_void_p, msg_cb.ptr), (POINTER(EventRegistrationToken), byref(tok)))
 
-        _vtbl_call(wv.value, 5, HRESULT, (c_wchar_p, self.index_html.as_uri()))
+        # NavigateToString (index 6): 100% pure in-memory HTML, zero `%TEMP%` .html/.js file access!
+        _vtbl_call(wv.value, 6, HRESULT, (c_wchar_p, self.html_content))
         return 0
 
     def _on_web_message(self, _sender: int, args_ptr: int) -> int:
-        # IMPORTANT: Runs inside Win32/COM dispatch — NEVER call self.root.* here!
         if self._closed or not args_ptr:
             return 0
         ole32 = ctypes.windll.ole32
@@ -385,7 +441,6 @@ class DesktopWebViewHost:
         return 0
 
     def execute_script(self, script: str, on_done: Optional[Callable[[str], None]] = None) -> None:
-        """Execute JS asynchronously and deliver JSON-encoded result safely on Tkinter's normal loop."""
         if not IS_WIN or self._closed or not self._wv_ptr:
             if callable(on_done):
                 on_done("")
@@ -455,8 +510,7 @@ class DesktopWebViewHost:
             _vtbl_call(self._ctrl_ptr, 4, HRESULT, (c_int, 1 if self._visible else 0))
             if self._visible:
                 self.sync_bounds()
-                # Ensure WebView2 child HWND is at HWND_TOP inside self._hwnd
-                child = ctypes.windll.user32.GetWindow(wintypes.HWND(self._hwnd), 5)  # GW_CHILD
+                child = ctypes.windll.user32.GetWindow(wintypes.HWND(self._hwnd), 5)
                 if child:
                     ctypes.windll.user32.SetWindowPos(
                         wintypes.HWND(child), wintypes.HWND(0), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040

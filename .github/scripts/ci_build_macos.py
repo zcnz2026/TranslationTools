@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import sys
 
-APP_VERSION = "2.3.1"
+APP_VERSION = "2.3.2"
 TOOL_DIR_NAME = "\u96f6\u6563\u6539\u70b9\u5de5\u5177"  # 零散改点工具
 APP_BUNDLE_FINAL_NAME = "\u96f6\u6563\u6539\u70b9\u6574\u7406\u5de5\u5177.app"  # 零散改点整理工具.app
 DOC_MANUAL_NAME = "\u4f7f\u7528\u8bf4\u660e.md"  # 使用说明.md
@@ -155,7 +155,7 @@ def main() -> None:
     spec_dir = work_root / "spec"
 
     add_scripts_arg = f"{skill_scripts_dir}{os.pathsep}skill_scripts"
-    add_resources_arg = f"{skill_resources_dir}{os.pathsep}resources"
+    add_resources_arg = f"{skill_resources_dir / 'config.json'}{os.pathsep}resources"
 
     # Stage a verified Mozilla/Apple Root CA bundle (`resources/cacert.pem`) inside the macOS `.app`
     # so frozen OpenSSL always has trusted Root CAs on any end-user Mac even without Python installed.
@@ -284,6 +284,8 @@ def main() -> None:
         "web_host",
         "--hidden-import",
         "web_bridge",
+        "--hidden-import",
+        "web_ui_bundle",
         "--hidden-import",
         "updater",
     ]

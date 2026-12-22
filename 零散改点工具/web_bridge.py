@@ -21,7 +21,8 @@ from fellowship_processor import QUOTE_MODES
 from lang_registry import save_languages
 from security_utils import open_path_in_os, redact_secrets
 import updater
-from web_host import DesktopWebViewHost, resolve_web_ui_index_html
+from web_host import DesktopWebViewHost
+from web_ui_bundle import get_inlined_web_ui_html
 
 
 class WorkbenchWebBridge:
@@ -41,12 +42,12 @@ class WorkbenchWebBridge:
         self._update_busy: bool = False
 
     def attach_and_start(self) -> bool:
-        idx_html = resolve_web_ui_index_html()
-        if idx_html is None:
+        html_str = get_inlined_web_ui_html()
+        if not html_str:
             return False
         self.host = DesktopWebViewHost(
             root=self.root,
-            index_html=idx_html,
+            html_content=html_str,
             on_message=self._on_web_message,
             on_ready=self._on_web_ready,
             on_failed=self._on_web_failed,
