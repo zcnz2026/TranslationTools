@@ -24,7 +24,7 @@ except ImportError:
     create_secure_update_stagedir = None
     ed25519_verify = None  # type: ignore[assignment]
 
-APP_VERSION = "2.3.2"
+APP_VERSION = "2.3.3"
 GITHUB_REPO = "zcnz2026/TranslationTools"
 
 ZIP_ASSET_NAME = "ScatteredRevisionTool-Windows-x64.zip"

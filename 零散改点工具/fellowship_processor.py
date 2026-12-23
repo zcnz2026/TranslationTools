@@ -304,6 +304,29 @@ BRACKET_PAIRS: Dict[str, str] = {
 }
 CLOSING_TO_OPENING_BRACKET: Dict[str, str] = {v: k for k, v in BRACKET_PAIRS.items()}
 
+# Multi-script colon marks: Latin `:` / CJK fullwidth `：` / Khmer `៖` (U+17D6) / Ethiopic `፥` `፦` / small & vertical forms.
+# Khmer `សំណួរទី៣៖` / `ចម្លើយ៖` must be recognized as the same colon-terminated prefix as English `Question 3:` / `Answer:`.
+COLON_CHARS: str = ":：\u17d6\u1365\u1366\ufe55\ufe13"
+_COLON_RE_CLASS: str = re.escape(COLON_CHARS)
+
+# Multi-script sentence/clause-terminal punctuation (non-word chars) that belongs to the preceding styled word run:
+# Khmer `។ ៕ ៚ ៖`, Myanmar `။ ၊`, Devanagari `। ॥`, Armenian `։`, Arabic/Urdu `، ؛ ؟ ۔`, Greek `; ·`, Ethiopic `። ፣ ፤ ፧`, Tibetan `།`.
+MULTI_SCRIPT_END_PUNCT_CHARS: str = (
+    ".?!;" + COLON_CHARS + "。？！；"
+    "\u17d4\u17d5\u17da"  # Khmer ។ ៕ ៚
+    "\u104a\u104b"  # Myanmar ၊ ။
+    "\u0964\u0965"  # Devanagari । ॥
+    "\u0589"  # Armenian ։
+    "\u061b\u061f\u06d4"  # Arabic ؛ ؟ ۔
+    "\u037e\u0387"  # Greek ; ·
+    "\u1362\u1364\u1367"  # Ethiopic ። ፤ ፧
+    "\u0f0d"  # Tibetan །
+)
+# Same as above plus commas / closing brackets (used when absorbing trailing punctuation into a styled word run)
+TRAILING_RUN_PUNCT_CHARS: Set[str] = set(MULTI_SCRIPT_END_PUNCT_CHARS) | set(",，)）]\u060c\u1363")
+# Span-terminal punctuation used when trimming / memorizing locally aligned Col 3 spans
+_SPAN_END_PUNCT: str = MULTI_SCRIPT_END_PUNCT_CHARS + ")"
+
 BOILERPLATE_HEADER_PATTERNS = [
     re.compile('notice\\s+from\\s+the\\s+church', re.I),
     re.compile(r"three\s+types\s+of\s+[“\"']?you", re.I),
@@ -340,9 +363,15 @@ def sanitize_filename_part(s: str) -> str:
 
 # ---------------- Part Number, Noise Cleaning & Script Detection ----------------
 
+_EN_PART_WORDS_PAT = (
+    r"one|two|three|four|five|six|seven|eight|nine|ten|"
+    r"eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|"
+    r"first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth"
+)
 _TITLE_PART_WORD_RE = re.compile(r"[\s\-—–_]*(?:[Pp]art|[Pp]t\.?)\s*0*(\d{1,3})\s*$")
 _FILE_PART_WORD_RE = re.compile(
-    r"(?:(?:[Pp]art|[Pp]t\.?)\s*0*(\d{1,3})|第\s*0*(\d{1,3})\s*(?:部分|分篇)|分篇\s*0*(\d{1,3}))(?!\d)"
+    rf"(?:(?:[Pp]art|[Pp]t\.?)\s*(?:0*(\d{{1,3}})|({_EN_PART_WORDS_PAT})\b)|第\s*0*(\d{{1,3}})\s*(?:部分|分篇)|分篇\s*0*(\d{{1,3}}))(?!\d)",
+    re.IGNORECASE,
 )
 _WORD_COUNT_PAREN_RE = re.compile(
     r"[\s_]*\((?:\d+(?:st|nd|rd|th)\s+)?(?:UP|RV|PR|TD|\d[\d,]*\s*words)[^)]*\)",
@@ -409,9 +438,10 @@ def _strip_filename_trailing_noise(stem: str) -> str:
         prev = s
         s = re.sub(r"[\s\-—–_]*(?:三语稿|外文单语稿)(?:[\s\-—–_]*20\d{6})?\s*$", "", s).strip()
         s = re.sub(
-            r"[\s\-—–_]*(?:[Cc]lean(?:ed)?(?:\s+[Ff]ile|[\-_\s]+[A-Za-z0-9]{1,4})?|[Ff]inal|(?:审核)?定稿|净稿|-\s*[Cc]opy)\s*$",
+            r"[\s\-—–_]*(?:[Cc]lean(?:ed)?(?:\s+[Ff]ile|[\-_\s]+[A-Za-z0-9]{1,4})?|[Ff]inal|(?:审核)?定稿|净稿|-\s*[Cc]opy|[-—–_\s]+副本|[（(]\s*(?:修订|修订版|修改|副本|copy|\d{1,2})\s*[)）])\s*$",
             "",
             s,
+            flags=re.IGNORECASE,
         ).strip()
         s = _WORD_COUNT_PAREN_RE.sub("", s).strip()
         s = re.sub(
@@ -462,9 +492,11 @@ def _split_stem_section_and_part(filename_or_stem: str) -> Tuple[str, Optional[i
             continue
         best_m = cand_m
     if best_m:
-        pnum = int(next(g for g in best_m.groups() if g is not None))
-        sec = (s[: best_m.start()].rstrip(" _-—–(") + " " + s[best_m.end() :].lstrip(") _-—–")).strip(" _-—–")
-        return sec, pnum
+        raw_tok = next(g for g in best_m.groups() if g is not None)
+        pnum = int(raw_tok) if raw_tok.isdigit() else _EN_NUMBER_WORDS.get(raw_tok.lower())
+        if pnum is not None:
+            sec = (s[: best_m.start()].rstrip(" _-—–(") + " " + s[best_m.end() :].lstrip(") _-—–")).strip(" _-—–")
+            return sec, pnum
 
     m_date_part = re.search(r"^(.*?日)[\s\-—–_]*0*(\d{1,2})\s*$", s)
     if m_date_part:
@@ -2745,7 +2777,7 @@ def _detect_leading_styled_prefix(
             break
         if (en_colors[i_end], en_bolds[i_end]) == (c0, b0):
             i_end += 1
-        elif en_txt[i_end] in ":：" and i_end > i0:
+        elif en_txt[i_end] in COLON_CHARS and i_end > i0:
             # Include trailing colon even if colon had blue-only or plain style right after bold 'Question 10'
             i_end += 1
             break
@@ -2767,12 +2799,15 @@ def _detect_leading_styled_prefix(
         return None
 
     # Pattern A: Colon prefix ('Question 10:', 'Q10:', 'Answer:', 'Item 1:', etc. — including Burmese hyphen-colon `အဖြေ- ` / `မေးခွန်း ၁၁- `)
-    if pfx_str.endswith((":", "：")) or re.match(r"^(?:Question|Q|Answer|A|Problem|Item)\s*\d*\s*[.:：\-–—]?$", pfx_str, re.I):
-        m_fl_colon = re.match(r"^(\s*[^:：\n]{1,60}[:：])", fl_txt)
+    if pfx_str.endswith(tuple(COLON_CHARS)) or re.match(
+        rf"^(?:Question|Q|Answer|A|Problem|Item)\s*\d*\s*[.{_COLON_RE_CLASS}\-–—]?$", pfx_str, re.I
+    ):
+        # Multi-script colon (incl. Khmer `៖` U+17D6) so `សំណួរទី៣៖` / `ចម្លើយ៖` is captured INCLUDING its colon
+        m_fl_colon = re.match(rf"^(\s*[^{_COLON_RE_CLASS}\n]{{1,60}}[{_COLON_RE_CLASS}])", fl_txt)
         if m_fl_colon:
             return i_end, m_fl_colon.end(1), c0, b0
         m_fl_dash = re.match(
-            r"^(\s*[^\n:：\-–—]{1,36}(?:[-–—](?=\s)|(?<=[\u1000-\u109f\u1780-\u17ff])[-–—]))",
+            rf"^(\s*[^\n{_COLON_RE_CLASS}\-–—]{{1,36}}(?:[-–—](?=\s)|(?<=[\u1000-\u109f\u1780-\u17ff])[-–—]))",
             fl_txt,
         )
         if m_fl_dash:
@@ -2855,7 +2890,7 @@ def _apply_fl_pre_quote_introducer(
     # Strip trailing colon / dash / spaces at the very end when searching for preceding clause boundary
     trimmed_end = len(gap_sub.rstrip())
     body_end = trimmed_end
-    while body_end > 0 and gap_sub[body_end - 1] in ":：—–-,， ":
+    while body_end > 0 and gap_sub[body_end - 1] in COLON_CHARS + "—–-,， ":
         body_end -= 1
 
     # Prefer last sentence/clause boundary before the introducer (e.g. `,` / Greek `;`/`;`/`·` / Myanmar `။`/`၊` / Khmer `។`)
@@ -3073,7 +3108,8 @@ def _get_word_separated_true_runs(
                 while cur_s > start and flags[cur_s - 1] and text[cur_s - 1] in ALL_OUTER_QUOTE_CHARS:
                     cur_s -= 1
             last_e = i + 1
-            while last_e < hi and flags[last_e] and text[last_e] in ALL_OUTER_QUOTE_CHARS | set(".?!,;:。？！，；：)）]"):
+            # Absorb trailing styled punctuation INCLUDING multi-script marks (Khmer `៖`/`។`, Myanmar `။`, Hindi `।`, ...)
+            while last_e < hi and flags[last_e] and (text[last_e] in ALL_OUTER_QUOTE_CHARS or text[last_e] in TRAILING_RUN_PUNCT_CHARS):
                 last_e += 1
         else:
             if cur_s is not None:
@@ -4432,8 +4468,8 @@ def _align_spans_locally_onto_arrays(
 
             # Trim trailing sentence punctuation on local match if Col 2 span did NOT end with punctuation
             en_r = en_piece.rstrip()
-            if en_r and en_r[-1] not in ".?!;:。？！；：)" and sub_fl[-1] in ".?!;:。？！；：)":
-                trimmed_fl = sub_fl.rstrip(".?!;:。？！；：)")
+            if en_r and en_r[-1] not in _SPAN_END_PUNCT and sub_fl[-1] in _SPAN_END_PUNCT:
+                trimmed_fl = sub_fl.rstrip(_SPAN_END_PUNCT)
                 if trimmed_fl.strip():
                     sub_fl = trimmed_fl
 
@@ -4442,7 +4478,7 @@ def _align_spans_locally_onto_arrays(
                 fl_search_cur = loc_adv[1]
 
         if norm_en_key and " " in norm_en_key and norm_en_key not in phrase_memory:
-            clean_mem = sub_fl.rstrip(".?!;:。？！；：")
+            clean_mem = sub_fl.rstrip(MULTI_SCRIPT_END_PUNCT_CHARS)
             if len(clean_mem) >= 4:
                 phrase_memory[norm_en_key] = clean_mem
 
@@ -4551,6 +4587,101 @@ def _get_distinct_true_run_spans(flags: List[bool], text: str, start: int = 0) -
 
 def _count_distinct_true_runs(flags: List[bool], text: str, start: int = 0) -> int:
     return len(_get_distinct_true_run_spans(flags, text, start=start))
+
+
+def _punct_class(ch: str) -> str:
+    """Map multi-script punctuation onto a script-neutral class so Col 2 `:` pairs with Khmer `៖`, `.` with `។`/`။`/`।`, etc."""
+    if ch in COLON_CHARS:
+        return "colon"
+    if ch in ".。\u17d4\u17d5\u104b\u0964\u0965\u0589\u06d4\u1362\u0f0d":
+        return "stop"
+    if ch in "?？\u061f\u037e\u1367":
+        return "question"
+    if ch in "!！":
+        return "exclaim"
+    if ch in ";；\u061b\u0387\u1364":
+        return "semicolon"
+    if ch in ",，\u060c\u1363\u104a":
+        return "comma"
+    if ch in ")）]":
+        return "close"
+    return ch
+
+
+def _set_bold_at_char_offsets(p: ET.Element, idxs: Set[int]) -> int:
+    """Turn ON bold (`<w:b/>` + `<w:bCs/>`) exactly for chars at `idxs` of `p` without touching any other run property."""
+    if not idxs:
+        return 0
+    cuts: Set[int] = set()
+    for i in idxs:
+        cuts.add(i)
+        cuts.add(i + 1)
+    changed = 0
+    for r_s, r_e, r_el in split_paragraph_runs_at_offsets(p, cuts):
+        if r_e - r_s == 1 and r_s in idxs:
+            set_run_bold(r_el, True)
+            changed += 1
+    if changed:
+        _coalesce_adjacent_identical_runs_in_paragraph(p)
+    return changed
+
+
+def _mirror_en_punct_and_quote_bold_onto_col3(p_en: ET.Element, p_fl: ET.Element) -> int:
+    """
+    Final safety pass mirroring Col 2 bold onto Col 3 punctuation / quotation marks that the span aligners leave out:
+      1. Trailing punctuation (Khmer `៖` `។`, Myanmar `။`, Hindi `।`, `:` `?` ...) directly after a bold word in Col 3 is bolded
+         when Col 2 consistently bolds the punctuation that follows its bold words (e.g. `<b>Answer:</b>` -> `<b>ចម្លើយ៖</b>`)
+         and never leaves such punctuation unbolded.
+      2. Quotation marks of a matched quote pair are bolded in Col 3 when the corresponding Col 2 quotation mark is bold
+         and the adjacent inner Col 3 text is bold.
+    Only ADDS bold (`<w:b/>` + `<w:bCs/>`, required for complex scripts such as Khmer); never removes it.
+    """
+    en_txt, _en_cols, en_bds = _extract_char_styles(p_en, include_red=True)
+    fl_txt, _fl_cols, fl_bds = _extract_char_styles(p_fl, include_red=True)
+    if not en_txt.strip() or not fl_txt.strip() or not any(en_bds) or not any(fl_bds):
+        return 0
+
+    targets: Set[int] = set()
+
+    # 1. Trailing punctuation inheriting bold from the preceding bold word (per punctuation class: colon / stop / ...)
+    en_bold_follow: Set[str] = set()
+    en_plain_follow: Set[str] = set()
+    for k in range(1, len(en_txt)):
+        if en_txt[k] in TRAILING_RUN_PUNCT_CHARS and en_bds[k - 1] and _is_word_char(en_txt[k - 1]):
+            (en_bold_follow if en_bds[k] else en_plain_follow).add(_punct_class(en_txt[k]))
+    mirror_classes = en_bold_follow - en_plain_follow
+    if mirror_classes:
+        for k in range(1, len(fl_txt)):
+            if (
+                not fl_bds[k]
+                and fl_txt[k] in TRAILING_RUN_PUNCT_CHARS
+                and _punct_class(fl_txt[k]) in mirror_classes
+                and fl_bds[k - 1]
+                and _is_word_char(fl_txt[k - 1])
+            ):
+                targets.add(k)
+
+    # 2. Quotation marks mirrored per matched quote pair
+    en_qs = find_top_level_quotes(en_txt)
+    fl_qs = find_top_level_quotes(fl_txt)
+    if en_qs and fl_qs:
+        for ei, fi in _match_quote_pairs_monotonic(en_txt, 0, en_qs, fl_txt, 0, fl_qs):
+            eqo, _eqs, _eqe, eqc = en_qs[ei]
+            fqo, fqs, fqe, fqc = fl_qs[fi]
+            if fqs >= fqe:
+                continue
+            first_in = fqs
+            while first_in < fqe and fl_txt[first_in].isspace():
+                first_in += 1
+            last_in = fqe - 1
+            while last_in > fqs and fl_txt[last_in].isspace():
+                last_in -= 1
+            if en_bds[eqo] and first_in < fqe and fl_bds[first_in] and not fl_bds[fqo]:
+                targets.add(fqo)
+            if en_bds[eqc - 1] and fl_bds[last_in] and not fl_bds[fqc - 1]:
+                targets.add(fqc - 1)
+
+    return _set_bold_at_char_offsets(p_fl, targets)
 
 
 def sync_table_col3_blue_and_bold(
@@ -5113,8 +5244,18 @@ def sync_table_col3_blue_and_bold(
                         if _run_local_task(task) > 0:
                             local_fallback_synced += 1
 
+    # Final pass: Col 3 punctuation / quotation marks follow Col 2 bold exactly (e.g. Khmer `៖` after bold `ចម្លើយ`)
+    punct_bold_fixed = 0
+    for tr in rows:
+        tcs = tr.findall(f"{W}tc")
+        if len(tcs) < 3:
+            continue
+        for p_en, p_fl in zip(tcs[1].findall(f"{W}p"), tcs[2].findall(f"{W}p")):
+            punct_bold_fixed += _mirror_en_punct_and_quote_bold_onto_col3(p_en, p_fl)
+
     return {
         "tier1_synced": tier1_synced,
+        "punct_bold_fixed": punct_bold_fixed,
         "skipped_existing": skipped_existing,
         "ai_paragraphs_total": len(ai_tasks),
         "ai_synced": ai_synced,

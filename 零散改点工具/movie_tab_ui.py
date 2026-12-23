@@ -119,6 +119,9 @@ class MovieSuiteTabPanel:
         self.m9b_lib_var = tk.StringVar(value="")
         self.m9b_out_var = tk.StringVar(value="")
         self.m9b_ignore_punct_var = tk.BooleanVar(value=bool(cfg.get("movie_9b_ignore_punct", True)))
+        # 外文三语稿总库为固定参考库：持久化保存，重置子页时不清空
+        self.m9b_trilingual_lib_var = tk.StringVar(value=str(cfg.get("movie_9b_trilingual_lib", "") or ""))
+        self.m9b_export_para_docs_var = tk.BooleanVar(value=bool(cfg.get("movie_9b_export_para_docs", True)))
 
         # Shared status & progress
         self.progress_var = tk.DoubleVar(value=0.0)
@@ -138,6 +141,8 @@ class MovieSuiteTabPanel:
             "movie_9a_en_col": self.m9a_en_col_var.get().strip() or "F",
             "movie_9a_tgt_col": self.m9a_tgt_col_var.get().strip() or "J",
             "movie_9b_ignore_punct": bool(self.m9b_ignore_punct_var.get()),
+            "movie_9b_trilingual_lib": self.m9b_trilingual_lib_var.get().strip().strip("\"'"),
+            "movie_9b_export_para_docs": bool(self.m9b_export_para_docs_var.get()),
         }
         if self.oauth.has_client_config or self.oauth.is_authorized:
             tok = self.oauth.to_dpapi_token()
@@ -472,7 +477,7 @@ class MovieSuiteTabPanel:
         parent.columnconfigure(1, weight=1)
         self.drop_9b = _make_drop_banner(
             parent,
-            "📥 支持粘贴 Google 表格/文档/云端 Word 链接，或拖入音频稿剧本 (.xlsx/.docx)、最新总库目录与输出目录",
+            "📥 支持粘贴 Google 表格/文档/云端 Word 链接，或拖入音频稿剧本 (.xlsx/.docx)、最新总库目录、外文三语稿总库与输出目录",
             lambda: self._pick_file(self.m9b_script_var, [("剧本", "*.xlsx *.docx")], 3),
         )
         self.drop_9b.grid(row=0, column=0, columnspan=3, sticky=tk.EW, pady=(0, 6))
@@ -489,14 +494,20 @@ class MovieSuiteTabPanel:
         self.ent_9b_lib.grid(row=2, column=1, sticky=tk.EW, padx=4, pady=3)
         ttk.Button(parent, text="选择目录", width=14, command=lambda: self._pick_dir(self.m9b_lib_var, 3)).grid(row=2, column=2, sticky=tk.W)
 
+        self.lbl_9b_tri_lib = ttk.Label(parent, text="外文三语稿总库（可选）：")
+        self.lbl_9b_tri_lib.grid(row=3, column=0, sticky=tk.W, pady=3)
+        self.ent_9b_tri_lib = ttk.Entry(parent, textvariable=self.m9b_trilingual_lib_var)
+        self.ent_9b_tri_lib.grid(row=3, column=1, sticky=tk.EW, padx=4, pady=3)
+        ttk.Button(parent, text="选择目录", width=14, command=self._pick_9b_trilingual_lib).grid(row=3, column=2, sticky=tk.W)
+
         self.lbl_9b_out = ttk.Label(parent, text="输出目录：")
-        self.lbl_9b_out.grid(row=3, column=0, sticky=tk.W, pady=3)
+        self.lbl_9b_out.grid(row=4, column=0, sticky=tk.W, pady=3)
         self.ent_9b_out = ttk.Entry(parent, textvariable=self.m9b_out_var)
-        self.ent_9b_out.grid(row=3, column=1, sticky=tk.EW, padx=4, pady=3)
-        ttk.Button(parent, text="选择目录", width=14, command=lambda: self._pick_dir(self.m9b_out_var, 3)).grid(row=3, column=2, sticky=tk.W)
+        self.ent_9b_out.grid(row=4, column=1, sticky=tk.EW, padx=4, pady=3)
+        ttk.Button(parent, text="选择目录", width=14, command=lambda: self._pick_dir(self.m9b_out_var, 3)).grid(row=4, column=2, sticky=tk.W)
 
         opt = ttk.Frame(parent)
-        opt.grid(row=4, column=0, columnspan=3, sticky=tk.EW, pady=4)
+        opt.grid(row=5, column=0, columnspan=3, sticky=tk.EW, pady=4)
         ttk.Checkbutton(
             opt,
             text="过滤纯标点/引号/空格/大小写差异（仅保留实质性英文改点供英文组审核）",
@@ -504,8 +515,17 @@ class MovieSuiteTabPanel:
             command=self._save_app_settings,
         ).pack(side=tk.LEFT)
 
+        opt2 = ttk.Frame(parent)
+        opt2.grid(row=6, column=0, columnspan=3, sticky=tk.EW, pady=2)
+        ttk.Checkbutton(
+            opt2,
+            text="同步导出 3 份段落 Word（电影用到的中英外段落 / 全部中英底稿标色 / 对应三语稿；按零散改点黄=改句、青=重译标色）",
+            variable=self.m9b_export_para_docs_var,
+            command=self._save_app_settings,
+        ).pack(side=tk.LEFT)
+
         act = ttk.Frame(parent)
-        act.grid(row=5, column=0, columnspan=3, sticky=tk.EW, pady=(8, 2))
+        act.grid(row=7, column=0, columnspan=3, sticky=tk.EW, pady=(8, 2))
         self.btn_9b_run = make_primary_button(
             act,
             text="🎙️ 开始对比并导出《音频稿实质性改点对比表》",
@@ -608,6 +628,8 @@ class MovieSuiteTabPanel:
             (self.ent_9b_script, lambda ps: self._drop_file(ps, self.m9b_script_var, (".xlsx", ".docx"), 3, "音频稿剧本")),
             (self.lbl_9b_lib, lambda ps: self._drop_dir(ps, self.m9b_lib_var, 3, "最新总库")),
             (self.ent_9b_lib, lambda ps: self._drop_dir(ps, self.m9b_lib_var, 3, "最新总库")),
+            (self.lbl_9b_tri_lib, self._drop_9b_trilingual_lib),
+            (self.ent_9b_tri_lib, self._drop_9b_trilingual_lib),
             (self.lbl_9b_out, lambda ps: self._drop_dir(ps, self.m9b_out_var, 3, "输出目录")),
             (self.ent_9b_out, lambda ps: self._drop_dir(ps, self.m9b_out_var, 3, "输出目录")),
             (self.drop_9b, lambda ps: self._smart_drop_subtab(3, ps)),
@@ -700,6 +722,11 @@ class MovieSuiteTabPanel:
                 if rp.is_dir():
                     if any(k in nm for k in ("输出", "output", "结果")):
                         self.m9b_out_var.set(str(rp))
+                    elif any(k in nm for k in ("外文", "三语稿", "trilingual")) or (
+                        "三语" in nm and bool(self.m9b_lib_var.get().strip())
+                    ):
+                        self.m9b_trilingual_lib_var.set(str(rp))
+                        self._save_app_settings()
                     else:
                         self.m9b_lib_var.set(str(rp))
                 elif rp.suffix.lower() in (".xlsx", ".docx"):
@@ -718,6 +745,16 @@ class MovieSuiteTabPanel:
         if p:
             self._consume_autoclear(sub_i)
             var.set(p)
+
+    def _pick_9b_trilingual_lib(self) -> None:
+        """9B：选择「外文三语稿总库」目录（持久化保存）。"""
+        self._pick_dir(self.m9b_trilingual_lib_var, 3)
+        self._save_app_settings()
+
+    def _drop_9b_trilingual_lib(self, paths: Sequence[Path]) -> None:
+        """9B：拖入「外文三语稿总库」目录（拖入文件则取其所在目录）。"""
+        self._drop_dir(paths, self.m9b_trilingual_lib_var, 3, "外文三语稿总库")
+        self._save_app_settings()
 
     def _open_last_output(self) -> None:
         candidates = [
@@ -982,6 +1019,11 @@ class MovieSuiteTabPanel:
         api_mode = self._get_ai_api_mode()
         rot_mode = self.app._get_rotation_mode_code() if hasattr(self.app, "_get_rotation_mode_code") else "round_robin"
         eff_oauth = self._get_effective_oauth()
+        tri_lp = self.m9b_trilingual_lib_var.get().strip().strip("\"'")
+        export_para = bool(self.m9b_export_para_docs_var.get())
+        if tri_lp and not Path(tri_lp).exists():
+            self._append_log(f"⚠️ 外文三语稿总库路径不存在，将降级导出：{tri_lp}")
+            tri_lp = ""
 
         def _worker() -> None:
             try:
@@ -999,12 +1041,35 @@ class MovieSuiteTabPanel:
                     oauth=eff_oauth,
                     log_fn=self._append_log,
                     progress_fn=self._set_progress,
+                    master_trilingual_dir=tri_lp,
+                    export_paragraph_docs=export_para,
                 )
+                extra_doc_pairs = [
+                    (lbl, Path(res[k]).name)
+                    for k, lbl in (
+                        ("used_paragraphs_docx_path", "电影用到段落"),
+                        ("all_cn_en_docx_path", "中英底稿标色版"),
+                        ("all_trilingual_docx_path", "三语稿标色版"),
+                    )
+                    if res.get(k)
+                ]
+                for lbl, fn in extra_doc_pairs:
+                    self._append_log(f"📄 9B 段落 Word（{lbl}）：{fn}")
+                extra_line = (
+                    f"\n另生成段落 Word {len(extra_doc_pairs)} 份（"
+                    + " / ".join(lbl for lbl, _ in extra_doc_pairs)
+                    + "，文件名见日志）"
+                    if extra_doc_pairs
+                    else ""
+                )
+                if res.get("paragraph_docs_error"):
+                    self._append_log(f"⚠️ 段落 Word 未生成：{res['paragraph_docs_error']}")
+                    extra_line += f"\n⚠️ 段落 Word 未生成：{res['paragraph_docs_error']}"
                 msg = (
                     f"9B 音频稿实质性改点对比完成！\n"
                     f"共检查 {res['total_blocks']} 段 | 一致跳过 {res['identical_skipped']} | 纯标点跳过 {res['trivial_punct_skipped']}\n"
                     f"实质性改点：{res['substantive_changes_count']} 段（未匹配 {res['unmatched_blocks']} 段）\n"
-                    f"输出：{Path(res['xlsx_path']).name}"
+                    f"输出：{Path(res['xlsx_path']).name}{extra_line}"
                 )
                 self._ui_after(lambda: self._subtab_needs_autoclear.add(3))
                 self._ui_after(lambda: messagebox.showinfo("9B 完成", msg))

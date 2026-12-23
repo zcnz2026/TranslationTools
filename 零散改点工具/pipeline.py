@@ -1131,6 +1131,15 @@ def run_step1_pipeline(
         if log_fn:
             log_fn(f"  📄 已导出对比前提取三语原稿：{raw_tri_path_obj.name}")
 
+    # Sermon / movie-script title carry-over into the 初筛稿 (and extracted trilingual raw copy)
+    s1_script_title = detect_script_doc_title(inp_p)
+    if s1_script_title:
+        apply_script_title_to_outputs(
+            [draft_path, raw_tri_path_obj if raw_tri_path_obj is not None else ""],
+            s1_script_title,
+            log_fn=None,
+        )
+
     unmatched_report_path = ""
     if write_unmatched_report and skipped_rows:
         unmatched_report_path = emit_unmatched_report_if_needed(
@@ -1178,6 +1187,210 @@ def run_step1_pipeline(
         "fallback_reason": fb_reason,
         "raw_trilingual_path": str(raw_tri_path_obj) if raw_tri_path_obj is not None else "",
     }
+
+
+# ---------------------------------------------------------------------------
+# Sermon / movie-script title carry-over (讲道稿排查神话 / 6A 剧本排查底稿 -> 零散改点三份定稿)
+# ---------------------------------------------------------------------------
+
+SCRIPT_TITLE_BOOKMARK = "SermonDocTitle"  # zero-length bookmark written by `quote_checker._make_doc_title_paragraph`
+_SCRIPT_DOC_NAME_KEYS = ("讲道稿神话摘取", "神话排查底稿", "中文蓝色文字", "排查神话", "神话摘取")
+_SCRIPT_NAME_PREFIX_RE = re.compile(
+    r"^(?:初筛_)?(?:(?:讲道稿神话摘取(?:汇总)?|中文蓝色文字|讲道稿中文蓝色文字汇总)_)?",
+)
+_SCRIPT_NAME_COPY_SUFFIX_RE = re.compile(
+    r"(?:\s*(?:[-—–_]\s*(?:副本|copy)|[（(]\s*(?:\d+|副本|copy|修订)\s*[)）]|_\d{1,2}))+$",
+    re.IGNORECASE,
+)
+_SCRIPT_NAME_SUFFIX_RE = re.compile(r"(?:_(?:中英|三语)神话排查底稿)?(?:_\d{8})?$")
+
+
+def _para_plain_text(p_el: ET.Element) -> str:
+    return "".join(t.text or "" for t in p_el.findall(".//w:t", NS)).strip()
+
+
+def _para_has_title_bookmark(p_el: ET.Element) -> bool:
+    return any(
+        (bm.attrib.get(f"{W}name") or "") == SCRIPT_TITLE_BOOKMARK
+        for bm in p_el.findall(".//w:bookmarkStart", NS)
+    )
+
+
+def _para_is_all_bold(p_el: ET.Element) -> bool:
+    text_runs = [r for r in p_el.findall(".//w:r", NS) if "".join(t.text or "" for t in r.findall("w:t", NS)).strip()]
+    if not text_runs:
+        return False
+    for r in text_runs:
+        b_el = r.find("w:rPr/w:b", NS)
+        if b_el is None or (b_el.attrib.get(f"{W}val") or "true").lower() in ("0", "false", "off"):
+            return False
+    return True
+
+
+def _top_paragraphs_before_first_table(body: ET.Element) -> List[ET.Element]:
+    out: List[ET.Element] = []
+    for ch in list(body):
+        loc = ch.tag.split("}")[-1]
+        if loc in ("tbl", "sectPr"):
+            break
+        if loc == "p":
+            out.append(ch)
+    return out
+
+
+def _para_is_article_heading_style(p_el: ET.Element) -> bool:
+    """Detect blue / outlineLvl>=1 article headings (like `quote_checker._make_article_heading_paragraph`)."""
+    ol = p_el.find("w:pPr/w:outlineLvl", NS)
+    if ol is not None:
+        ol_val = (ol.attrib.get(f"{W}val") or "").strip()
+        if ol_val.isdigit() and int(ol_val) >= 1:
+            return True
+    text_runs = [r for r in p_el.findall(".//w:r", NS) if "".join(t.text or "" for t in r.findall("w:t", NS)).strip()]
+    if text_runs:
+        colors = [
+            (r.find("w:rPr/w:color", NS).attrib.get(f"{W}val") or "").upper()
+            if r.find("w:rPr/w:color", NS) is not None
+            else ""
+            for r in text_runs
+        ]
+        if colors and all(c in ("0000FF", "0070C0", "0563C1") for c in colors):
+            return True
+    return False
+
+
+def _script_title_from_filename(stem: str) -> str:
+    raw = (stem or "").strip()
+    s = _SCRIPT_NAME_COPY_SUFFIX_RE.sub("", raw).strip(" _")
+    s = _SCRIPT_NAME_PREFIX_RE.sub("", s)
+    s = _SCRIPT_NAME_SUFFIX_RE.sub("", s).strip(" _")
+    if not s or re.match(r"^(?:讲道稿)?(?:神话摘取|中文蓝色文字)?(?:汇总)?_?共\d+篇$", s) or s == raw:
+        return ""
+    return s
+
+
+def detect_script_doc_title(docx_path: Union[str, Path]) -> str:
+    """
+    Return the sermon / movie-script title carried by a 讲道稿排查神话 / 6A 剧本排查 中英底色稿, else `""`:
+      1. A top paragraph (before the first table) holding the `SermonDocTitle` bookmark;
+      2. For files named like `讲道稿神话摘取_*` / `*_中英神话排查底稿_*`: the first non-instruction top
+         paragraph when it is fully bold AND NOT a blue/outlineLvl>=1 article heading, otherwise the title
+         parsed from the filename.
+    Ordinary 零散改点 inputs (no marker, unrelated filename) return `""` so nothing is ever forced on them.
+    """
+    p = Path(docx_path)
+    if not p.is_file() or p.suffix.lower() != ".docx":
+        return ""
+    try:
+        root, _, _ = docx_xml_utils.load_docx_xml(p)
+    except Exception:
+        return ""
+    body = root.find("w:body", NS)
+    if body is None:
+        return ""
+    top_ps = _top_paragraphs_before_first_table(body)
+    for p_el in top_ps:
+        if _para_has_title_bookmark(p_el):
+            txt = _para_plain_text(p_el)
+            if txt:
+                return txt
+    if not any(k in p.stem for k in _SCRIPT_DOC_NAME_KEYS):
+        return ""
+    for p_el in top_ps:
+        txt = _para_plain_text(p_el)
+        if not txt or is_top_highlight_instruction_text(txt):
+            continue
+        if _para_is_article_heading_style(p_el):
+            break
+        if _para_is_all_bold(p_el) and len(txt) <= 200:
+            return txt
+        break
+    return _script_title_from_filename(p.stem)
+
+
+def _make_script_title_paragraph(title_text: str) -> ET.Element:
+    """Standalone bold centered title line (宋体/Georgia 16pt), identical to `quote_checker` output styling."""
+    p_el = ET.Element(f"{W}p")
+    pPr = ET.SubElement(p_el, f"{W}pPr")
+    ET.SubElement(pPr, f"{W}keepNext")
+    ET.SubElement(pPr, f"{W}widowControl", {f"{W}val": "0"})
+    ET.SubElement(
+        pPr,
+        f"{W}spacing",
+        {f"{W}before": "0", f"{W}after": "160", f"{W}line": "440", f"{W}lineRule": "exact"},
+    )
+    ET.SubElement(pPr, f"{W}ind", {f"{W}firstLine": "0", f"{W}firstLineChars": "0"})
+    ET.SubElement(pPr, f"{W}jc", {f"{W}val": "center"})
+    ET.SubElement(pPr, f"{W}outlineLvl", {f"{W}val": "0"})
+    ET.SubElement(p_el, f"{W}bookmarkStart", {f"{W}id": "9001", f"{W}name": SCRIPT_TITLE_BOOKMARK})
+    ET.SubElement(p_el, f"{W}bookmarkEnd", {f"{W}id": "9001"})
+    r_el = ET.SubElement(p_el, f"{W}r")
+    rPr = ET.SubElement(r_el, f"{W}rPr")
+    ET.SubElement(
+        rPr,
+        f"{W}rFonts",
+        {f"{W}ascii": "Georgia", f"{W}hAnsi": "Georgia", f"{W}eastAsia": "宋体", f"{W}cs": "Georgia"},
+    )
+    ET.SubElement(rPr, f"{W}b")
+    ET.SubElement(rPr, f"{W}bCs")
+    ET.SubElement(rPr, f"{W}color", {f"{W}val": "000000"})
+    ET.SubElement(rPr, f"{W}sz", {f"{W}val": "32"})
+    ET.SubElement(rPr, f"{W}szCs", {f"{W}val": "32"})
+    t_el = ET.SubElement(r_el, f"{W}t")
+    if title_text != title_text.strip():
+        t_el.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+    t_el.text = title_text
+    return p_el
+
+
+def ensure_script_title_first_paragraph(docx_path: Union[str, Path], title: str) -> bool:
+    """
+    Make `title` the VERY FIRST body paragraph (standalone bold line) of `docx_path`, in place:
+    any existing copy of the title among the top paragraphs (e.g. pushed below the UP/RV instruction lines,
+    or carried over from the input) is removed first so the title is never duplicated.
+    Returns True when the file was rewritten.
+    """
+    clean_t = (title or "").strip()
+    p = Path(docx_path)
+    if not clean_t or not p.is_file() or p.suffix.lower() != ".docx":
+        return False
+    root, _, ns_pairs = docx_xml_utils.load_docx_xml(p)
+    body = root.find("w:body", NS)
+    if body is None:
+        return False
+    norm_t = re.sub(r"\s+", "", clean_t)
+    for p_el in _top_paragraphs_before_first_table(body):
+        if _para_has_title_bookmark(p_el) or re.sub(r"\s+", "", _para_plain_text(p_el)) == norm_t:
+            body.remove(p_el)
+    body.insert(0, _make_script_title_paragraph(clean_t))
+    comments_root = docx_xml_utils.load_docx_comments_xml(p)
+    docx_xml_utils.save_docx_xml(p, p, root, ns_pairs, comments_root=comments_root)
+    return True
+
+
+def apply_script_title_to_outputs(
+    file_paths: Sequence[Union[str, Path]],
+    title: str,
+    log_fn: Optional[Callable[[str], None]] = None,
+) -> int:
+    """Apply `ensure_script_title_first_paragraph` to every `.docx` deliverable (reports are skipped)."""
+    if not (title or "").strip():
+        return 0
+    done = 0
+    for fp in file_paths or ():
+        if not fp:
+            continue
+        pp = Path(fp)
+        if pp.suffix.lower() != ".docx" or "报告" in pp.stem:
+            continue
+        try:
+            if ensure_script_title_first_paragraph(pp, title):
+                done += 1
+        except Exception as ex:
+            if log_fn:
+                log_fn(f"  ⚠️ 写入剧本题目失败（{pp.name}）：{ex}")
+    if done and log_fn:
+        log_fn(f"  🏷️ 已在 {done} 份输出文档正文最开头加入剧本/讲道稿题目：《{title.strip()}》")
+    return done
 
 
 def _postprocess_rendered_docx(
@@ -1294,6 +1507,7 @@ def run_step2_pipeline(
     exclude_blue_font: bool = False,
     write_neighbor_report: bool = True,
     source_doc_name: str = "",
+    script_title: Optional[str] = None,
 ) -> dict:
     _, use_hl, highlight_col1 = resolve_highlight_mode(highlight_mode, highlight_colors)
     highlight_colors = use_hl
@@ -1702,6 +1916,10 @@ def run_step2_pipeline(
             except Exception:
                 up_words, rv_words = 0, 0
 
+    # Carry the sermon / movie-script title (讲道稿排查神话 / 6A 底稿) into 发译者版 / 完整留底版 / 无改点版 (+UP/RV splits)
+    eff_script_title = script_title if script_title is not None else detect_script_doc_title(draft_p)
+    apply_script_title_to_outputs(saved_files, eff_script_title or "", log_fn=log_fn)
+
     neighbor_report_path = ""
     if write_neighbor_report and neighbor_warnings:
         neighbor_report_path = emit_neighbor_report_if_needed(
@@ -1900,6 +2118,9 @@ def _run_single_oneclick_pipeline(
         fallback_stem=inp_p.stem,
         source_docx_path=effective_input_p,
     )
+    script_title = detect_script_doc_title(inp_p)
+    if not script_title and effective_input_p != inp_p:
+        script_title = detect_script_doc_title(effective_input_p)
 
     tmp_draft_dir = str(create_ephemeral_workdir("scattered_rev_draft"))
     wdir1_str = ""
@@ -1975,6 +2196,7 @@ def _run_single_oneclick_pipeline(
             exclude_blue_font=bool(exclude_blue_font),
             write_neighbor_report=bool(write_reports),
             source_doc_name=inp_p.name,
+            script_title=script_title,
         )
         wdir2_str = str(r2.get("workdir") or "")
     finally:

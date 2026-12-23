@@ -89,6 +89,7 @@ from fellowship_processor import (
     run_fellowship_pipeline,
     split_whole_articles_by_reference_parts,
 )
+import fellowship_processor as _fel_proc_mod
 import lang_registry as _lang_reg_mod
 from lang_registry import (
     AUTO_COMBO_LABEL,
@@ -255,7 +256,7 @@ try:
 except ImportError:
     WorkbenchWebBridge = None  # type: ignore[assignment]
 
-RAW_APP_VERSION = "2.3.2"
+RAW_APP_VERSION = "2.3.3"
 APP_VERSION = f"v{RAW_APP_VERSION}"
 check_for_updates = getattr(_updater_mod, "check_for_updates", None)
 download_and_apply_update = getattr(_updater_mod, "download_and_apply_update", None)
@@ -280,6 +281,11 @@ from word_counter import (
     parse_doc_filename,
 )
 from win_dnd import WinFileDropManager, create_tk_root
+
+try:
+    from win_dnd import summarize_dropped_paths
+except ImportError:  # pragma: no cover - older win_dnd
+    summarize_dropped_paths = None  # type: ignore[assignment]
 
 UI_FONT_FAMILY = "PingFang SC" if sys.platform == "darwin" else "Microsoft YaHei UI"
 MONO_FONT_FAMILY = "Menlo" if sys.platform == "darwin" else "Consolas"
@@ -2146,7 +2152,7 @@ class SoftwareUpdateDialog(tk.Toplevel):
     def _start_download_and_apply(self):
         if self._busy or not isinstance(self.update_info, dict):
             return
-        if self.app.is_running:
+        if self.app._any_task_running():
             messagebox.showwarning(
                 "任务运行中",
                 "当前后台有文档整理任务正在运行，请等待任务完成后再执行自动更新重启。",
@@ -2316,8 +2322,10 @@ class ScatteredRevisionApp:
         _apply_app_window_icon(self.root)
         self._init_vars()
         self._load_settings()
+        self._install_sc1_remember_traces()
         self._build_ui()
         self._setup_drag_and_drop()
+        self._install_popup_overflow_guard()
         self._refresh_key_pool_badge()
         self._refresh_fav_summary()
         self._refresh_top_status_summary()
@@ -2438,6 +2446,9 @@ class ScatteredRevisionApp:
         self.sc1_exclude_blue_var = tk.BooleanVar(value=False)
         self.sc1_enable_dedup_var = tk.BooleanVar(value=False)
         self.sc1_dedup_dir_var = tk.StringVar(value="")
+        # 「记住当前路径」开关（默认关闭）：开启后记住 外文三语总库 / 核对最新中英底稿 / 关联未入库包查重 三栏
+        self.sc1_remember_paths_var = tk.BooleanVar(value=False)
+        self._sc1_remember_save_after_id: Optional[str] = None
 
         self.progress_var = tk.DoubleVar(value=0.0)
         self.stage_var = tk.StringVar(value="状态：就绪（请选择文档与目录后点击「一键输出定稿」）")
@@ -2880,6 +2891,10 @@ class ScatteredRevisionApp:
                 self._sync_sc1_hl_mode_vars()
                 self.sc1_export_raw_var.set(bool(cfg.get("sc1_export_raw", True)))
                 self.sc1_enable_ai_var.set(bool(cfg.get("sc1_enable_ai", True)))
+                # Tab 1「记住当前路径」：仅当用户主动开启时才恢复上次加载的三栏路径（默认关闭 = 每次启动空白）
+                self.sc1_remember_paths_var.set(self._as_strict_bool(cfg.get("sc1_remember_paths", False)))
+                if self.sc1_remember_paths_var.get():
+                    self._restore_sc1_remembered_paths(cfg.get("sc1_remembered_paths"))
 
                 self.fa_use_titles_var.set(bool(cfg.get("fa_use_titles", True)))
                 self.fa_balance_cols_var.set(bool(cfg.get("fa_balance_cols", True)))
@@ -2967,6 +2982,105 @@ class ScatteredRevisionApp:
         self._sync_rc_hl_mode_vars()
         self._save_settings()
 
+    # ---------------- Tab 1「记住当前路径」(外文三语总库 / 核对最新中英底稿 / 关联未入库包查重) ----------------
+
+    _SC1_REMEMBER_KEYS = (
+        ("library_dir", "library_dir_var"),
+        ("master_path", "sc1_master_path_var"),
+        ("sync_master", "sc1_sync_master_var"),
+        ("dedup_dir", "sc1_dedup_dir_var"),
+        ("enable_dedup", "sc1_enable_dedup_var"),
+    )
+
+    def _sc1_remember_active(self) -> bool:
+        var = getattr(self, "sc1_remember_paths_var", None)
+        try:
+            return bool(var.get()) if var is not None else False
+        except Exception:
+            return False
+
+    def _collect_sc1_remembered_paths(self) -> dict:
+        out: dict = {}
+        for key, attr in self._SC1_REMEMBER_KEYS:
+            var = getattr(self, attr, None)
+            if var is None:
+                continue
+            try:
+                val = var.get()
+            except Exception:
+                continue
+            out[key] = bool(val) if isinstance(var, tk.BooleanVar) else str(val or "").strip()
+        return out
+
+    @staticmethod
+    def _as_strict_bool(val, default: bool = False) -> bool:
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, (int, float)):
+            return bool(val)
+        if isinstance(val, str):
+            low = val.strip().lower()
+            if low in ("true", "1", "yes", "on"):
+                return True
+            if low in ("false", "0", "no", "off", ""):
+                return False
+        return default
+
+    def _restore_sc1_remembered_paths(self, data) -> None:
+        if not isinstance(data, dict):
+            return
+        for key, attr in self._SC1_REMEMBER_KEYS:
+            if key not in data:
+                continue
+            var = getattr(self, attr, None)
+            if var is None:
+                continue
+            try:
+                if isinstance(var, tk.BooleanVar):
+                    var.set(self._as_strict_bool(data.get(key), False))
+                else:
+                    var.set(str(data.get(key) or "").strip())
+            except Exception:
+                pass
+
+    def _install_sc1_remember_traces(self) -> None:
+        for _key, attr in self._SC1_REMEMBER_KEYS:
+            var = getattr(self, attr, None)
+            if var is not None:
+                try:
+                    var.trace_add("write", self._on_sc1_remembered_path_changed)
+                except Exception:
+                    pass
+
+    def _on_sc1_remembered_path_changed(self, *_args) -> None:
+        """用户手动修改/拖入/清空三栏路径时，若已开启「记住当前路径」则延迟合并落盘（只记当前加载的那一份）。"""
+        if not self._sc1_remember_active() or getattr(self, "_closing", False):
+            return
+        try:
+            if self._sc1_remember_save_after_id is not None:
+                self.root.after_cancel(self._sc1_remember_save_after_id)
+        except Exception:
+            pass
+        try:
+            self._sc1_remember_save_after_id = self.root.after(500, self._flush_sc1_remember_save)
+        except Exception:
+            self._sc1_remember_save_after_id = None
+
+    def _flush_sc1_remember_save(self) -> None:
+        self._sc1_remember_save_after_id = None
+        if not getattr(self, "_closing", False):
+            self._save_settings()
+
+    def _on_sc1_remember_toggled(self) -> None:
+        self._save_settings()
+        if self._sc1_remember_active():
+            self._append_log(
+                "📌 已开启「记住当前路径」：外文三语总库 / 核对最新中英底稿 / 关联未入库包查重 三栏将在批处理结束、切换重跑及下次启动时自动保留（手动修改后以新路径为准）。",
+                target_tab="main",
+            )
+        else:
+            self._append_log("📌 已关闭「记住当前路径」：下次启动三栏路径将保持空白。", target_tab="main")
+
     def _save_settings(self):
         raw_to_store = self._pool_multiline_text.strip() or "\n".join(self._get_all_keys_list())
         enc_token = ""
@@ -3010,6 +3124,8 @@ class ScatteredRevisionApp:
             "sc1_balance_cols": self.sc1_balance_cols_var.get(),
             "sc1_export_raw": self.sc1_export_raw_var.get(),
             "sc1_enable_ai": self.sc1_enable_ai_var.get(),
+            "sc1_remember_paths": self._sc1_remember_active(),
+            "sc1_remembered_paths": self._collect_sc1_remembered_paths() if self._sc1_remember_active() else {},
             "rc_enable_ai": self.rc_enable_ai_var.get(),
             "rc_balance_cols": self.rc_balance_cols_var.get(),
             "rc_dual_outputs": self.rc_dual_outputs_var.get(),
@@ -3584,12 +3700,14 @@ class ScatteredRevisionApp:
 
         if tab_key == "main":
             self.input_docx_var.set("")
-            self.library_dir_var.set("")
             self.output_dir_var.set("")
-            self.sc1_sync_master_var.set(False)
-            self.sc1_master_path_var.set("")
-            self.sc1_enable_dedup_var.set(False)
-            self.sc1_dedup_dir_var.set("")
+            if not self._sc1_remember_active():
+                # 未开启「记住当前路径」时保持原有行为：批处理结束 / 切换重跑时一并清空三栏路径
+                self.library_dir_var.set("")
+                self.sc1_sync_master_var.set(False)
+                self.sc1_master_path_var.set("")
+                self.sc1_enable_dedup_var.set(False)
+                self.sc1_dedup_dir_var.set("")
             self.sc1_exclude_blue_var.set(False)
             self.lang_var.set(AUTO_COMBO_LABEL)
             self.sc1_naming_mode_var.set("scattered")
@@ -3964,6 +4082,13 @@ class ScatteredRevisionApp:
             command=lambda: self._refresh_library_index_manual(self.library_dir_var.get(), target_tab="main"),
         )
         self.btn_refresh_lib.pack(side=tk.LEFT, padx=2)
+        self.chk_sc1_remember_paths = ttk.Checkbutton(
+            lib_btns,
+            text="记住当前路径",
+            variable=self.sc1_remember_paths_var,
+            command=self._on_sc1_remember_toggled,
+        )
+        self.chk_sc1_remember_paths.pack(side=tk.LEFT, padx=(6, 2))
 
         self.lbl_output_dir = ttk.Label(path_frame, text="输出保存目录：")
         self.lbl_output_dir.grid(row=2, column=0, sticky=tk.W, pady=2)
@@ -6351,7 +6476,18 @@ class ScatteredRevisionApp:
             if w is not None:
                 self.dnd.register_target(w, self._on_drop_ts_output_dir)
 
+        self.dnd.on_dispatched = self._on_classic_drop_dispatched
         self.dnd.install()
+
+    def _on_classic_drop_dispatched(self, paths: list[Path], _hit_widget=None) -> None:
+        """经典界面拖入反馈：在当前页「实时处理日志」写入本次拖入的文件/文件夹及其包含的文档数量。"""
+        if not callable(summarize_dropped_paths) or not paths:
+            return
+        try:
+            info = summarize_dropped_paths(paths)
+            self._append_log_any_tab(f"📂 本次拖入：{info.get('summary', '')}", self.active_tab_key)
+        except Exception:
+            pass
 
     def _on_drop_fallback(self, paths: list[Path]):
         if self.active_tab_key == "recolor":
@@ -7826,20 +7962,10 @@ class ScatteredRevisionApp:
                 self.fel_files.append(str(rp))
 
         if not self._fel_manual_order:
-            # Preserve subfolder grouping while natural-sorting parts (Part 0 ~ Part 10+) inside each folder/article group
-            grouped_tmp: dict[tuple[str, str], list[Path]] = {}
-            grp_order: list[tuple[str, str]] = []
-            for x in self.fel_files:
-                px = Path(x)
-                gk = extract_fellowship_article_group_key(px)
-                if gk not in grouped_tmp:
-                    grouped_tmp[gk] = []
-                    grp_order.append(gk)
-                grouped_tmp[gk].append(px)
-            sorted_ps: list[Path] = []
-            for gk in grp_order:
-                sorted_ps.extend(natural_sort_docx_paths(grouped_tmp[gk]))
-            self.fel_files = [str(p) for p in sorted_ps]
+            # 按「篇目分组 + Part 编号」确定性排序（与「按Part排序」按钮完全同一套逻辑）
+            self.fel_files = self._fel_part_sorted_files(self.fel_files)
+            sorted_ps = [Path(x) for x in self.fel_files]
+            grp_order = list(dict.fromkeys(self._fel_effective_group_keys(self.fel_files)))
         else:
             sorted_ps = [Path(x) for x in self.fel_files]
             grp_order = list(dict.fromkeys((os.path.normcase(str(p.parent.resolve())), "__manual__") for p in sorted_ps))
@@ -7929,24 +8055,142 @@ class ScatteredRevisionApp:
             self.fel_tri_prefix_var.set("")
         self._fel_refresh_previews()
 
+    def _fel_effective_part_num(self, fp_str: str) -> Optional[int]:
+        """Part 编号以列表「分篇号」列实际显示的编号为准（文档标题行优先，其次文件名）。"""
+        pnum = None
+        try:
+            pnum = self._fel_inspect_cached(fp_str).get("part_num")
+        except Exception:
+            pnum = None
+        if pnum is None:
+            try:
+                pnum = extract_part_num_from_filename(Path(fp_str).name)
+            except Exception:
+                pnum = None
+        try:
+            return int(pnum) if pnum is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    def _fel_effective_group_keys(self, files: list[str]) -> list[tuple[str, str]]:
+        """与合并管线 `group_fellowship_docs_for_merge` 一致：同一文件夹内「文件名篇目键」或「文档标题」任一相同即归为同一篇。"""
+        keys: list[tuple[str, str]] = []
+        title_to_key: dict[tuple[str, str], tuple[str, str]] = {}
+        for fp in files:
+            p = Path(fp)
+            bt = ""
+            try:
+                bt = str(self._fel_inspect_cached(fp).get("base_title") or "").strip()
+            except Exception:
+                bt = ""
+            try:
+                g_key = extract_fellowship_article_group_key(p, bt)
+            except Exception:
+                g_key = (os.path.normcase(str(p.parent)), p.stem.lower())
+            bt_norm = re.sub(r"[\s_\-—–《》“”\"']+", "", bt).lower()
+            if bt_norm and (g_key[0], bt_norm) in title_to_key:
+                g_key = title_to_key[(g_key[0], bt_norm)]
+            if bt_norm:
+                title_to_key.setdefault((g_key[0], bt_norm), g_key)
+            keys.append(g_key)
+        return keys
+
+    def _fel_part_sorted_files(self, files: list[str]) -> list[str]:
+        """
+        确定性「按 Part 排序」（与当前列表顺序无关，反复点击结果一致）：
+          1. 先按篇目分组（文件夹 + 篇目键/文档标题合并，避免 Part 1 文件名带「(修订)」等尾缀时被拆成另一组排到最后）；
+          2. 组内若每份文档都有互不重复的 Part 编号，则严格按编号 1→2→3→…→10+ 排序；
+             否则（大纲式 I./II. A. 等多级子节）按自然排序键（层级 → 未分part引言 → Part 编号）；
+          3. 组与组之间按文件夹路径、再按各组首篇的自然排序位置排列。
+        """
+        if not files:
+            return []
+        paths = [Path(x) for x in files]
+        try:
+            nat_rank = {str(p): i for i, p in enumerate(natural_sort_docx_paths(list(paths)))}
+        except Exception:
+            nat_rank = {str(p): i for i, p in enumerate(sorted(paths, key=lambda q: q.name.lower()))}
+        split_fn = getattr(_fel_proc_mod, "_split_stem_section_and_part", None)
+        tok_fn = getattr(_fel_proc_mod, "_tokenize_section_for_natural_sort", None)
+
+        group_keys = self._fel_effective_group_keys(files)
+        groups: dict[tuple[str, str], list[str]] = {}
+        for fp, gk in zip(files, group_keys):
+            groups.setdefault(gk, []).append(fp)
+
+        def _member_key(fp: str):
+            p = Path(fp)
+            eff = self._fel_effective_part_num(fp)
+            sec_tokens: list = []
+            if callable(split_fn) and callable(tok_fn):
+                try:
+                    sec_str, _fn_part = split_fn(p.name)
+                    sec_tokens = list(tok_fn(sec_str))
+                except Exception:
+                    sec_tokens = []
+            return (sec_tokens, 0 if eff is None else 1, eff if eff is not None else 0, nat_rank.get(str(p), 0), p.name.lower())
+
+        sorted_groups: list[tuple[tuple, list[str]]] = []
+        for gk, members in groups.items():
+            nums = [self._fel_effective_part_num(fp) for fp in members]
+            if len(members) > 1 and all(n is not None for n in nums) and len(set(nums)) == len(nums):
+                ordered = [fp for _n, fp in sorted(zip(nums, members), key=lambda t: (t[0], nat_rank.get(str(Path(t[1])), 0)))]
+            else:
+                try:
+                    ordered = sorted(members, key=_member_key)
+                except TypeError:
+                    ordered = sorted(members, key=lambda fp: nat_rank.get(str(Path(fp)), 0))
+            first_rank = min(nat_rank.get(str(Path(fp)), 0) for fp in members)
+            sorted_groups.append(((gk[0], first_rank), ordered))
+        sorted_groups.sort(key=lambda item: item[0])
+        out: list[str] = []
+        for _k, ordered in sorted_groups:
+            out.extend(ordered)
+        return out
+
     def _fel_auto_resort(self):
         if not self.fel_files:
             return
         self._fel_manual_order = False
-        grouped_tmp: dict[tuple[str, str], list[Path]] = {}
-        grp_order: list[tuple[str, str]] = []
-        for x in self.fel_files:
-            px = Path(x)
-            gk = extract_fellowship_article_group_key(px)
-            if gk not in grouped_tmp:
-                grouped_tmp[gk] = []
-                grp_order.append(gk)
-            grouped_tmp[gk].append(px)
-        sorted_ps: list[Path] = []
-        for gk in grp_order:
-            sorted_ps.extend(natural_sort_docx_paths(grouped_tmp[gk]))
-        self.fel_files = [str(p) for p in sorted_ps]
+        before = list(self.fel_files)
+        self.fel_files = self._fel_part_sorted_files(self.fel_files)
         self._fel_refresh_previews()
+        try:
+            self.fel_tree.selection_set(())
+        except Exception:
+            pass
+        moved = sum(1 for a, b in zip(before, self.fel_files) if a != b)
+        n_grp = len(set(self._fel_effective_group_keys(self.fel_files)))
+        self._append_log(
+            f"🔢 已按 Part 编号重新排序：共 {len(self.fel_files)} 份、{n_grp} 篇分组"
+            + (f"（调整了 {moved} 个位置）。" if moved else "（顺序已是正确的 Part 顺序）。"),
+            target_tab="fel",
+        )
+
+    def _fel_move_rows_to(self, indices: list[int], target: int) -> list[int]:
+        """将选中行整体移动到插入位置 `target`（0..n，按移动前的列表索引计），返回移动后新的索引。"""
+        n = len(self.fel_files)
+        picks = sorted({int(i) for i in indices if 0 <= int(i) < n})
+        if not picks:
+            return []
+        target = max(0, min(n, int(target)))
+        moved_items = [self.fel_files[i] for i in picks]
+        pick_set = set(picks)
+        remaining = [fp for j, fp in enumerate(self.fel_files) if j not in pick_set]
+        adj_target = target - sum(1 for i in picks if i < target)
+        adj_target = max(0, min(len(remaining), adj_target))
+        new_list = remaining[:adj_target] + moved_items + remaining[adj_target:]
+        new_idx = list(range(adj_target, adj_target + len(moved_items)))
+        if new_list != self.fel_files:
+            self.fel_files = new_list
+            self._fel_manual_order = True
+            self._fel_refresh_previews()
+        try:
+            self.fel_tree.selection_set([str(i) for i in new_idx])
+            self.fel_tree.see(str(new_idx[0]))
+        except Exception:
+            pass
+        return new_idx
 
     def _fel_move_up(self):
         sel = sorted(int(iid) for iid in self.fel_tree.selection() if str(iid).isdigit())
@@ -8220,12 +8464,24 @@ class ScatteredRevisionApp:
                     warn_list = "\n".join(f"• {x}" for x in failed_ai)
                     warn_block += f"\n\n⚠️ 以下段落因模型接口繁忙暂未调用 AI 对齐段内局部样式（其余全部已完成导出，建议在 Word 中核对该行）：\n{warn_list}"
                 self.log_queue.put(("done", (True, f"整理/合并完成！共输出 {len(saved)} 份文档（修订: 关闭）", "fel")))
+                # 完整输出清单与批注/AI 提醒全部写入主窗口「实时处理日志」，弹窗只给 3~4 行极简摘要（防止 Mac 上超长弹窗溢出屏幕无法关闭）
+                if warn_block:
+                    self._log(warn_block.strip("\n"), target_tab="fel")
+                notes: list[str] = []
+                if retained_cmts:
+                    notes.append(f"📌 {len(retained_cmts)} 处批注待复核")
+                if failed_ai:
+                    notes.append(f"⚠️ {len(failed_ai)} 段未完成 AI 对齐")
+                out_dir_disp = str(Path(saved[0]).parent) if saved else out_dir
                 self.log_queue.put(
                     (
                         "popup_info",
                         (
                             "分part稿整理/合并完成",
-                            f"前缀：{res['tri_prefix']}\n已输出 {len(saved)} 份定稿文档（横向 A4 · 修订已关闭）：\n\n{files_str}{warn_block}",
+                            f"已输出 {len(saved)} 份定稿文档（前缀：{res['tri_prefix']}，横向 A4 · 修订已关闭）"
+                            + (f"；{'；'.join(notes)}" if notes else "")
+                            + f"\n输出目录：{out_dir_disp}\n完整文件清单与提醒明细已写入主窗口「实时处理日志」。",
+                            "fel",
                         ),
                     )
                 )
@@ -8372,15 +8628,24 @@ class ScatteredRevisionApp:
                 folders = res.get("article_folders") or []
                 unmatched = res.get("unmatched_articles") or []
                 unm_note = ("\n\n⚠️ 未匹配到参考分part组的篇目：\n" + "\n".join(f"• {u}" for u in unmatched)) if unmatched else ""
-                folders_str = "\n".join(folders[:15])
+                folders_str = "\n".join(folders)
                 summary = f"批量拆 part 完成！成功拆分 {len(folders)} 篇（共生成 {len(saved)} 份分part文档）"
                 self._log(f"🎉 {summary}", target_tab="fel")
+                if folders_str:
+                    self._log(f"📁 输出子文件夹（{len(folders)} 个）：\n{folders_str}", target_tab="fel")
+                if saved:
+                    self._log("📄 生成的分part文档：\n" + "\n".join(str(x) for x in saved), target_tab="fel")
+                if unm_note:
+                    self._log(unm_note.strip("\n"), target_tab="fel")
                 self.log_queue.put(("done", (True, summary, "fel")))
                 self.log_queue.put((
                     "popup_info",
                     (
                         "批量拆 part 完成",
-                        f"{summary}\n\n输出子文件夹：\n{folders_str}{unm_note}",
+                        f"{summary}"
+                        + (f"\n⚠️ {len(unmatched)} 篇未匹配到参考分part组" if unmatched else "")
+                        + f"\n输出目录：{out_d}\n完整子文件夹与文件清单已写入主窗口「实时处理日志」。",
+                        "fel",
                     ),
                 ))
             except Exception as ex:
@@ -8928,9 +9193,11 @@ class ScatteredRevisionApp:
     def _clear_log(self):
         self.log_text.delete("1.0", tk.END)
 
-    def _on_clear_all_caches(self):
-        _panel_running = any(
-            getattr(getattr(self, _pa, None), "_running", False)
+    def _any_task_running(self) -> bool:
+        if bool(getattr(self, "is_running", False)):
+            return True
+        return any(
+            bool(getattr(getattr(self, _pa, None), "_running", False))
             for _pa in (
                 "ingest_panel",
                 "hymn_rev_panel",
@@ -8940,7 +9207,9 @@ class ScatteredRevisionApp:
                 "book_update_panel",
             )
         )
-        if self.is_running or _panel_running:
+
+    def _on_clear_all_caches(self):
+        if self._any_task_running():
             messagebox.showwarning("任务执行中", "当前正在后台处理文稿，请等待任务完成后再点击「清理缓存」。")
             return
 
@@ -9107,6 +9376,115 @@ class ScatteredRevisionApp:
             if not self._closing and self.root.winfo_exists():
                 self._timer_after_id = self.root.after(500, self._tick_elapsed_timer)
 
+    # ---------------- Concise Completion Popups (detail goes to the main log panel) ----------------
+
+    _APP_LOG_ATTRS = {
+        "main": "log_text",
+        "recolor": "rc_log_text",
+        "fa": "fa_log_text",
+        "dd": "dd_log_text",
+        "wc": "wc_log_text",
+        "fel": "fel_log_text",
+        "quote_check": "sm_log_text",
+        "typeset": "ts_log_text",
+    }
+    _PANEL_TAB_ATTRS = {
+        "ingest": "ingest_panel",
+        "book_update": "book_update_panel",
+        "hymn_rev": "hymn_rev_panel",
+        "hymn_ingest": "hymn_ingest_panel",
+        "movie_suite": "movie_panel",
+        "quality_suite": "quality_panel",
+    }
+    POPUP_MAX_LINES = 6
+    POPUP_MAX_CHARS = 420
+    POPUP_KEEP_LINES = 4
+
+    def _read_tab_log_text(self, tab_key: str | None) -> str:
+        tw = None
+        if tab_key in self._PANEL_TAB_ATTRS:
+            tw = getattr(getattr(self, self._PANEL_TAB_ATTRS[tab_key], None), "log_box", None)
+        else:
+            tw = getattr(self, self._APP_LOG_ATTRS.get(tab_key or "main", "log_text"), None)
+        if tw is None:
+            return ""
+        try:
+            return str(tw.get("1.0", "end-1c"))
+        except Exception:
+            return ""
+
+    def _append_log_any_tab(self, msg: str, tab_key: str | None) -> None:
+        if tab_key in self._PANEL_TAB_ATTRS:
+            panel = getattr(self, self._PANEL_TAB_ATTRS[tab_key], None)
+            fn = getattr(panel, "_append_log", None)
+            if callable(fn):
+                try:
+                    fn(msg)
+                    return
+                except Exception:
+                    pass
+        self._append_log(msg, target_tab=tab_key if tab_key in self._APP_LOG_ATTRS else "main")
+
+    def _condense_popup_text(self, title: str, text: str, tab_key: str | None = None) -> str:
+        """
+        Keep popups to at most ~4 short lines (idempotent if called more than once). Any detail lines
+        that are not already present in the tab's「实时处理日志」are appended there, so long output lists
+        never overflow the screen (macOS `messagebox` dialogs that grow taller than the display cannot be closed).
+        """
+        txt = str(text or "")
+        if "已写入主窗口「实时处理日志」" in txt:
+            return txt
+        lines = txt.splitlines()
+        if len(lines) <= self.POPUP_MAX_LINES and len(txt) <= self.POPUP_MAX_CHARS:
+            return txt
+        tab = tab_key or getattr(self, "active_tab_key", "main") or "main"
+        non_empty = [ln for ln in lines if ln.strip()]
+        keep: list[str] = []
+        for ln in non_empty[: self.POPUP_KEEP_LINES]:
+            s = ln.strip()
+            keep.append(s if len(s) <= 84 else s[:82] + "…")
+        omitted = max(0, len(non_empty) - len(keep))
+        try:
+            existing = self._read_tab_log_text(tab)
+            missing = [ln for ln in non_empty if ln.strip() and ln.strip() not in existing]
+            if missing:
+                self._append_log_any_tab(f"📋 【{title or '提示'}】完整明细：\n" + "\n".join(missing), tab)
+        except Exception:
+            pass
+        tail = (
+            f"……（其余 {omitted} 行明细已写入主窗口「实时处理日志」，可在日志中查看/复制）"
+            if omitted
+            else "（完整内容已写入主窗口「实时处理日志」）"
+        )
+        return "\n".join(keep) + "\n" + tail
+
+    def _install_popup_overflow_guard(self) -> None:
+        """Clamp every `messagebox` dialog (all tabs, all panels, all platforms)."""
+        if getattr(messagebox, "_srt_overflow_guard", False):
+            return
+        for fn_name in ("showinfo", "showwarning", "showerror", "askyesno", "askokcancel"):
+            orig = getattr(messagebox, fn_name, None)
+            if not callable(orig):
+                continue
+
+            def _make(orig_fn):
+                def _guarded(title=None, message=None, **kw):
+                    if message is not None:
+                        try:
+                            message = self._condense_popup_text(str(title or ""), str(message), tab_key=None)
+                        except Exception:
+                            pass
+                    return orig_fn(title, message, **kw)
+
+                _guarded.__wrapped__ = orig_fn  # type: ignore[attr-defined]
+                return _guarded
+
+            setattr(messagebox, fn_name, _make(orig))
+        try:
+            messagebox._srt_overflow_guard = True  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
     def _append_log(self, msg: str, target_tab: str | None = None):
         if not msg:
             return
@@ -9254,11 +9632,15 @@ class ScatteredRevisionApp:
                                 if go_cfg:
                                     self._switch_tab("settings")
                     elif kind == "popup_info":
-                        title, text = payload
-                        messagebox.showinfo(title, redact_secrets(str(text), extra_secret=all_secs))
+                        title, text = payload[0], payload[1]
+                        p_tab = payload[2] if len(payload) > 2 else getattr(self, "_running_tab_key", None)
+                        safe_txt = redact_secrets(str(text), extra_secret=all_secs)
+                        messagebox.showinfo(title, self._condense_popup_text(title, safe_txt, tab_key=p_tab))
                     elif kind == "popup_error":
-                        title, text = payload
-                        messagebox.showerror(title, redact_secrets(str(text), extra_secret=all_secs))
+                        title, text = payload[0], payload[1]
+                        p_tab = payload[2] if len(payload) > 2 else getattr(self, "_running_tab_key", None)
+                        safe_txt = redact_secrets(str(text), extra_secret=all_secs)
+                        messagebox.showerror(title, self._condense_popup_text(title, safe_txt, tab_key=p_tab))
                 except Exception as inner_ex:
                     self._append_log(f"❌ 界面队列处理异常：{_format_exception_concise(inner_ex)}")
         finally:
@@ -10582,8 +10964,8 @@ def _run_frozen_self_test() -> int:
     from ai_client import format_friendly_api_error as _ai_friendly_err
     from ai_client import local_align_col3_spans
 
-    if RAW_APP_VERSION != "2.3.2":
-        raise RuntimeError(f"RAW_APP_VERSION expected '2.3.2', got {RAW_APP_VERSION!r}")
+    if RAW_APP_VERSION != "2.3.3":
+        raise RuntimeError(f"RAW_APP_VERSION expected '2.3.3', got {RAW_APP_VERSION!r}")
 
     is_frozen = bool(getattr(sys, "frozen", False))
     if is_frozen and hasattr(sys, "_MEIPASS"):
@@ -10778,7 +11160,7 @@ def _run_frozen_self_test() -> int:
             raise RuntimeError("pipeline.resolve_sc1_input_docx_list missing in self-test")
 
         upd_ver = str(getattr(_upd_test, "APP_VERSION", "")).lstrip("vV")
-        expected_vers = ("2.3.2",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0", "2.0.1", "2.0.2", "2.0.3", "2.0.4", "2.0.5", "2.0.6", "2.0.7", "2.0.8", "2.0.9", "2.1.0", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.1.9", "2.2.0", "2.2.1", "2.2.2", "2.2.3", "2.2.4", "2.3.0", "2.3.1", "2.3.2")
+        expected_vers = ("2.3.3",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0", "2.0.1", "2.0.2", "2.0.3", "2.0.4", "2.0.5", "2.0.6", "2.0.7", "2.0.8", "2.0.9", "2.1.0", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.1.9", "2.2.0", "2.2.1", "2.2.2", "2.2.3", "2.2.4", "2.3.0", "2.3.1", "2.3.2", "2.3.3")
         if upd_ver not in expected_vers:
             raise RuntimeError(f"updater.APP_VERSION mismatch: {getattr(_upd_test, 'APP_VERSION', None)!r}")
         if is_frozen or (base_d / "typeset_registrar.py").is_file():

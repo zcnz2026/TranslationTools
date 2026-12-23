@@ -73,7 +73,7 @@
 
   // ---------------- Live Client State ----------------
   let S = {
-    version: "2.3.2",
+    version: "2.3.3",
     active_tab: "main",
     any_running: false,
     running_flags: {},
@@ -99,6 +99,9 @@
   let renderedRouteSig = "";
   const tableSignatures = {};
   const tableSelections = { rc: new Set(), dd: new Set(), wc: new Set(), fel: new Set(), fel_split: new Set(), hi_preview: new Set() };
+  const lastBackendSelections = {};
+  const lastLocalEdit = {};
+  let rowDrag = null;
   const logSignatures = {};
   const pendingDebounces = new Map();
   const runTimers = {};
@@ -122,8 +125,8 @@
     }
   }
 
-  function postDropToHost(zone, fileList) {
-    const payload = { type: "file_drop", zone: zone };
+  function postDropToHost(zone, fileList, label) {
+    const payload = { type: "file_drop", zone: zone, label: label || "" };
     const wv = window.chrome && window.chrome.webview;
     if (wv && typeof wv.postMessageWithAdditionalObjects === "function") {
       wv.postMessageWithAdditionalObjects(payload, Array.from(fileList || []));
@@ -156,6 +159,7 @@
     if (!S.vars[scope]) S.vars[scope] = {};
     S.vars[scope][name] = value;
     const key = "var:" + scope + ":" + name;
+    lastLocalEdit[key] = Date.now();
     if (pendingDebounces.has(key)) clearTimeout(pendingDebounces.get(key).timer);
     const fn = () => {
       pendingDebounces.delete(key);
@@ -167,6 +171,7 @@
   function sendTextDebounced(name, value) {
     S.texts[name] = value;
     const key = "txt:" + name;
+    lastLocalEdit[key] = Date.now();
     if (pendingDebounces.has(key)) clearTimeout(pendingDebounces.get(key).timer);
     const fn = () => {
       pendingDebounces.delete(key);
@@ -185,6 +190,14 @@
     window.sendAction(cmd, { indices: sel });
     if (cmd.indexOf("remove") >= 0 || cmd.indexOf("clear") >= 0) {
       tableSelections[tableId] = new Set();
+    } else if (sel.length && /_move_(up|down)$/.test(cmd)) {
+      // Optimistically follow the moved rows so rapid repeated clicks keep moving the SAME item
+      const total = ((S.tables && S.tables[tableId]) || []).length;
+      const up = /_move_up$/.test(cmd);
+      if ((up && sel[0] > 0) || (!up && sel[sel.length - 1] < total - 1)) {
+        tableSelections[tableId] = new Set(sel.map((i) => (up ? i - 1 : i + 1)));
+        applyRowSelectionClasses(tableId);
+      }
     }
   };
 
@@ -205,7 +218,7 @@
   // ---------------- Reusable Standardized UI Builders ----------------
   function buildDropZone(zone, text, clickCmd) {
     const clickAttr = clickCmd ? `onclick="sendAction('${esc(clickCmd)}')"` : "";
-    return `<div class="drop-zone" data-drop-zone="${esc(zone)}" ${clickAttr}>
+    return `<div class="drop-zone" data-drop-zone="${esc(zone)}" data-drop-label="智能识别区（自动归位到对应栏位）" ${clickAttr}>
       ${ICONS.upload}
       <span>${esc(text)}</span>
     </div>`;
@@ -213,7 +226,7 @@
 
   function buildPathRow(opts) {
     const reqHtml = opts.required ? `<span class="req-star">*</span>` : (opts.optional ? `<span class="opt-tag">可选</span>` : "");
-    const dropAttr = opts.zone ? `data-drop-zone="${esc(opts.zone)}"` : "";
+    const dropAttr = opts.zone ? `data-drop-zone="${esc(opts.zone)}" data-drop-label="${esc(opts.label)}"` : "";
     const enAttr = opts.enableIf ? `data-enable-if="${esc(opts.enableIf)}"` : "";
     let labelCell = `<div class="form-label">${esc(opts.label)} ${reqHtml}</div>`;
     if (opts.checkVar) {
@@ -266,12 +279,13 @@
     return `<div class="seg-tabs" role="tablist" aria-label="子功能切换">${btns}</div>`;
   }
 
-  function buildTable(tableId, headers, dropZone, emptyText, listName) {
+  function buildTable(tableId, headers, dropZone, emptyText, listName, extra) {
     const ths = headers.map((h) => `<th scope="col">${esc(h)}</th>`).join("");
     const dz = dropZone ? `data-drop-zone="${esc(dropZone)}"` : "";
     const ln = listName ? `data-list-name="${esc(listName)}"` : "";
+    const rc = extra && extra.reorderCmd ? `data-reorder-cmd="${esc(extra.reorderCmd)}"` : "";
     return `<div class="table-wrap" tabindex="0" role="region" aria-label="${esc(tableId)} 列表" ${dz}>
-      <table class="data-table" data-table-id="${esc(tableId)}" data-empty-text="${esc(emptyText || "暂无数据，支持直接拖入文件或文件夹")}" ${ln}>
+      <table class="data-table" data-table-id="${esc(tableId)}" data-empty-text="${esc(emptyText || "暂无数据，支持直接拖入文件或文件夹")}" ${ln} ${rc}>
         <thead><tr>${ths}</tr></thead>
         <tbody></tbody>
       </table>
@@ -326,6 +340,9 @@
       <div class="card">
         <div class="card-hdr">
           <div class="card-title">1. 文件与总库路径 <span class="card-sub">支持一键混拖对比修订稿、外文三语总库文件夹与输出目录</span></div>
+          <span title="开启后：「外文三语总库」「核对最新中英底稿」「关联未入库包查重」三栏当前加载的路径（及勾选状态）会在批处理结束、切换重跑和下次启动时自动保留，直到您手动修改或关闭此开关。">
+            ${buildCheck("app", "sc1_remember_paths_var", "记住当前路径（总库 / 底稿 / 查重包）")}
+          </span>
         </div>
         ${buildDropZone("sc1_smart", "将「对比修订稿 (.docx / 文件夹) + 外文三语总库目录 + 输出目录」拖入此处自动归位", "sc1_browse_input_file")}
         <div class="form-stack">
@@ -715,7 +732,7 @@
         ${subBar}
         <div class="card">
           <div class="card-hdr">
-            <div class="card-title">1. 待整理 / 合并的分part稿列表</div>
+            <div class="card-title">1. 待整理 / 合并的分part稿列表 <span class="card-sub">可按住任意行上下拖动调整合并顺序</span></div>
             <div style="display:flex;flex-wrap:wrap;gap:5px;">
               <button type="button" class="btn btn-sm" onclick="sendAction('fel_add_folder')">选择目录</button>
               <button type="button" class="btn btn-sm" onclick="sendAction('fel_add_files')">选择文件</button>
@@ -727,7 +744,7 @@
             </div>
           </div>
           ${buildDropZone("fel_smart", "拖入分篇文件夹（支持多篇父目录自动分组）或含多 Part 表格的 .docx 稿件", "fel_add_folder")}
-          ${buildTable("fel", ["排序", "原文档名", "分篇号", "表格行数", "预计输出文件名"], "fel_smart", "尚未载入分part文档", "fel_files")}
+          ${buildTable("fel", ["排序", "原文档名", "分篇号", "表格行数", "预计输出文件名"], "fel_smart", "尚未载入分part文档", "fel_files", { reorderCmd: "fel_reorder" })}
           <div class="summary-bar" data-bind-text="app:fel_summary_var"></div>
         </div>
 
@@ -1128,14 +1145,18 @@
       ctaCmd = "m9b_run";
       bodyCard = `<div class="card">
         <div class="card-hdr"><div class="card-title">9B. 音频稿实质性改点对比</div></div>
-        ${buildDropZone("m9b_smart", "拖入音频稿剧本 (.xlsx/.docx 或 Google 链接)、最新总库目录与输出目录", "m9b_pick_script")}
+        ${buildDropZone("m9b_smart", "拖入音频稿剧本 (.xlsx/.docx 或 Google 链接)、最新总库目录、外文三语稿总库与输出目录", "m9b_pick_script")}
         <div class="form-stack">
           ${buildPathRow({ scope: "movie", label: "音频稿剧本", required: true, varName: "m9b_script_var", zone: "m9b_script", placeholder: "本地 .xlsx/.docx 或 Google 链接...", buttons: [{ label: "选择文件", cmd: "m9b_pick_script" }] })}
           ${buildPathRow({ scope: "movie", label: "最新总库目录", required: true, varName: "m9b_lib_var", zone: "m9b_lib", buttons: [{ label: "选择目录", cmd: "m9b_pick_lib_dir" }] })}
+          ${buildPathRow({ scope: "movie", label: "外文三语稿总库", optional: true, varName: "m9b_trilingual_lib_var", zone: "m9b_trilingual_lib", placeholder: "可选：选入或拖入外文三语稿总库目录（用于导出中英外段落 / 对应三语稿）...", buttons: [{ label: "选择目录", cmd: "m9b_pick_trilingual_lib_dir" }] })}
           ${buildPathRow({ scope: "movie", label: "对比表输出目录", required: true, varName: "m9b_out_var", zone: "m9b_out", buttons: [{ label: "选择目录", cmd: "m9b_pick_out_dir" }] })}
         </div>
         <div class="opts-row" style="margin-top:9px;">
           ${buildCheck("movie", "m9b_ignore_punct_var", "过滤纯标点 / 引号 / 空格 / 大小写差异（仅保留实质性英文改点供审核）")}
+        </div>
+        <div class="opts-row">
+          ${buildCheck("movie", "m9b_export_para_docs_var", "同步导出 3 份段落 Word（电影用到的中英外段落 / 全部中英底稿标色 / 对应三语稿）")}
         </div>
       </div>`;
     }
@@ -1503,11 +1524,14 @@
         } else {
           const selSet = tableSelections[tid] || new Set();
           const listName = tbl.getAttribute("data-list-name") || "";
+          const reorderCmd = tbl.getAttribute("data-reorder-cmd") || "";
           tbody.innerHTML = rows.map((r, idx) => {
             const isSel = selSet.has(idx);
             const tds = r.map((cell) => `<td title="${esc(cell)}">${esc(cell)}</td>`).join("");
-            return `<tr data-row-idx="${idx}" class="${isSel ? "selected" : ""}">${tds}</tr>`;
+            const dragAttr = reorderCmd ? ` draggable="true" title="按住拖动可调整顺序"` : "";
+            return `<tr data-row-idx="${idx}" class="${isSel ? "selected" : ""}${reorderCmd ? " row-draggable" : ""}"${dragAttr}>${tds}</tr>`;
           }).join("");
+          if (reorderCmd) bindRowReorder(tbl, tid, reorderCmd);
 
           tbody.querySelectorAll("tr[data-row-idx]").forEach((tr) => {
             const idx = Number(tr.getAttribute("data-row-idx"));
@@ -1644,7 +1668,7 @@
       const val = getVar(scope, name, el.type === "checkbox" ? false : "");
       if (el.type === "checkbox") {
         el.checked = Boolean(val);
-      } else if (document.activeElement !== el) {
+      } else if (!isUserActivelyEditing(el, "var:" + scope + ":" + name)) {
         const strVal = String(val == null ? "" : val);
         if (el.value !== strVal) el.value = strVal;
       }
@@ -1658,8 +1682,8 @@
     });
 
     vp.querySelectorAll("textarea[data-text-bind]").forEach((el) => {
-      if (document.activeElement === el) return;
       const name = el.getAttribute("data-text-bind");
+      if (isUserActivelyEditing(el, "txt:" + name)) return;
       const val = String((S.texts && S.texts[name]) || "");
       if (el.value !== val) el.value = val;
     });
@@ -1671,9 +1695,42 @@
     });
 
     patchConditionalStates();
+    adoptBackendSelections();
     patchTables(vp);
     patchProgressAndCta(vp);
     patchLogs(vp);
+  }
+
+  // A focused field is only protected from backend refresh while the user is REALLY typing in it.
+  // (Previously any focused <input> was skipped, so a path dropped/picked while the caret sat in the
+  //  box never appeared on screen and users could not tell whether the drop worked.)
+  function isUserActivelyEditing(el, key) {
+    if (document.activeElement !== el) return false;
+    if (pendingDebounces.has(key)) return true;
+    const t = lastLocalEdit[key] || 0;
+    return Date.now() - t < 1500;
+  }
+
+  function adoptBackendSelections() {
+    const sels = (S && S.selections) || {};
+    Object.keys(sels).forEach((tid) => {
+      const arr = Array.isArray(sels[tid]) ? sels[tid].map(Number) : [];
+      const sig = JSON.stringify(arr);
+      if (lastBackendSelections[tid] !== sig) {
+        lastBackendSelections[tid] = sig;
+        if (arr.length || (tableSelections[tid] && tableSelections[tid].size)) {
+          tableSelections[tid] = new Set(arr);
+          applyRowSelectionClasses(tid);
+        }
+      }
+    });
+  }
+
+  function applyRowSelectionClasses(tid) {
+    const set = tableSelections[tid] || new Set();
+    document.querySelectorAll(`table[data-table-id="${tid}"] tbody tr[data-row-idx]`).forEach((rowEl) => {
+      rowEl.classList.toggle("selected", set.has(Number(rowEl.getAttribute("data-row-idx"))));
+    });
   }
 
   function syncAll() {
@@ -1690,6 +1747,7 @@
       vp.innerHTML = fn();
       vp.scrollTop = 0;
       bindViewportInputs(vp);
+      enhanceDropTargets(vp);
     }
     patchPageValues();
     if (activeModalKind === "lang") renderLangModalBody();
@@ -1997,52 +2055,326 @@
     box.innerHTML = statusHtml;
   }
 
-  // ---------------- Global HTML5 Drag-and-Drop Wiring ----------------
+  // ---------------- Table Row Drag Reordering (分part列表鼠标拖动排序) ----------------
+  function clearRowDropMarks(tbody) {
+    (tbody || document).querySelectorAll("tr.row-drop-before, tr.row-drop-after, tr.row-dragging").forEach((r) => {
+      r.classList.remove("row-drop-before", "row-drop-after");
+    });
+  }
+
+  function bindRowReorder(tbl, tid, reorderCmd) {
+    const tbody = tbl.querySelector("tbody");
+    if (!tbody) return;
+    tbody.querySelectorAll("tr[data-row-idx]").forEach((tr) => {
+      tr.addEventListener("dragstart", (ev) => {
+        const idx = Number(tr.getAttribute("data-row-idx"));
+        let set = tableSelections[tid] || new Set();
+        if (!set.has(idx)) {
+          set = new Set([idx]);
+          tableSelections[tid] = set;
+          applyRowSelectionClasses(tid);
+        }
+        const indices = Array.from(set).sort((a, b) => a - b);
+        rowDrag = { tid: tid, cmd: reorderCmd, indices: indices, target: -1 };
+        tbody.querySelectorAll("tr[data-row-idx]").forEach((r) => {
+          r.classList.toggle("row-dragging", set.has(Number(r.getAttribute("data-row-idx"))));
+        });
+        if (ev.dataTransfer) {
+          ev.dataTransfer.effectAllowed = "move";
+          try { ev.dataTransfer.setData("text/x-row-reorder", String(idx)); } catch (_e) { /* ignore */ }
+        }
+      });
+      tr.addEventListener("dragover", (ev) => {
+        if (!rowDrag || rowDrag.tid !== tid) return;
+        ev.preventDefault();
+        if (ev.dataTransfer) ev.dataTransfer.dropEffect = "move";
+        const rect = tr.getBoundingClientRect();
+        const idx = Number(tr.getAttribute("data-row-idx"));
+        const after = ev.clientY > rect.top + rect.height / 2;
+        const target = after ? idx + 1 : idx;
+        if (rowDrag.target !== target) {
+          rowDrag.target = target;
+          clearRowDropMarks(tbody);
+          tr.classList.add(after ? "row-drop-after" : "row-drop-before");
+        }
+      });
+      tr.addEventListener("drop", (ev) => {
+        if (!rowDrag || rowDrag.tid !== tid) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        const info = rowDrag;
+        rowDrag = null;
+        clearRowDropMarks(tbody);
+        tbody.querySelectorAll("tr.row-dragging").forEach((r) => r.classList.remove("row-dragging"));
+        const target = info.target;
+        if (target < 0) return;
+        const n = info.indices.length;
+        const first = info.indices[0];
+        const contiguous = info.indices[n - 1] - first === n - 1;
+        if (contiguous && target >= first && target <= first + n) return;  // dropped onto itself
+        const adj = target - info.indices.filter((i) => i < target).length;
+        tableSelections[tid] = new Set(info.indices.map((_v, k) => adj + k));
+        window.sendAction(info.cmd, { indices: info.indices, target: target });
+      });
+      tr.addEventListener("dragend", () => {
+        rowDrag = null;
+        clearRowDropMarks(tbody);
+        tbody.querySelectorAll("tr.row-dragging").forEach((r) => r.classList.remove("row-dragging"));
+      });
+    });
+  }
+
+  // ---------------- Non-Blocking Corner Toasts ----------------
+  function ensureToastHost() {
+    let host = document.getElementById("toastHost");
+    if (!host) {
+      host = document.createElement("div");
+      host.id = "toastHost";
+      host.className = "toast-host";
+      host.setAttribute("role", "status");
+      host.setAttribute("aria-live", "polite");
+      document.body.appendChild(host);
+    }
+    return host;
+  }
+
+  function showToast(level, title, message, opts) {
+    const o = opts || {};
+    const host = ensureToastHost();
+    let el = o.id ? document.getElementById(o.id) : null;
+    if (!el) {
+      el = document.createElement("div");
+      if (o.id) el.id = o.id;
+      host.appendChild(el);
+    }
+    const lines = String(message || "").split(/\r?\n/).filter((x) => x.trim());
+    const shown = lines.slice(0, 4);
+    const more = lines.length > 4 ? `<div class="toast-more">…其余 ${lines.length - 4} 行详见下方「实时处理日志」</div>` : "";
+    el.className = `toast toast-${level || "info"}`;
+    el.innerHTML = `<div class="toast-hdr"><span class="toast-dot"></span><span class="toast-title">${esc(title || "提示")}</span>
+      <button type="button" class="toast-x" aria-label="关闭提示">×</button></div>
+      ${shown.length ? `<div class="toast-body">${shown.map((ln) => `<div>${esc(ln)}</div>`).join("")}</div>` : ""}${more}`;
+    const close = () => {
+      el.classList.add("toast-out");
+      setTimeout(() => { if (el.parentNode) el.parentNode.removeChild(el); }, 220);
+    };
+    el.querySelector(".toast-x").addEventListener("click", close);
+    if (el._toastTimer) clearTimeout(el._toastTimer);
+    const ms = o.timeout == null ? 5200 : o.timeout;
+    if (ms > 0) el._toastTimer = setTimeout(close, ms);
+    while (host.children.length > 4) host.removeChild(host.firstChild);
+    return el;
+  }
+
+  // ---------------- Global HTML5 File Drag-and-Drop (拖放引导 + 加载反馈) ----------------
   function resolveDropZoneEl(target) {
     return target && target.closest ? target.closest("[data-drop-zone]") : null;
   }
 
+  function dropLabelFor(el) {
+    if (!el) return "当前页面（智能识别归位）";
+    const explicit = el.getAttribute("data-drop-label");
+    if (explicit) return explicit;
+    if (el.classList.contains("nav-item")) return `「${(el.textContent || "").trim()}」页面（自动切换并智能识别）`;
+    const card = el.closest(".card");
+    const cardTitleEl = card ? card.querySelector(".card-title") : null;
+    const cardTitle = cardTitleEl ? (cardTitleEl.childNodes[0] ? String(cardTitleEl.childNodes[0].textContent || "") : String(cardTitleEl.textContent || "")).trim().replace(/^\d+\.\s*/, "") : "";
+    if (el.tagName === "TEXTAREA") {
+      const ph = (el.getAttribute("placeholder") || "").trim();
+      const shortPh = ph.split(/[，,。\n]/)[0].replace(/^(?:请)?(?:输入|粘贴|拖入|每行)/, "").trim().slice(0, 22);
+      return shortPh ? `${shortPh}（文本框）` : (cardTitle ? `${cardTitle}（文本框）` : "文本列表框");
+    }
+    if (el.classList.contains("table-wrap")) return cardTitle ? `${cardTitle}` : "文件列表";
+    if (el.tagName === "INPUT") {
+      const ph = el.getAttribute("placeholder") || "";
+      return ph ? ph.replace(/[.。…]+$/, "").slice(0, 26) : "该输入框";
+    }
+    return cardTitle ? `${cardTitle}（智能识别）` : "当前页面（智能识别归位）";
+  }
+
+  // Widen the effective drop area: every config card that owns a smart drop banner also accepts drops
+  // anywhere on its blank surface (specific rows/inputs inside still win because `closest()` is innermost-first).
+  function enhanceDropTargets(vp) {
+    vp.querySelectorAll(".card").forEach((card) => {
+      if (card.hasAttribute("data-drop-zone")) return;
+      const smart = card.querySelector(".drop-zone[data-drop-zone]");
+      if (!smart) return;
+      card.setAttribute("data-drop-zone", smart.getAttribute("data-drop-zone"));
+      card.setAttribute("data-drop-card", "1");
+      const t = card.querySelector(".card-title");
+      const tt = t ? (t.childNodes[0] ? String(t.childNodes[0].textContent || "") : String(t.textContent || "")).trim().replace(/^\d+\.\s*/, "") : "";
+      card.setAttribute("data-drop-label", tt ? `${tt}（智能识别归位）` : "本卡片智能识别区");
+    });
+  }
+
   let activeDropEl = null;
+  let dndActive = false;
+  let dndIdleTimer = null;
+
+  function ensureDndTip() {
+    let tip = document.getElementById("dndTip");
+    if (!tip) {
+      tip = document.createElement("div");
+      tip.id = "dndTip";
+      tip.className = "dnd-tip hidden";
+      document.body.appendChild(tip);
+    }
+    return tip;
+  }
+
   function clearDropHighlight() {
     if (activeDropEl) {
-      activeDropEl.classList.remove("drop-hover", "drop-hover-row");
+      activeDropEl.classList.remove("drop-hover", "drop-hover-row", "drop-hover-card");
       activeDropEl = null;
     }
   }
 
-  document.addEventListener("dragover", (e) => {
-    e.preventDefault();
-    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
-    const zEl = resolveDropZoneEl(e.target);
-    if (zEl !== activeDropEl) {
-      clearDropHighlight();
-      if (zEl) {
-        activeDropEl = zEl;
-        if (zEl.classList.contains("drop-zone") || zEl.classList.contains("nav-item")) {
-          zEl.classList.add("drop-hover");
-        } else {
-          zEl.classList.add("drop-hover-row");
-        }
-      }
+  function endFileDragUi() {
+    dndActive = false;
+    clearDropHighlight();
+    document.body.classList.remove("dnd-active");
+    const tip = document.getElementById("dndTip");
+    if (tip) tip.classList.add("hidden");
+    if (dndIdleTimer) { clearTimeout(dndIdleTimer); dndIdleTimer = null; }
+  }
+
+  function isFileDrag(e) {
+    const dt = e.dataTransfer;
+    if (!dt) return false;
+    const types = Array.from(dt.types || []);
+    return types.indexOf("Files") >= 0 || types.indexOf("application/x-moz-file") >= 0;
+  }
+
+  function setDropHighlight(zEl) {
+    if (zEl === activeDropEl) return;
+    clearDropHighlight();
+    if (!zEl) return;
+    activeDropEl = zEl;
+    if (zEl.classList.contains("drop-zone") || zEl.classList.contains("nav-item")) zEl.classList.add("drop-hover");
+    else if (zEl.getAttribute("data-drop-card") === "1") zEl.classList.add("drop-hover-card");
+    else zEl.classList.add("drop-hover-row");
+  }
+
+  function positionDndTip(e, label, hasZone) {
+    const tip = ensureDndTip();
+    tip.innerHTML = `<span class="dnd-tip-ico">${ICONS.upload}</span><span>松手即可加载到：<strong>${esc(label)}</strong></span>`;
+    tip.classList.toggle("dnd-tip-fallback", !hasZone);
+    tip.classList.remove("hidden");
+    const pad = 16;
+    const w = tip.offsetWidth || 260;
+    const h = tip.offsetHeight || 34;
+    let x = e.clientX + pad;
+    let y = e.clientY + pad;
+    if (x + w > window.innerWidth - 8) x = Math.max(8, e.clientX - w - pad);
+    if (y + h > window.innerHeight - 8) y = Math.max(8, e.clientY - h - pad);
+    tip.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
+  }
+
+  function flashDropTarget(el) {
+    if (!el) return;
+    el.classList.remove("drop-flash");
+    void el.offsetWidth;
+    el.classList.add("drop-flash");
+    setTimeout(() => el.classList.remove("drop-flash"), 1500);
+  }
+
+  function showDropBadge(zone, text, ok) {
+    const vp = document.getElementById("pageViewport");
+    if (!vp || !zone) return;
+    const row = vp.querySelector(`.form-row[data-drop-zone="${zone}"]`)
+      || vp.querySelector(`.drop-zone[data-drop-zone="${zone}"]`)
+      || vp.querySelector(`textarea[data-drop-zone="${zone}"]`);
+    if (!row) return;
+    const isTa = row.tagName === "TEXTAREA";
+    const host = isTa ? (row.parentElement || row) : row;
+    let badge = host.querySelector(`:scope > .drop-badge[data-badge-zone="${zone}"]`) || host.querySelector(":scope > .drop-badge");
+    if (!badge) {
+      badge = document.createElement("div");
+      badge.className = "drop-badge";
+      badge.setAttribute("data-badge-zone", zone);
+      if (isTa && row.nextSibling) host.insertBefore(badge, row.nextSibling);
+      else host.appendChild(badge);
     }
-  });
+    badge.classList.toggle("drop-badge-err", !ok);
+    badge.textContent = (ok ? "✓ 已加载：" : "⚠ 未加载：") + text;
+    badge.title = text;
+    if (badge._t) clearTimeout(badge._t);
+    badge._t = setTimeout(() => { if (badge.parentNode) badge.parentNode.removeChild(badge); }, 12000);
+  }
+
+  // Capture phase on `document` guarantees we see (and cancel) every file drag BEFORE native <input>/<textarea>
+  // editing logic, whether or not the caret/focus is currently inside a text box.
+  document.addEventListener("dragenter", (e) => {
+    if (rowDrag || !isFileDrag(e)) return;
+    e.preventDefault();
+    if (!dndActive) {
+      dndActive = true;
+      document.body.classList.add("dnd-active");
+    }
+  }, true);
+
+  document.addEventListener("dragover", (e) => {
+    if (rowDrag) return;
+    e.preventDefault();
+    if (!isFileDrag(e)) {
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "none";
+      return;
+    }
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+    if (!dndActive) {
+      dndActive = true;
+      document.body.classList.add("dnd-active");
+    }
+    const zEl = resolveDropZoneEl(e.target);
+    setDropHighlight(zEl);
+    positionDndTip(e, dropLabelFor(zEl), Boolean(zEl));
+    if (dndIdleTimer) clearTimeout(dndIdleTimer);
+    dndIdleTimer = setTimeout(endFileDragUi, 350);  // dragover fires continuously while inside the window
+  }, true);
 
   document.addEventListener("dragleave", (e) => {
+    if (rowDrag) return;
     if (!e.relatedTarget || e.relatedTarget === document.documentElement) {
-      clearDropHighlight();
+      endFileDragUi();
     }
-  });
+  }, true);
+
+  document.addEventListener("dragend", () => { if (!rowDrag) endFileDragUi(); }, true);
 
   document.addEventListener("drop", (e) => {
+    if (rowDrag) return;
     e.preventDefault();
     e.stopPropagation();
     const zEl = resolveDropZoneEl(e.target);
     const zone = zEl ? zEl.getAttribute("data-drop-zone") : "fallback";
-    clearDropHighlight();
-    if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-      postDropToHost(zone, e.dataTransfer.files);
+    const label = dropLabelFor(zEl);
+    endFileDragUi();
+    const files = e.dataTransfer && e.dataTransfer.files;
+    if (!files || !files.length) return;
+    // Release focus from any text box so the newly loaded path is rendered immediately
+    const ae = document.activeElement;
+    if (ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA") && ae.closest("#pageViewport")) {
+      flushPendingInputs();
+      try { ae.blur(); } catch (_e) { /* ignore */ }
     }
-  });
+    flashDropTarget(zEl);
+    const names = Array.from(files).slice(0, 3).map((f) => f.name).join("、") + (files.length > 3 ? ` 等 ${files.length} 项` : "");
+    showToast("info", `正在加载到：${label}`, names, { id: "dropToast", timeout: 6000 });
+    postDropToHost(zone, files, label);
+  }, true);
+
+  function handleDropFeedback(msg) {
+    const ok = Boolean(msg.ok);
+    const label = msg.label || "当前页面";
+    if (ok) {
+      const items = (msg.items || []).slice(0, 3);
+      showToast("success", `已加载到：${label}`, [msg.summary || ""].concat(items.length > 1 ? items : []).join("\n"), { id: "dropToast", timeout: 6500 });
+      showDropBadge(msg.zone, msg.summary || "", true);
+    } else {
+      showToast("warning", `拖入未成功：${label}`, msg.error || "未能读取拖入的文件。", { id: "dropToast", timeout: 9000 });
+      showDropBadge(msg.zone, msg.error || "未能读取拖入的文件", false);
+    }
+  }
 
   // ---------------- Incoming Bridge Messages ----------------
   function handleBridgePayload(msg) {
@@ -2057,6 +2389,10 @@
       syncAll();
     } else if (msg.type === "toast_modal") {
       showToastModal(msg.level, msg.title, msg.message);
+    } else if (msg.type === "toast") {
+      showToast(msg.level === "success" ? "success" : (msg.level || "info"), msg.title, msg.message, { timeout: 7000 });
+    } else if (msg.type === "drop_feedback") {
+      handleDropFeedback(msg);
     } else if (msg.type === "key_test_event") {
       if (msg.phase === "start") {
         keyTestState.running = true;

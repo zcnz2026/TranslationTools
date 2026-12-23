@@ -9,6 +9,7 @@ execute through the exact existing Python controllers without touching any busin
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import threading
 import time
@@ -23,6 +24,7 @@ from security_utils import open_path_in_os, redact_secrets
 import updater
 from web_host import DesktopWebViewHost
 from web_ui_bundle import get_inlined_web_ui_html
+from win_dnd import summarize_dropped_paths
 
 
 class WorkbenchWebBridge:
@@ -93,11 +95,19 @@ class WorkbenchWebBridge:
                             and not kw.get("parent")
                             and not has_toplevel
                         ):
+                            msg_txt = str(message or "")
+                            condense = getattr(self.app, "_condense_popup_text", None)
+                            if callable(condense):
+                                try:
+                                    msg_txt = condense(str(title or ""), msg_txt)
+                                except Exception:
+                                    pass
                             self.host.send_json({
-                                "type": "toast_modal",
+                                # Info/completion notices -> non-blocking corner toast; warnings/errors -> compact modal
+                                "type": "toast" if lvl == "success" else "toast_modal",
                                 "level": lvl,
                                 "title": str(title or "提示"),
-                                "message": str(message or ""),
+                                "message": msg_txt,
                             })
                             return "ok"
                         return orig_fn(title, message, **kw)
@@ -148,6 +158,17 @@ class WorkbenchWebBridge:
                 vals = tree.item(iid, "values") or ()
                 out.append([str(x) for x in vals])
             return out
+        except Exception:
+            return []
+
+    @staticmethod
+    def _read_tree_selection(tree: Any) -> List[int]:
+        if tree is None:
+            return []
+        try:
+            children = list(tree.get_children())
+            pos = {iid: i for i, iid in enumerate(children)}
+            return sorted(pos[iid] for iid in tree.selection() if iid in pos)
         except Exception:
             return []
 
@@ -301,6 +322,10 @@ class WorkbenchWebBridge:
                 "hi_preview": self._read_tree_rows(getattr(hi, "preview_tree", None)),
                 "sm_direct_count": len(getattr(a, "sm_direct_files", [])),
             },
+            # Backend-authoritative row selection (keeps Web highlight in sync after 上移/下移/拖动排序)
+            "selections": {
+                "fel": self._read_tree_selection(getattr(a, "fel_tree", None)),
+            },
         }
 
     def _collect_all_logs(self) -> Dict[str, str]:
@@ -426,9 +451,32 @@ class WorkbenchWebBridge:
         if mtype == "file_drop":
             raw_list = dropped_paths or [str(x) for x in (msg.get("paths") or []) if x]
             p_objs = [Path(p) for p in raw_list if str(p).strip()]
+            zone = str(msg.get("zone") or "")
+            label = str(msg.get("label") or "").strip()
             if p_objs:
-                self._handle_file_drop(str(msg.get("zone") or ""), p_objs)
+                ok = True
+                err_txt = ""
+                before_sig = self._capture_drop_state_sig()
+                try:
+                    self._handle_file_drop(zone, p_objs)
+                except Exception as ex:
+                    ok = False
+                    err_txt = str(ex)
+                if ok:
+                    after_sig = self._capture_drop_state_sig()
+                    if after_sig == before_sig and not self._paths_already_in_sig(p_objs, after_sig):
+                        ok = False
+                        err_txt = "未识别到该位置支持的文件或文件夹类型，请检查格式或拖到对应输入栏。"
+                self._send_drop_feedback(zone, label, p_objs, ok=ok, error=err_txt)
                 self.push_full_state()
+            else:
+                self._send_drop_feedback(
+                    zone,
+                    label,
+                    [],
+                    ok=False,
+                    error="未能读取拖入项目的本地路径（可能来自压缩包/网页/邮件附件）。请先解压到本地文件夹再拖入，或点击右侧「选择」按钮。",
+                )
             return
         if mtype == "action":
             self._handle_action(str(msg.get("cmd") or ""), msg)
@@ -457,7 +505,9 @@ class WorkbenchWebBridge:
         a = self.app
         # Trigger exact controller side-effects
         if scope == "app":
-            if name in ("sc1_hl_base_var", "sc1_col1_underline_var"):
+            if name == "sc1_remember_paths_var" and hasattr(a, "_on_sc1_remember_toggled"):
+                a._on_sc1_remember_toggled()
+            elif name in ("sc1_hl_base_var", "sc1_col1_underline_var"):
                 a._sync_sc1_hl_mode_and_save()
             elif name in ("fa_hl_base_var", "fa_col1_underline_var"):
                 a._sync_fa_hl_mode_and_save()
@@ -552,7 +602,8 @@ class WorkbenchWebBridge:
         elif name == "punct_inputs" and ql is not None:
             self._write_text(ql.punct_inputs_txt, content)
 
-    def _handle_file_drop(self, zone: str, paths: List[Path]) -> None:
+    def _build_drop_zone_map(self) -> Dict[str, Callable[[List[Path]], Any]]:
+        """Web `data-drop-zone` -> exact existing controller drop handler (built fresh so panels always resolve)."""
         a = self.app
         ing = getattr(a, "ingest_panel", None)
         bu = getattr(a, "book_update_panel", None)
@@ -638,24 +689,47 @@ class WorkbenchWebBridge:
                 "hi_sources": hi._drop_into_sources,
             })
         if mv is not None:
+            # NOTE: movie_tab_ui signatures are `_drop_file(paths, var, exts, sub_i, label)`,
+            # `_drop_file_or_dir/_drop_dir(paths, var, sub_i, label)` and `_smart_drop_subtab(sub_i, paths)`.
+            # Always pass keyword arguments so a positional mix-up can never silently break 6A/6B/9A/9B drops.
+            def _mv_file(var_name: str, exts: Tuple[str, ...], label: str, sub_i: int):
+                return lambda ps: mv._drop_file(ps, var=getattr(mv, var_name), exts=exts, sub_i=sub_i, label=label)
+
+            def _mv_file_or_dir(var_name: str, label: str, sub_i: int):
+                return lambda ps: mv._drop_file_or_dir(ps, var=getattr(mv, var_name), sub_i=sub_i, label=label)
+
+            def _mv_dir(var_name: str, label: str, sub_i: int):
+                return lambda ps: mv._drop_dir(ps, var=getattr(mv, var_name), sub_i=sub_i, label=label)
+
+            def _mv_smart(sub_i: int):
+                return lambda ps: mv._smart_drop_subtab(sub_i=sub_i, paths=ps)
+
+            def _mv_9b_trilingual(ps: List[Path]) -> None:
+                fn = getattr(mv, "_drop_9b_trilingual_lib", None)
+                if callable(fn):
+                    fn(ps)
+                elif isinstance(getattr(mv, "m9b_trilingual_lib_var", None), tk.Variable):
+                    mv._drop_dir(ps, var=mv.m9b_trilingual_lib_var, sub_i=3, label="外文三语稿总库")
+
             zmap.update({
-                "m6a_smart": lambda ps: mv._smart_drop_subtab(ps, 0),
-                "m6a_script": lambda ps: mv._drop_file(ps, mv.m6a_script_var, (".xlsx", ".docx"), "电影剧本/选段", 0),
-                "m6a_lib": lambda ps: mv._drop_file_or_dir(ps, mv.m6a_lib_var, "最新中英/三语总库", 0),
-                "m6a_out": lambda ps: mv._drop_dir(ps, mv.m6a_out_var, "输出目录", 0),
-                "m6a_rev_lib": lambda ps: mv._drop_dir(ps, mv.m6a_rev_lib_var, "零散改点三语总库", 0),
-                "m6b_smart": lambda ps: mv._smart_drop_subtab(ps, 1),
-                "m6b_script": lambda ps: mv._drop_file(ps, mv.m6b_script_var, (".xlsx", ".docx"), "电影剧本", 1),
-                "m6b_lib": lambda ps: mv._drop_file(ps, mv.m6b_quote_lib_var, (".xlsx", ".docx"), "《圣经库》", 1),
-                "m6b_out": lambda ps: mv._drop_dir(ps, mv.m6b_out_var, "输出目录", 1),
-                "m9a_smart": lambda ps: mv._smart_drop_subtab(ps, 2),
-                "m9a_script": lambda ps: mv._drop_file(ps, mv.m9a_script_var, (".xlsx", ".docx"), "改编稿剧本", 2),
-                "m9a_lib": lambda ps: mv._drop_dir(ps, mv.m9a_lib_var, "最新三语总库目录", 2),
-                "m9a_out": lambda ps: mv._drop_dir(ps, mv.m9a_out_var, "输出目录", 2),
-                "m9b_smart": lambda ps: mv._smart_drop_subtab(ps, 3),
-                "m9b_script": lambda ps: mv._drop_file(ps, mv.m9b_script_var, (".xlsx", ".docx"), "音频稿剧本", 3),
-                "m9b_lib": lambda ps: mv._drop_dir(ps, mv.m9b_lib_var, "最新总库目录", 3),
-                "m9b_out": lambda ps: mv._drop_dir(ps, mv.m9b_out_var, "输出目录", 3),
+                "m6a_smart": _mv_smart(0),
+                "m6a_script": _mv_file("m6a_script_var", (".xlsx", ".docx"), "电影剧本/选段", 0),
+                "m6a_lib": _mv_file_or_dir("m6a_lib_var", "最新中英/三语总库", 0),
+                "m6a_out": _mv_dir("m6a_out_var", "输出目录", 0),
+                "m6a_rev_lib": _mv_dir("m6a_rev_lib_var", "零散改点三语总库", 0),
+                "m6b_smart": _mv_smart(1),
+                "m6b_script": _mv_file("m6b_script_var", (".xlsx", ".docx"), "电影剧本", 1),
+                "m6b_lib": _mv_file("m6b_quote_lib_var", (".xlsx", ".docx"), "《圣经库》", 1),
+                "m6b_out": _mv_dir("m6b_out_var", "输出目录", 1),
+                "m9a_smart": _mv_smart(2),
+                "m9a_script": _mv_file("m9a_script_var", (".xlsx", ".docx"), "改编稿剧本", 2),
+                "m9a_lib": _mv_dir("m9a_lib_var", "最新三语总库目录", 2),
+                "m9a_out": _mv_dir("m9a_out_var", "输出目录", 2),
+                "m9b_smart": _mv_smart(3),
+                "m9b_script": _mv_file("m9b_script_var", (".xlsx", ".docx"), "音频稿剧本", 3),
+                "m9b_lib": _mv_dir("m9b_lib_var", "最新总库目录", 3),
+                "m9b_trilingual_lib": _mv_9b_trilingual,
+                "m9b_out": _mv_dir("m9b_out_var", "输出目录", 3),
             })
         if ql is not None:
             zmap.update({
@@ -670,6 +744,11 @@ class WorkbenchWebBridge:
                 "punct_smart": lambda ps: ql._drop_paths_into_text(ps, ql.punct_inputs_txt, 2),
                 "punct_out": lambda ps: ql._drop_dir_var(ps, ql.punct_out_dir_var, "标点检查输出目录", 2),
             })
+        return zmap
+
+    def _handle_file_drop(self, zone: str, paths: List[Path]) -> None:
+        a = self.app
+        zmap = self._build_drop_zone_map()
 
         # Sidebar tab direct drop (`nav_main`, `nav_recolor`, etc.)
         if zone.startswith("nav_"):
@@ -711,7 +790,7 @@ class WorkbenchWebBridge:
 
     # ---------------- Full Action Command Dispatcher ----------------
 
-    def _handle_action(self, cmd: str, msg: Dict[str, Any]) -> None:
+    def _build_direct_action_map(self) -> Dict[str, Optional[Callable[[], Any]]]:
         a = self.app
         ing = getattr(a, "ingest_panel", None)
         bu = getattr(a, "book_update_panel", None)
@@ -719,51 +798,6 @@ class WorkbenchWebBridge:
         hi = getattr(a, "hymn_ingest_panel", None)
         mv = getattr(a, "movie_panel", None)
         ql = getattr(a, "quality_panel", None)
-        indices = [int(x) for x in (msg.get("indices") or []) if str(x).isdigit()]
-
-        # Global shell actions
-        if cmd == "switch_classic_ui":
-            if self.host is not None:
-                self.host.set_visible(False)
-            return
-        if cmd == "clear_caches":
-            a._on_clear_all_caches()
-            return
-        if cmd == "check_network":
-            a._on_network_indicator_clicked()
-            return
-        if cmd == "open_dir_direct":
-            raw_p = str(msg.get("path") or "").strip()
-            if raw_p and Path(raw_p).exists():
-                open_path_in_os(Path(raw_p))
-            else:
-                messagebox.showinfo("提示", "请先选择或生成真实存在的输出目录。")
-            return
-        if cmd == "reset_tab":
-            tkey = str(msg.get("tab") or a.active_tab_key)
-            a._reset_tab_state(tkey)
-            return
-        if cmd == "clear_log":
-            tkey = str(msg.get("tab") or a.active_tab_key)
-            lmap = {
-                "main": getattr(a, "log_text", None),
-                "recolor": getattr(a, "rc_log_text", None),
-                "fa": getattr(a, "fa_log_text", None),
-                "dd": getattr(a, "dd_log_text", None),
-                "wc": getattr(a, "wc_log_text", None),
-                "fel": getattr(a, "fel_log_text", None),
-                "quote_check": getattr(a, "sm_log_text", None),
-                "typeset": getattr(a, "ts_log_text", None),
-                "ingest": getattr(ing, "log_box", None),
-                "book_update": getattr(bu, "log_box", None),
-                "hymn_rev": getattr(hr, "log_box", None),
-                "hymn_ingest": getattr(hi, "log_box", None),
-                "movie_suite": getattr(mv, "log_box", None),
-                "quality_suite": getattr(ql, "log_box", None),
-            }
-            self._write_text(lmap.get(tkey), "")
-            return
-
         # Direct no-arg method table across all 15 tabs
         direct: Dict[str, Optional[Callable[[], Any]]] = {
             # Tab 1: Scattered Revision
@@ -935,6 +969,11 @@ class WorkbenchWebBridge:
                 "m9b_pick_script": lambda: mv._pick_file(mv.m9b_script_var, [("剧本", "*.xlsx *.docx")], 3),
                 "m9b_pick_lib_dir": lambda: mv._pick_dir(mv.m9b_lib_var, 3),
                 "m9b_pick_out_dir": lambda: mv._pick_dir(mv.m9b_out_var, 3),
+                "m9b_pick_trilingual_lib_dir": lambda: (
+                    mv._pick_9b_trilingual_lib()
+                    if callable(getattr(mv, "_pick_9b_trilingual_lib", None))
+                    else mv._pick_dir(mv.m9b_trilingual_lib_var, 3)
+                ),
                 "m9b_run": mv._run_9b,
                 "mv_open_out": mv._open_last_output,
             })
@@ -958,6 +997,62 @@ class WorkbenchWebBridge:
                 "punct_run": ql._run_punct_regex_qa,
                 "ql_open_out": ql._open_last_output,
             })
+        return direct
+
+    def _handle_action(self, cmd: str, msg: Dict[str, Any]) -> None:
+        a = self.app
+        ing = getattr(a, "ingest_panel", None)
+        bu = getattr(a, "book_update_panel", None)
+        hr = getattr(a, "hymn_rev_panel", None)
+        hi = getattr(a, "hymn_ingest_panel", None)
+        mv = getattr(a, "movie_panel", None)
+        ql = getattr(a, "quality_panel", None)
+        indices = [int(x) for x in (msg.get("indices") or []) if str(x).isdigit()]
+
+        # Global shell actions
+        if cmd == "switch_classic_ui":
+            if self.host is not None:
+                self.host.set_visible(False)
+            return
+        if cmd == "clear_caches":
+            a._on_clear_all_caches()
+            return
+        if cmd == "check_network":
+            a._on_network_indicator_clicked()
+            return
+        if cmd == "open_dir_direct":
+            raw_p = str(msg.get("path") or "").strip()
+            if raw_p and Path(raw_p).exists():
+                open_path_in_os(Path(raw_p))
+            else:
+                messagebox.showinfo("提示", "请先选择或生成真实存在的输出目录。")
+            return
+        if cmd == "reset_tab":
+            tkey = str(msg.get("tab") or a.active_tab_key)
+            a._reset_tab_state(tkey)
+            return
+        if cmd == "clear_log":
+            tkey = str(msg.get("tab") or a.active_tab_key)
+            lmap = {
+                "main": getattr(a, "log_text", None),
+                "recolor": getattr(a, "rc_log_text", None),
+                "fa": getattr(a, "fa_log_text", None),
+                "dd": getattr(a, "dd_log_text", None),
+                "wc": getattr(a, "wc_log_text", None),
+                "fel": getattr(a, "fel_log_text", None),
+                "quote_check": getattr(a, "sm_log_text", None),
+                "typeset": getattr(a, "ts_log_text", None),
+                "ingest": getattr(ing, "log_box", None),
+                "book_update": getattr(bu, "log_box", None),
+                "hymn_rev": getattr(hr, "log_box", None),
+                "hymn_ingest": getattr(hi, "log_box", None),
+                "movie_suite": getattr(mv, "log_box", None),
+                "quality_suite": getattr(ql, "log_box", None),
+            }
+            self._write_text(lmap.get(tkey), "")
+            return
+
+        direct = self._build_direct_action_map()
 
         if cmd in direct and callable(direct[cmd]):
             direct[cmd]()
@@ -982,6 +1077,13 @@ class WorkbenchWebBridge:
         elif cmd == "fel_move_down":
             self._select_tree_indices(a.fel_tree, indices)
             a._fel_move_down()
+        elif cmd == "fel_reorder":
+            try:
+                target = int(msg.get("target"))
+            except (TypeError, ValueError):
+                target = -1
+            if indices and target >= 0 and hasattr(a, "_fel_move_rows_to"):
+                a._fel_move_rows_to(indices, target)
         elif cmd == "fel_sp_remove_selected":
             self._select_tree_indices(a.fel_split_tree, indices)
             a._fel_split_remove_selected()
@@ -1202,19 +1304,51 @@ class WorkbenchWebBridge:
         self.host.send_json({"type": "update_event", "phase": "checking"})
 
         def _worker():
+            def _send(payload: Dict[str, Any]) -> None:
+                if self.host is not None:
+                    self.host.send_json(payload)
+
             try:
                 info = updater.check_for_updates(current_version=updater.APP_VERSION)
                 self.app._latest_update_info = info
                 self.root.after(0, lambda i=info: (
-                    self.host.send_json({"type": "update_event", "phase": "checked", "info": i}),
+                    _send({"type": "update_event", "phase": "checked", "info": i}),
                     self.push_full_state(),
                 ))
             except Exception as ex:
-                self.root.after(0, lambda e=str(ex): self.host.send_json({"type": "update_event", "phase": "error", "error": e}))
+                self.root.after(0, lambda e=str(ex): _send({"type": "update_event", "phase": "error", "error": e}))
             finally:
                 self._update_busy = False
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def _capture_drop_state_sig(self) -> Tuple[Any, ...]:
+        """Lightweight snapshot of loaded inputs/lists to detect whether a drop actually loaded anything."""
+        try:
+            snap = self.collect_state_snapshot()
+            return (
+                json.dumps(snap.get("vars") or {}, ensure_ascii=False, sort_keys=True),
+                json.dumps(snap.get("texts") or {}, ensure_ascii=False, sort_keys=True),
+                json.dumps(snap.get("tables") or {}, ensure_ascii=False, sort_keys=True),
+            )
+        except Exception:
+            return ()
+
+    @staticmethod
+    def _paths_already_in_sig(p_objs: List[Path], sig: Tuple[Any, ...]) -> bool:
+        if not sig or not p_objs:
+            return False
+        blob = "\n".join(str(x) for x in sig).lower().replace("\\\\", "\\")
+        for p in p_objs:
+            try:
+                norm = str(p.resolve()).lower()
+            except Exception:
+                norm = str(p).lower()
+            raw = str(p).lower()
+            name = p.name.lower()
+            if (norm and norm in blob) or (raw and raw in blob) or (len(name) >= 3 and name in blob):
+                return True
+        return False
 
     def _run_web_update_apply(self) -> None:
         if self._update_busy or self.host is None:
@@ -1223,35 +1357,114 @@ class WorkbenchWebBridge:
         if not isinstance(info, dict) or not info.get("zip_url"):
             self._run_web_update_check()
             return
+        any_running_fn = getattr(type(self.app), "_any_task_running", None)
+        is_busy = bool(any_running_fn(self.app)) if callable(any_running_fn) else bool(getattr(self.app, "is_running", False))
+        if is_busy:
+            self.host.send_json({
+                "type": "update_event",
+                "phase": "error",
+                "error": "当前后台有文档整理任务正在运行，请等待任务完成后再执行自动更新重启。",
+            })
+            return
         self._update_busy = True
+        info_snapshot = dict(info)
+
+        def _send_safe(payload: Dict[str, Any]) -> None:
+            if self.host is not None:
+                self.host.send_json(payload)
+
+        def _post_ui(fn: Callable[[], Any]) -> None:
+            try:
+                self.root.after(0, fn)
+            except Exception:
+                pass
 
         def _prog(pct: float, msg_txt: str):
-            if self.host is not None:
-                self.root.after(0, lambda p=pct, m=msg_txt: self.host.send_json({
-                    "type": "update_event",
-                    "phase": "downloading",
-                    "pct": int(round(p)),
-                    "message": m,
-                }))
+            try:
+                p_val = int(round(max(0.0, min(100.0, float(pct)))))
+            except (TypeError, ValueError):
+                p_val = 0
+            _post_ui(lambda p=p_val, m=str(msg_txt or ""): _send_safe({
+                "type": "update_event",
+                "phase": "downloading",
+                "pct": p,
+                "message": m,
+            }))
 
         def _worker():
             try:
-                res = updater.download_and_apply_update(info, progress_cb=_prog)
+                # Keyword MUST match `updater.download_and_apply_update(update_info, progress_fn=..., timeout=...)`
+                res = updater.download_and_apply_update(info_snapshot, progress_fn=_prog)
                 self._update_busy = False
-                if isinstance(res, dict) and res.get("ready_to_restart"):
-                    self.root.after(0, lambda: (
+                res_d = res if isinstance(res, dict) else {}
+                if res_d.get("ready_to_restart"):
+                    _post_ui(lambda: (
                         self.app._save_settings(),
                         self.shutdown(),
                         self.root.after(150, self.app._exit_for_update_restart),
                     ))
                 else:
-                    self.root.after(0, lambda r=res: self.host.send_json({
+                    _post_ui(lambda r=res_d: _send_safe({
                         "type": "update_event",
                         "phase": "staged",
                         "message": f"已在源码模式下载并校验新版程序：{r.get('staged_exe', '')}",
                     }))
             except Exception as ex:
                 self._update_busy = False
-                self.root.after(0, lambda e=str(ex): self.host.send_json({"type": "update_event", "phase": "error", "error": e}))
+                err_line = (str(ex).strip().splitlines() or [ex.__class__.__name__])[0]
+                _post_ui(lambda e=err_line: _send_safe({"type": "update_event", "phase": "error", "error": e}))
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    # ---------------- Drag & Drop Visual Feedback ----------------
+
+    _TAB_LOG_KEYS = {
+        "main": "main",
+        "recolor": "recolor",
+        "fa": "fa",
+        "dd": "dd",
+        "wc": "wc",
+        "fel": "fel",
+        "quote_check": "quote_check",
+        "typeset": "typeset",
+    }
+
+    def _append_active_tab_log(self, line: str) -> None:
+        a = self.app
+        tab = str(getattr(a, "active_tab_key", "main") or "main")
+        try:
+            fn_any = getattr(a, "_append_log_any_tab", None)
+            if callable(fn_any):
+                fn_any(line, tab)
+            elif tab in self._TAB_LOG_KEYS and hasattr(a, "_append_log"):
+                a._append_log(line, target_tab=tab)
+        except Exception:
+            pass
+
+    def _send_drop_feedback(self, zone: str, label: str, paths: List[Path], ok: bool = True, error: str = "") -> None:
+        """Toast + row badge + log line so users always see WHAT was dropped and WHERE it went."""
+        if zone.startswith("nav_"):
+            tab_key = zone[4:]
+            label = label or f"「{tab_key}」页面"
+        target_lbl = label or "当前页面（智能识别）"
+        info: Dict[str, Any] = {"summary": "", "items": []}
+        if paths:
+            try:
+                info = summarize_dropped_paths(paths)
+            except Exception:
+                info = {"summary": f"{len(paths)} 项", "items": [str(p) for p in paths[:6]]}
+        summary = str(info.get("summary") or "")
+        if ok and paths:
+            self._append_active_tab_log(f"📥 拖入到【{target_lbl}】：{summary}")
+        elif error:
+            self._append_active_tab_log(f"⚠️ 拖入到【{target_lbl}】未成功：{error}")
+        if self.host is not None:
+            self.host.send_json({
+                "type": "drop_feedback",
+                "zone": zone,
+                "label": target_lbl,
+                "ok": bool(ok and paths),
+                "summary": summary,
+                "items": list(info.get("items") or [])[:8],
+                "error": str(error or ""),
+            })

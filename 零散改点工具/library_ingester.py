@@ -1160,6 +1160,26 @@ _CELL_DIFF_TOK_RE = re.compile(
 )
 
 
+def _make_run_verbatim_rpr(text: str, rPr: Optional[ET.Element], is_del: bool = False) -> ET.Element:
+    """
+    Build `<w:r>` cloning `rPr` VERBATIM (keeping `<w:highlight>` yellow/cyan, `<w:shd>` fills, colors, fonts),
+    unlike `docx_xml_utils.make_run`, which strips highlight/shading unless explicitly re-specified.
+    Stale `<w:rPrChange>` (old tracked formatting) is dropped so Word never shows phantom format revisions.
+    """
+    r = ET.Element(f"{W}r")
+    if rPr is not None:
+        rp = copy.deepcopy(rPr)
+        for chg in list(rp.findall("w:rPrChange", NS)):
+            rp.remove(chg)
+        if len(rp) > 0:
+            r.append(rp)
+    t = ET.SubElement(r, f"{W}delText" if is_del else f"{W}t")
+    if _needs_xml_space_preserve(text):
+        t.set(XML_SPACE, "preserve")
+    t.text = text
+    return r
+
+
 def render_diff_on_rejected_sent_cell_preserving_rpr(
     tc: ET.Element,
     target_text: str,
@@ -1221,6 +1241,9 @@ def render_diff_on_rejected_sent_cell_preserving_rpr(
         return p_el
 
     def _emit_styled_range(parent_el: ET.Element, c_s: int, c_e: int, is_del: bool) -> None:
+        # NOTE: `docx_xml_utils.make_run(text, base_rPr=...)` STRIPS `<w:highlight>` / `<w:shd>` whenever
+        # `highlight` / `shd_fill` are not passed explicitly, which wiped every yellow (UP) / cyan (RV)
+        # highlight and light-blue run shading of `发稿` from this comparison. Clone `发稿` `<w:rPr>` verbatim.
         if c_s >= c_e:
             return
         seg_chars: List[str] = [old_norm[c_s]]
@@ -1230,10 +1253,79 @@ def render_diff_on_rejected_sent_cell_preserving_rpr(
             if rp_c is seg_rpr:
                 seg_chars.append(old_norm[idx_c])
             else:
-                parent_el.append(docx_xml_utils.make_run("".join(seg_chars), base_rPr=seg_rpr, is_del=is_del))
+                parent_el.append(_make_run_verbatim_rpr("".join(seg_chars), seg_rpr, is_del=is_del))
                 seg_chars = [old_norm[idx_c]]
                 seg_rpr = rp_c
-        parent_el.append(docx_xml_utils.make_run("".join(seg_chars), base_rPr=seg_rpr, is_del=is_del))
+        parent_el.append(_make_run_verbatim_rpr("".join(seg_chars), seg_rpr, is_del=is_del))
+
+    def _marks_of(rp: Optional[ET.Element]) -> Tuple[Optional[ET.Element], Optional[ET.Element]]:
+        if rp is None:
+            return None, None
+        hl_el = rp.find("w:highlight", NS)
+        if hl_el is not None and (hl_el.attrib.get(f"{W}val") or "none") == "none":
+            hl_el = None
+        shd_el = rp.find("w:shd", NS)
+        if shd_el is not None:
+            fill_v = (shd_el.attrib.get(f"{W}fill") or "").strip().lower()
+            if fill_v in ("", "auto", "ffffff") and (shd_el.attrib.get(f"{W}val") or "clear") in ("clear", "nil"):
+                shd_el = None
+        return hl_el, shd_el
+
+    def _marks_key(marks: Tuple[Optional[ET.Element], Optional[ET.Element]]) -> Tuple[str, str]:
+        hl_el, shd_el = marks
+        return (
+            (hl_el.attrib.get(f"{W}val") or "") if hl_el is not None else "",
+            (shd_el.attrib.get(f"{W}fill") or "").upper() if shd_el is not None else "",
+        )
+
+    def _nearest_rpr(pos: int, step: int) -> Tuple[bool, Optional[ET.Element]]:
+        """Return `(found, rPr)` of the nearest non-paragraph-break char from `pos` walking by `step`."""
+        k = pos
+        while 0 <= k < len(old_norm):
+            if old_norm[k] == "\n":
+                return False, None
+            if not old_norm[k].isspace():
+                return True, char_rprs[k]
+            k += step
+        return False, None
+
+    def _ins_rpr_for(i1: int, i2: int) -> Optional[ET.Element]:
+        """
+        Inserted `改前` text inherits `发稿`'s yellow/cyan `<w:highlight>` / `<w:shd>` of the position it lands on:
+          - `replace`: the marks of the replaced `发稿` span;
+          - pure `insert`: only when it lands INSIDE a marked region (both neighbours share the same marks,
+            or the only neighbour at a cell/paragraph edge is marked).
+        """
+        marks: Tuple[Optional[ET.Element], Optional[ET.Element]] = (None, None)
+        if i1 < i2:
+            c_s = o_spans[i1][0]
+            c_e = o_spans[i2 - 1][1]
+            for k in range(c_s, c_e):
+                if old_norm[k] != "\n" and not old_norm[k].isspace():
+                    marks = _marks_of(char_rprs[k])
+                    break
+        else:
+            c_pos = o_spans[i1][0] if i1 < len(o_spans) else len(old_norm)
+            has_prev, prev_rp = _nearest_rpr(c_pos - 1, -1)
+            has_next, next_rp = _nearest_rpr(c_pos, 1)
+            prev_m = _marks_of(prev_rp) if has_prev else (None, None)
+            next_m = _marks_of(next_rp) if has_next else (None, None)
+            if has_prev and has_next:
+                if _marks_key(prev_m) == _marks_key(next_m):
+                    marks = prev_m
+            elif has_prev:
+                marks = prev_m
+            elif has_next:
+                marks = next_m
+        hl_el, shd_el = marks
+        if hl_el is None and shd_el is None:
+            return clean_ins_rPr
+        ins_rpr = copy.deepcopy(clean_ins_rPr) if clean_ins_rPr is not None else ET.Element(f"{W}rPr")
+        if hl_el is not None:
+            docx_xml_utils.insert_rpr_child_ordered(ins_rpr, copy.deepcopy(hl_el))
+        if shd_el is not None:
+            docx_xml_utils.insert_rpr_child_ordered(ins_rpr, copy.deepcopy(shd_el))
+        return ins_rpr
 
     cur_p = _new_p()
 
@@ -1260,10 +1352,11 @@ def render_diff_on_rejected_sent_cell_preserving_rpr(
             _emit_styled_range(del_el, ds, de, is_del=True)
             cur_p.append(del_el)
 
-    def _emit_insert_tokens(j1: int, j2: int) -> None:
+    def _emit_insert_tokens(j1: int, j2: int, i1: int, i2: int) -> None:
         nonlocal cur_p
         if j1 >= j2:
             return
+        ins_rPr = _ins_rpr_for(i1, i2)
         s_ins = "".join(n_toks[j1:j2])
         ins_lines = s_ins.split("\n")
         for li_ins, part_ins in enumerate(ins_lines):
@@ -1277,7 +1370,7 @@ def render_diff_on_rejected_sent_cell_preserving_rpr(
                         rev_id_counter[0],
                         author,
                         date_iso,
-                        docx_xml_utils.make_run(part_ins, base_rPr=clean_ins_rPr),
+                        _make_run_verbatim_rpr(part_ins, ins_rPr, is_del=False),
                     )
                 )
 
@@ -1296,10 +1389,10 @@ def render_diff_on_rejected_sent_cell_preserving_rpr(
         elif tag == "delete":
             _emit_delete_tokens(i1, i2)
         elif tag == "insert":
-            _emit_insert_tokens(j1, j2)
+            _emit_insert_tokens(j1, j2, i1, i1)
         elif tag == "replace":
             _emit_delete_tokens(i1, i2)
-            _emit_insert_tokens(j1, j2)
+            _emit_insert_tokens(j1, j2, i1, i2)
 
     tcPr = tc.find("w:tcPr", NS)
     for ch in list(tc):

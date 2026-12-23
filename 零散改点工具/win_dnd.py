@@ -7,11 +7,13 @@ calls inside the raw Win32 WndProc callback, which would corrupt _tkinter's GIL 
 """
 
 import ctypes
+import os
 from pathlib import Path
 import queue
 import sys
+import time
 import tkinter as tk
-from typing import Callable, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 if sys.platform == "win32":
     from ctypes import wintypes
@@ -29,6 +31,113 @@ def create_tk_root() -> tk.Tk:
         except Exception:
             pass
     return tk.Tk()
+
+
+_DOC_EXTS = (".docx", ".xlsx", ".csv", ".txt", ".json")
+
+
+def _scan_dir_counts(root: Path, time_budget_s: float = 0.8, max_entries: int = 20000) -> Dict[str, Any]:
+    """Bounded recursive scan (time + entry budget) so huge library folders never freeze the UI."""
+    counts: Dict[str, int] = {}
+    sub_dirs = 0
+    seen = 0
+    truncated = False
+    t_end = time.perf_counter() + max(0.05, float(time_budget_s))
+    try:
+        for cur, dirs, files in os.walk(str(root)):
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            if cur != str(root):
+                sub_dirs += 1
+            for fn in files:
+                seen += 1
+                if fn.startswith("~$") or fn.startswith("."):
+                    continue
+                ext = os.path.splitext(fn)[1].lower()
+                if ext in _DOC_EXTS:
+                    counts[ext] = counts.get(ext, 0) + 1
+            if seen >= max_entries or time.perf_counter() > t_end:
+                truncated = True
+                break
+    except Exception:
+        pass
+    return {"counts": counts, "sub_dirs": sub_dirs, "truncated": truncated}
+
+
+def _fmt_counts(counts: Dict[str, int], truncated: bool) -> str:
+    parts = [f"{counts[ext]} 份 {ext}" for ext in _DOC_EXTS if counts.get(ext)]
+    plus = "+" if truncated else ""
+    if not parts:
+        return "未发现 .docx/.xlsx 文档" + ("（仅快速扫描了前部分）" if truncated else "")
+    return "、".join(parts) + plus
+
+
+def summarize_dropped_paths(paths: Sequence[Path], time_budget_s: float = 1.2) -> Dict[str, Any]:
+    """
+    Human-readable summary of dropped files/folders for toast / badge / log feedback, e.g.
+    `文件夹「外文三语总库」（含 128 份 .docx，6 个子文件夹）` or `3 项：文件夹 2 个、文件 1 个（共 25 份 .docx）`.
+    """
+    items: List[str] = []
+    dirs: List[Path] = []
+    files: List[Path] = []
+    missing: List[Path] = []
+    for p in paths:
+        try:
+            pp = Path(p)
+            if pp.is_dir():
+                dirs.append(pp)
+            elif pp.is_file():
+                files.append(pp)
+            else:
+                missing.append(pp)
+        except Exception:
+            missing.append(Path(str(p)))
+
+    per_dir_budget = max(0.1, float(time_budget_s) / max(1, len(dirs)))
+    total_counts: Dict[str, int] = {}
+    any_trunc = False
+    dir_infos: List[Tuple[Path, Dict[str, Any]]] = []
+    for d in dirs:
+        info = _scan_dir_counts(d, time_budget_s=per_dir_budget)
+        dir_infos.append((d, info))
+        any_trunc = any_trunc or bool(info["truncated"])
+        for k, v in info["counts"].items():
+            total_counts[k] = total_counts.get(k, 0) + v
+        sub_txt = f"，{info['sub_dirs']} 个子文件夹" if info["sub_dirs"] else ""
+        items.append(f"📁 {d}（{_fmt_counts(info['counts'], info['truncated'])}{sub_txt}）")
+    for f in files:
+        ext = f.suffix.lower()
+        if ext in _DOC_EXTS:
+            total_counts[ext] = total_counts.get(ext, 0) + 1
+        items.append(f"📄 {f}")
+    for m in missing:
+        items.append(f"❓ {m}（路径不存在或无法访问）")
+
+    if len(dirs) == 1 and not files and not missing:
+        d, info = dir_infos[0]
+        sub_txt = f"，{info['sub_dirs']} 个子文件夹" if info["sub_dirs"] else ""
+        summary = f"文件夹「{d.name or d}」（含 {_fmt_counts(info['counts'], info['truncated'])}{sub_txt}）"
+    elif len(files) == 1 and not dirs and not missing:
+        summary = f"文件「{files[0].name}」"
+    else:
+        kinds: List[str] = []
+        if dirs:
+            kinds.append(f"文件夹 {len(dirs)} 个")
+        if files:
+            kinds.append(f"文件 {len(files)} 个")
+        if missing:
+            kinds.append(f"无效路径 {len(missing)} 个")
+        total_n = len(dirs) + len(files) + len(missing)
+        summary = f"{total_n} 项：" + "、".join(kinds)
+        if total_counts:
+            summary += f"（共 {_fmt_counts(total_counts, any_trunc)}）"
+    return {
+        "summary": summary,
+        "items": items,
+        "dir_count": len(dirs),
+        "file_count": len(files),
+        "missing_count": len(missing),
+        "counts": total_counts,
+    }
 
 
 WM_DROPFILES = 0x0233
@@ -60,6 +169,8 @@ class WinFileDropManager:
     ):
         self.root = root
         self.fallback_cb = fallback_cb
+        # Optional feedback hook `(resolved_paths, hit_widget)` fired after every dispatched drop
+        self.on_dispatched: Optional[Callable[[List[Path], Optional[tk.Misc]], None]] = None
         self._targets: List[Tuple[tk.Misc, Callable[[List[Path]], None]]] = []
         self._drop_queue: "queue.SimpleQueue[Tuple[List[str], int, int]]" = queue.SimpleQueue()
         self._hwnd: Optional[int] = None
@@ -332,3 +443,8 @@ class WinFileDropManager:
         cb = self.resolve_callback_for_widget(hit_widget)
         if cb is not None:
             cb(resolved_paths)
+        if callable(self.on_dispatched):
+            try:
+                self.on_dispatched(resolved_paths, hit_widget)
+            except Exception:
+                pass

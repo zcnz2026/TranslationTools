@@ -2840,9 +2840,13 @@ def render_movie_shaded_docx(
     out_path: Path,
     include_target_col: bool = False,
     target_font: str = "",
+    doc_title: str = "",
 ) -> Path:
     doc_root = ET.Element(f"{W}document")
     body = ET.SubElement(doc_root, f"{W}body")
+    if (doc_title or "").strip():
+        # 正文最开头：单独一行、加粗的剧本题目（供零散改点发译者版/无改点版透传）
+        body.append(_make_m9b_title_paragraph(doc_title.strip()))
 
     sorted_records = sorted(para_records, key=lambda rec: rec["row"]["sort_key"])
     grouped: List[Tuple[str, List[Dict[str, Any]]]] = []
@@ -3020,10 +3024,12 @@ def run_movie_quotes_pipeline(
         safe_stem = docx_xml_utils.sanitize_filename_part(
             resolved_src.display_name or inp_p.stem, fallback="MovieScript", max_len=90
         )
+        script_title = _resolve_doc_title(resolved_src.display_name, inp_p.stem)
         shaded_cn_en_path = render_movie_shaded_docx(
             para_records=para_records,
             out_path=out_d / f"{safe_stem}_中英神话排查底稿_{eff_date}.docx",
             include_target_col=False,
+            doc_title=script_title,
         )
         saved_files: List[str] = [str(shaded_cn_en_path)]
 
@@ -3033,6 +3039,7 @@ def run_movie_quotes_pipeline(
                 para_records=para_records,
                 out_path=out_d / f"{safe_stem}_三语神话排查底稿_{eff_date}.docx",
                 include_target_col=True,
+                doc_title=script_title,
             )
             saved_files.append(str(shaded_tri_path))
 
@@ -4611,6 +4618,730 @@ def _render_audio_substantive_docx(
     return _quote_mod._write_standard_word_package(out_path, doc_root)
 
 
+# ---------------------------------------------------------------------------
+# 10b. Function 9B+ — 电影用到的中英外段落 / 全部中英底稿标色版 / 对应三语稿
+# ---------------------------------------------------------------------------
+#
+# 颜色体系（严格复用零散改点 `docx_xml_utils.DEFAULT_CONFIG` + 6A 电影排查底纹）：
+#   - 电影音频稿用到的总库片段（无论有无改点）：底纹 `#DDEBF7`（6A `MOVIE_SHD_MARK`）
+#   - 英文（第 2 列）改句子 / 局部改点（UP）：黄色高亮 `col2_up_highlight` = yellow
+#   - 英文（第 2 列）重新翻译 / 整句重译（RV）：青色高亮 `col2_rv_highlight` = cyan
+#   - 外文（第 3 列）UP：浅蓝底纹 `col3_up_highlight` = shd:D9EEF7；RV：`col3_rv_highlight` = lightGray
+#   - 中文（第 1 列）对应改点句：单下划线 `u:single`（零散改点 all_three 模式）
+#   UP / RV 判定：音频稿英文（旧）→ 最新总库英文（新）逐句 diff，复用 `is_strict_rv_sentence`、
+#   `promote_dense_sentence_runs_to_cyan`、`should_promote_region_to_cyan`、`bridge_single_unedited_sentence_in_cyan`、
+#   `compute_precision_yellow`（黄色精确到改动词组 + ≤3 词间隙桥接）与 `apply_full_sentence_highlight`（青色整句）。
+
+_DXU_CFG: Dict[str, Any] = dict(getattr(docx_xml_utils, "DEFAULT_CONFIG", {}) or {})
+M9B_EN_UP_HL = str(_DXU_CFG.get("col2_up_highlight") or "yellow")
+M9B_EN_RV_HL = str(_DXU_CFG.get("col2_rv_highlight") or "cyan")
+M9B_TGT_UP_MARK = str(_DXU_CFG.get("col3_up_highlight") or "shd:D9EEF7")
+M9B_TGT_RV_MARK = str(_DXU_CFG.get("col3_rv_highlight") or "lightGray")
+M9B_CN_CHANGE_MARK = "u:single"
+M9B_YELLOW_GAP_WORDS = 3
+
+_M9B_KIND_RANK = {"none": 0, "punct": 1, "up": 2, "rv": 3}
+_M9B_KIND_LABEL = {
+    "none": "无实质改点（电影用到，#DDEBF7 底纹）",
+    "punct": "仅标点/大小写差异（#DDEBF7 底纹）",
+    "up": "改句子 / 局部改点（英文黄色 UP）",
+    "rv": "重新翻译 / 整句重译（英文青色 RV）",
+}
+_M9B_DST_SENT_RE = re.compile(r"[^。！？!?.\n]+(?:[。！？!?.…]+[」』”’\"')）\]]*)?|[。！？!?.…]+[」』”’\"')）\]]*")
+
+
+def _m9b_join_spans_with_map(text: str, spans: Sequence[Tuple[int, int]]) -> Tuple[str, List[Tuple[int, int, int]]]:
+    """Join `text[s:e].strip()` pieces with single spaces; return `(joined, [(joined_off, orig_off, length), ...])`."""
+    parts: List[str] = []
+    pieces: List[Tuple[int, int, int]] = []
+    pos = 0
+    for s, e in spans:
+        if e <= s:
+            continue
+        raw = (text or "")[s:e]
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        lead = len(raw) - len(raw.lstrip())
+        if parts:
+            pos += 1
+        pieces.append((pos, s + lead, len(stripped)))
+        parts.append(stripped)
+        pos += len(stripped)
+    return " ".join(parts), pieces
+
+
+def _m9b_map_joined_span(a: int, b: int, pieces: Sequence[Tuple[int, int, int]]) -> List[Tuple[int, int]]:
+    out: List[Tuple[int, int]] = []
+    for j0, o0, ln in pieces:
+        ov_a = max(a, j0)
+        ov_b = min(b, j0 + ln)
+        if ov_b > ov_a:
+            out.append((o0 + ov_a - j0, o0 + ov_b - j0))
+    return out
+
+
+def _m9b_trim_span(text: str, s: int, e: int) -> Optional[Tuple[int, int]]:
+    while s < e and text[s].isspace():
+        s += 1
+    while e > s and text[e - 1].isspace():
+        e -= 1
+    return (s, e) if e > s else None
+
+
+def _m9b_bridge_marks(text: str, marks: Sequence[Tuple[int, int, str]], max_gap_words: int = M9B_YELLOW_GAP_WORDS) -> List[Tuple[int, int, str]]:
+    """Merge overlapping same-color marks; bridge yellow gaps of `<= max_gap_words` words (零散改点 8.3 规则)."""
+    merged: List[Tuple[int, int, str]] = []
+    for s, e, c in sorted(marks, key=lambda x: (x[0], x[1])):
+        if merged and merged[-1][2] == c:
+            ps, pe, _ = merged[-1]
+            gap = text[pe:s] if s > pe else ""
+            if s <= pe or not gap.strip() or (
+                c == M9B_EN_UP_HL and "\n" not in gap and len(_EN_WORD_RE.findall(gap)) <= max_gap_words
+            ):
+                merged[-1] = (ps, max(pe, e), c)
+                continue
+        merged.append((s, e, c))
+    return merged
+
+
+def _classify_audio_en_change(
+    old_en: str,
+    new_en: str,
+    ignore_trivial_punct: bool = True,
+) -> Dict[str, Any]:
+    """
+    Classify script English (old, recorded) -> latest library English (new) exactly like 零散改点:
+      returns `{"kind": none|punct|up|rv, "en_marks": [(s, e, yellow|cyan)], "sent_acts": [(s, e, none|yellow|cyan)]}`
+      with all offsets inside `new_en`.
+    """
+    res: Dict[str, Any] = {"kind": "none", "en_marks": [], "sent_acts": []}
+    if not (new_en or "").strip() or not (old_en or "").strip():
+        return res
+    if _norm_for_line_compare(old_en, is_english=True) == _norm_for_line_compare(new_en, is_english=True):
+        return res
+    if ignore_trivial_punct and _norm_words_only(old_en, is_english=True) == _norm_words_only(new_en, is_english=True):
+        res["kind"] = "punct"
+        return res
+
+    du = docx_xml_utils
+    ops = du.diff_tokens(old_en, new_en)
+    sent_op_lists = du.segment_diff_into_sentences(ops)
+    items: List[Dict[str, Any]] = []
+    for s_ops in sent_op_lists:
+        st = du.sentence_unit_stats(s_ops)
+        if not st["has_edit"]:
+            act = "none"
+        elif du.is_strict_rv_sentence(st):
+            act = "cyan"
+        else:
+            act = "yellow"
+        if st["has_edit"]:
+            s_ratio = float(st.get("change_ratio", 0.0))
+            s_cw = max(int(st.get("del_words", 0)), int(st.get("ins_words", 0)))
+            if s_cw <= 3 and s_ratio < 0.15 and act == "cyan":
+                act = "yellow"
+        items.append({**st, "ops": s_ops, "suggested_action": act})
+
+    acts = [it["suggested_action"] for it in items]
+    acts = du.promote_dense_sentence_runs_to_cyan(items, acts)
+    if du.should_promote_region_to_cyan(items, acts, max_gap_words=M9B_YELLOW_GAP_WORDS):
+        acts = ["cyan" if it.get("has_edit") else "none" for it in items]
+    acts = du.bridge_single_unedited_sentence_in_cyan(items, acts, is_cn=False)
+
+    toks: List[Tuple[str, str, Optional[str]]] = []
+    sent_bounds: List[Tuple[int, int, str]] = []
+    new_pos = 0
+    idx = 0
+    n_items = len(items)
+    while idx < n_items:
+        if acts[idx] == "cyan":
+            c_ops: List[Tuple[str, str]] = []
+            while idx < n_items and acts[idx] == "cyan":
+                c_ops.extend(items[idx]["ops"])
+                idx += 1
+            toks.extend(du.apply_full_sentence_highlight(c_ops, M9B_EN_RV_HL))
+        else:
+            nc_ops: List[Tuple[str, str]] = []
+            while idx < n_items and acts[idx] != "cyan":
+                it = items[idx]
+                if not it.get("has_edit") or acts[idx] == "none":
+                    for k, t in it["ops"]:
+                        if du.is_pure_pronoun_tag_op(k, t):
+                            nc_ops.append((k, t))
+                        elif k != "del":
+                            nc_ops.append(("eq", t))
+                else:
+                    nc_ops.extend(it["ops"])
+                idx += 1
+            for k, t, hl in du.compute_precision_yellow(nc_ops, max_gap_words=M9B_YELLOW_GAP_WORDS):
+                toks.append((k, t, M9B_EN_UP_HL if hl == "yellow" else None))
+
+    raw_marks: List[Tuple[int, int, str]] = []
+    for k, t, hl in toks:
+        if k == "del":
+            continue
+        if hl and not du.is_pure_pronoun_tag_op(k, t):
+            raw_marks.append((new_pos, new_pos + len(t), hl))
+        new_pos += len(t)
+
+    s_pos = 0
+    for it, act in zip(items, acts):
+        s_len = sum(len(t) for k, t in it["ops"] if k != "del")
+        tr = _m9b_trim_span(new_en, s_pos, min(len(new_en), s_pos + s_len))
+        if tr:
+            sent_bounds.append((tr[0], tr[1], act if it.get("has_edit") or act == "cyan" else "none"))
+        s_pos += s_len
+
+    marks: List[Tuple[int, int, str]] = []
+    for s, e, c in raw_marks:
+        tr = _m9b_trim_span(new_en, max(0, s), min(len(new_en), e))
+        if tr:
+            marks.append((tr[0], tr[1], c))
+    marks = _m9b_bridge_marks(new_en, marks)
+
+    # Sentence-level acts must reflect the final rendered colors
+    final_sents: List[Tuple[int, int, str]] = []
+    for s0, s1, act in sent_bounds:
+        cols = {c for (a, b, c) in marks if b > s0 and a < s1}
+        if M9B_EN_RV_HL in cols:
+            final_sents.append((s0, s1, "cyan"))
+        elif M9B_EN_UP_HL in cols:
+            final_sents.append((s0, s1, "yellow"))
+        else:
+            final_sents.append((s0, s1, "none"))
+
+    has_rv = any(c == M9B_EN_RV_HL for _, _, c in marks)
+    has_up = any(c == M9B_EN_UP_HL for _, _, c in marks)
+    res["kind"] = "rv" if has_rv else ("up" if has_up else "punct")
+    res["en_marks"] = marks
+    res["sent_acts"] = final_sents
+    return res
+
+
+def _m9b_split_sentences(text: str, ranges: Sequence[Tuple[int, int]]) -> List[Tuple[int, int]]:
+    out: List[Tuple[int, int]] = []
+    for s, e in ranges:
+        if e <= s:
+            continue
+        sub = (text or "")[s:e]
+        for m in _M9B_DST_SENT_RE.finditer(sub):
+            tr = _m9b_trim_span(sub, m.start(), m.end())
+            if tr and re.search(r"\w", sub[tr[0]:tr[1]]):
+                out.append((s + tr[0], s + tr[1]))
+            elif tr and out:
+                out[-1] = (out[-1][0], s + tr[1])
+    return out
+
+
+def _m9b_project_sentence_acts(
+    src_sents: Sequence[Tuple[int, int, str]],
+    dst_sents: Sequence[Tuple[int, int]],
+) -> List[Tuple[int, int, str]]:
+    """Project English sentence acts onto Chinese / foreign sentences (1:1 when counts match, else proportional)."""
+    if not dst_sents or not any(a in ("yellow", "cyan") for _, _, a in src_sents):
+        return []
+    if len(src_sents) == len(dst_sents):
+        return _m9b_merge_adjacent_acts(
+            [(d0, d1, a) for (_, _, a), (d0, d1) in zip(src_sents, dst_sents) if a in ("yellow", "cyan")]
+        )
+
+    src_len = float(sum(max(1, e - s) for s, e, _ in src_sents))
+    dst_bounds: List[Tuple[float, float]] = []
+    acc = 0.0
+    for d0, d1 in dst_sents:
+        ln = float(max(1, d1 - d0))
+        dst_bounds.append((acc, acc + ln))
+        acc += ln
+    dst_len = acc
+    out_act: List[Optional[str]] = [None] * len(dst_sents)
+    cum = 0.0
+    for s, e, a in src_sents:
+        ln = float(max(1, e - s))
+        x0 = cum / src_len * dst_len
+        x1 = (cum + ln) / src_len * dst_len
+        cum += ln
+        if a not in ("yellow", "cyan"):
+            continue
+        for j, (c0, c1) in enumerate(dst_bounds):
+            ov = min(c1, x1) - max(c0, x0)
+            if ov <= 0:
+                continue
+            if ov >= 0.25 * (c1 - c0) or ov >= 0.5 * (x1 - x0):
+                out_act[j] = "cyan" if (a == "cyan" or out_act[j] == "cyan") else "yellow"
+    return _m9b_merge_adjacent_acts([(d0, d1, a) for (d0, d1), a in zip(dst_sents, out_act) if a])
+
+
+def _m9b_merge_adjacent_acts(acts: Sequence[Tuple[int, int, str]], max_gap: int = 2) -> List[Tuple[int, int, str]]:
+    """Join consecutive same-act sentences separated only by the inter-sentence space (continuous marking)."""
+    out: List[Tuple[int, int, str]] = []
+    for s, e, a in acts:
+        if out and out[-1][2] == a and 0 <= s - out[-1][1] <= max_gap:
+            out[-1] = (out[-1][0], e, a)
+        else:
+            out.append((s, e, a))
+    return out
+
+
+def _m9b_tri_row_finder(tri_idx: Optional["TrilingualLibraryIndex"], same_as_lib: bool) -> Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Return `find(lib_row) -> tri_row|None` mapping latest CN-EN paragraphs to 外文三语稿总库 paragraphs."""
+    if tri_idx is None:
+        return lambda _row: None
+    if same_as_lib:
+        return lambda row: row if (row.get("target_text") or "").strip() else None
+
+    by_loose: Dict[str, List[Dict[str, Any]]] = {}
+    for r in tri_idx.rows:
+        if (r.get("target_text") or "").strip():
+            by_loose.setdefault(r["cn_loose"], []).append(r)
+    cache: Dict[Tuple[str, int, int], Optional[Dict[str, Any]]] = {}
+
+    def _find(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        ck = (row.get("abs_path", ""), int(row.get("tbl_idx", 0)), int(row.get("row_idx", 0)))
+        if ck in cache:
+            return cache[ck]
+        hit: Optional[Dict[str, Any]] = None
+        cands = by_loose.get(row["cn_loose"])
+        if cands:
+            if len(cands) == 1:
+                hit = cands[0]
+            else:
+                same_t = [c for c in cands if c["title_keys"] & row["title_keys"]]
+                pool = same_t or cands
+                hit = max(pool, key=lambda c: _quote_mod._en_lexical_overlap(row.get("en_text", ""), c.get("en_text", "")))
+        elif len(row["cn_loose"]) >= 6:
+            try:
+                m = match_block_to_library(row["cn_text"], row.get("en_text", ""), row.get("article_title", ""), tri_idx)
+            except Exception:
+                m = None
+            if m is not None and m["cn_sim"] >= 0.85 and (m["row"].get("target_text") or "").strip():
+                ratio = len(m["row"]["cn_loose"]) / max(1, len(row["cn_loose"]))
+                if 0.7 <= ratio <= 1.45:
+                    hit = m["row"]
+        cache[ck] = hit
+        return hit
+
+    return _find
+
+
+def _m9b_para_key(row: Dict[str, Any]) -> Tuple[str, int, int]:
+    return (str(row.get("abs_path", "")), int(row.get("tbl_idx", 0)), int(row.get("row_idx", 0)))
+
+
+def _m9b_article_key(row: Dict[str, Any]) -> Tuple[str, int, str]:
+    return (str(row.get("abs_path", "")), int(row.get("tbl_idx", 0)), str(row.get("article_title", "")))
+
+
+def _make_m9b_title_paragraph(title_text: str) -> ET.Element:
+    """Bold standalone script-title line placed as the very first body paragraph (6A / 9B outputs).
+
+    Prefers the shared `quote_checker._make_doc_title_paragraph` (讲道稿同款：加粗居中 16pt + `SermonDocTitle` 书签，
+    pipeline.py 发译者版/无改点版据此透传题目) when available; otherwise builds an equivalent paragraph locally.
+    """
+    shared_fn = getattr(_quote_mod, "_make_doc_title_paragraph", None)
+    if callable(shared_fn):
+        try:
+            p_shared = shared_fn(title_text)
+            if isinstance(p_shared, ET.Element):
+                return p_shared
+        except Exception:
+            pass
+    p = ET.Element(f"{W}p")
+    pPr = ET.SubElement(p, f"{W}pPr")
+    ET.SubElement(pPr, f"{W}widowControl", {f"{W}val": "0"})
+    ET.SubElement(pPr, f"{W}spacing", {f"{W}before": "0", f"{W}after": "120", f"{W}line": "400", f"{W}lineRule": "exact"})
+    ET.SubElement(pPr, f"{W}jc", {f"{W}val": "center"})
+    rPr = ET.Element(f"{W}rPr")
+    ET.SubElement(rPr, f"{W}rFonts", {f"{W}ascii": "Georgia", f"{W}hAnsi": "Georgia", f"{W}eastAsia": "宋体", f"{W}cs": "Georgia"})
+    ET.SubElement(rPr, f"{W}b")
+    ET.SubElement(rPr, f"{W}bCs")
+    ET.SubElement(rPr, f"{W}sz", {f"{W}val": "32"})
+    ET.SubElement(rPr, f"{W}szCs", {f"{W}val": "32"})
+    ET.SubElement(p, f"{W}bookmarkStart", {f"{W}id": "0", f"{W}name": "SermonDocTitle"})
+    p.append(docx_xml_utils.make_run(title_text, base_rPr=rPr))
+    ET.SubElement(p, f"{W}bookmarkEnd", {f"{W}id": "0"})
+    return p
+
+
+def _resolve_doc_title(display_name: str, fallback: str = "") -> str:
+    nm = (display_name or "").strip() or (fallback or "").strip()
+    if nm.lower().endswith((".xlsx", ".docx", ".xls", ".doc", ".csv")):
+        nm = nm.rsplit(".", 1)[0]
+    return nm.strip()
+
+
+def _make_m9b_legend_paragraph(include_tgt: bool, include_cn: bool = True) -> ET.Element:
+    p = ET.Element(f"{W}p")
+    pPr = ET.SubElement(p, f"{W}pPr")
+    ET.SubElement(pPr, f"{W}spacing", {f"{W}before": "0", f"{W}after": "120", f"{W}line": "360", f"{W}lineRule": "exact"})
+    rPr = ET.Element(f"{W}rPr")
+    ET.SubElement(rPr, f"{W}rFonts", {f"{W}ascii": "Georgia", f"{W}hAnsi": "Georgia", f"{W}eastAsia": "宋体", f"{W}cs": "Georgia"})
+    ET.SubElement(rPr, f"{W}sz", {f"{W}val": "18"})
+    ET.SubElement(rPr, f"{W}szCs", {f"{W}val": "18"})
+    mk = docx_xml_utils.make_run
+    p.append(mk("图例：", base_rPr=rPr))
+    p.append(mk("电影音频稿用到（无实质改点）", base_rPr=rPr, shd_fill=MOVIE_SHD_HEX))
+    p.append(mk("；英文 ", base_rPr=rPr))
+    p.append(mk("改句子（局部改点 UP）", base_rPr=rPr, highlight=M9B_EN_UP_HL))
+    p.append(mk("；英文 ", base_rPr=rPr))
+    p.append(mk("重新翻译（整句重译 RV）", base_rPr=rPr, highlight=M9B_EN_RV_HL))
+    if include_cn:
+        p.append(mk("；中文 ", base_rPr=rPr))
+        p.append(mk("对应改点句", base_rPr=rPr, inline_style=(None, False, False, "single")))
+    if include_tgt:
+        up_fill = M9B_TGT_UP_MARK.split(":", 1)[1] if M9B_TGT_UP_MARK.lower().startswith("shd:") else None
+        p.append(mk("；外文 ", base_rPr=rPr))
+        if up_fill:
+            p.append(mk("改句子", base_rPr=rPr, shd_fill=up_fill))
+        else:
+            p.append(mk("改句子", base_rPr=rPr, highlight=M9B_TGT_UP_MARK))
+        p.append(mk(" / ", base_rPr=rPr))
+        p.append(mk("重新翻译", base_rPr=rPr, highlight=M9B_TGT_RV_MARK))
+    p.append(mk("（颜色规则与零散改点一致）", base_rPr=rPr))
+    return p
+
+
+def _make_m9b_marked_cell(
+    width_dxa: int,
+    full_text: str,
+    used_spans: Sequence[Tuple[int, int]],
+    change_marks: Sequence[Tuple[int, int, str]],
+    is_english: bool = False,
+    font_name: str = "",
+) -> ET.Element:
+    """6A-style cell: `#DDEBF7` used-span shading, then overlay 零散改点 change marks (highlight / shd / underline)."""
+    tc = _make_movie_shaded_cell(width_dxa, full_text, used_spans, is_english=is_english, font_name=font_name)
+    if full_text and change_marks:
+        rank = {M9B_EN_UP_HL: 0, M9B_TGT_UP_MARK: 0, M9B_CN_CHANGE_MARK: 0, M9B_EN_RV_HL: 1, M9B_TGT_RV_MARK: 1}
+        ordered = sorted([(s, e, m) for s, e, m in change_marks if e > s], key=lambda x: rank.get(x[2], 0))
+        if ordered:
+            docx_xml_utils.apply_highlights_to_col3_cell(tc, ordered)
+    return tc
+
+
+def _m9b_tgt_marks_from_acts(acts: Sequence[Tuple[int, int, str]]) -> List[Tuple[int, int, str]]:
+    return [(s, e, M9B_TGT_RV_MARK if a == "cyan" else M9B_TGT_UP_MARK) for s, e, a in acts]
+
+
+def _m9b_cn_marks_from_acts(acts: Sequence[Tuple[int, int, str]]) -> List[Tuple[int, int, str]]:
+    return [(s, e, M9B_CN_CHANGE_MARK) for s, e, _ in acts]
+
+
+def _build_m9b_paragraph_records(
+    usage_records: Sequence[Dict[str, Any]],
+    tri_find: Callable[[Dict[str, Any]], Optional[Dict[str, Any]]],
+) -> List[Dict[str, Any]]:
+    """Aggregate per-block usage into per-library-paragraph records (script order of first appearance)."""
+    para_map: Dict[Tuple[str, int, int], Dict[str, Any]] = {}
+    for u in usage_records:
+        row = u["row"]
+        pk = _m9b_para_key(row)
+        pr = para_map.get(pk)
+        if pr is None:
+            tri_row = tri_find(row)
+            pr = {
+                "row": row,
+                "tri_row": tri_row,
+                "order": u["order"],
+                "zh_spans": [],
+                "en_spans": [],
+                "tgt_spans": [],
+                "en_marks": [],
+                "zh_marks": [],
+                "tgt_marks": [],
+                "kind": "none",
+                "line_ranges": [],
+                "time_ranges": [],
+                "script_tgts": [],
+            }
+            para_map[pk] = pr
+        pr["order"] = min(pr["order"], u["order"])
+        pr["zh_spans"].extend(u["zh_spans"])
+        pr["en_spans"].extend(u["en_spans"])
+        pr["en_marks"].extend(u["en_marks"])
+        if _M9B_KIND_RANK.get(u["kind"], 0) > _M9B_KIND_RANK.get(pr["kind"], 0):
+            pr["kind"] = u["kind"]
+        if u.get("line_range"):
+            pr["line_ranges"].append(str(u["line_range"]))
+        if u.get("time_range"):
+            pr["time_ranges"].append(str(u["time_range"]))
+        if u.get("scr_tgt"):
+            pr["script_tgts"].append(u["scr_tgt"])
+
+        # Chinese: project English sentence acts onto Chinese sentences inside used zh spans
+        if u["sent_acts"]:
+            zh_sents = _m9b_split_sentences(row["cn_text"], _quote_mod._merge_intervals(u["zh_spans"]))
+            pr["zh_marks"].extend(_m9b_cn_marks_from_acts(_m9b_project_sentence_acts(u["sent_acts"], zh_sents)))
+
+        # Foreign (外文三语稿总库 paragraph)
+        tri_row = pr["tri_row"]
+        tgt_txt = (tri_row.get("target_text") or "") if tri_row else ""
+        if tgt_txt.strip():
+            en_len = len(row.get("en_text") or "")
+            if tri_row is row and u.get("lib_tgt_spans"):
+                t_spans = [tuple(sp) for sp in u["lib_tgt_spans"] if sp[1] > sp[0]]
+            else:
+                en_rng = (u["en_spans"][0][0], u["en_spans"][-1][1]) if u["en_spans"] else (0, en_len)
+                scr_lines = [u["scr_tgt"]] if u.get("scr_tgt") else []
+                t_spans = [_locate_target_span_in_lib(tgt_txt, scr_lines, en_rng, en_len)]
+            t_spans = [sp for sp in t_spans if sp[1] > sp[0]]
+            pr["tgt_spans"].extend(t_spans)
+            if u["sent_acts"] and t_spans:
+                tgt_sents = _m9b_split_sentences(tgt_txt, _quote_mod._merge_intervals(t_spans))
+                pr["tgt_marks"].extend(_m9b_tgt_marks_from_acts(_m9b_project_sentence_acts(u["sent_acts"], tgt_sents)))
+
+    out = sorted(para_map.values(), key=lambda r: r["order"])
+    for pr in out:
+        pr["zh_spans"] = _quote_mod._merge_intervals(pr["zh_spans"])
+        pr["en_spans"] = _quote_mod._merge_intervals(pr["en_spans"])
+        pr["tgt_spans"] = _quote_mod._merge_intervals(pr["tgt_spans"])
+    return out
+
+
+def _m9b_tgt_cell_text(pr_or_row_tri: Optional[Dict[str, Any]], tri_mode: str) -> str:
+    if pr_or_row_tri is not None and (pr_or_row_tri.get("target_text") or "").strip():
+        return pr_or_row_tri["target_text"]
+    if tri_mode == "none":
+        return "【未提供外文三语稿总库】"
+    return "【外文三语稿总库中未匹配到对应段落】"
+
+
+def _render_m9b_used_paragraphs_docx(
+    para_records: Sequence[Dict[str, Any]],
+    unmatched_items: Sequence[Dict[str, Any]],
+    out_path: Path,
+    doc_title: str,
+    tri_mode: str,
+    target_font: str = "",
+) -> Path:
+    """文档 1：电影剧本中用到的中英外段落（按剧本出现顺序，含改点颜色）。"""
+    doc_root = ET.Element(f"{W}document")
+    body = ET.SubElement(doc_root, f"{W}body")
+    if doc_title:
+        body.append(_make_m9b_title_paragraph(doc_title))
+    body.append(_quote_mod._make_article_heading_paragraph("电影剧本中用到的中英外段落（按剧本出现顺序）", space_before=40))
+    body.append(_make_m9b_legend_paragraph(include_tgt=True))
+
+    col_w = (1960, 3800, 4400, 4400)  # 14560 dxa
+    tgt_hdr = "外文（外文三语稿总库）" if tri_mode != "script" else "外文（未提供三语总库，暂列剧本外文）"
+    tbl = _quote_mod._make_bordered_table(col_w)
+    hdr = ET.SubElement(tbl, f"{W}tr")
+    for w_i, h_t in zip(col_w, ("序号 / 剧本行号 / 篇目 / 改点类型", "中文", "英文（最新总库）", tgt_hdr)):
+        hdr.append(_quote_mod._make_shaded_cell(w_i, h_t, (), bold=True, first_line_indent=0, font_sz_half_pt="20", header_fill="E2E8F0"))
+
+    for seq, pr in enumerate(para_records, start=1):
+        row = pr["row"]
+        tr = ET.SubElement(tbl, f"{W}tr")
+        meta = (
+            f"#{seq} | 行 {', '.join(dict.fromkeys(pr['line_ranges'])) or '-'}\n"
+            f"《{row.get('article_title', '')}》\n"
+            f"{_M9B_KIND_LABEL.get(pr['kind'], pr['kind'])}"
+        )
+        tr.append(_quote_mod._make_shaded_cell(col_w[0], meta, (), first_line_indent=0, font_sz_half_pt="18"))
+        tr.append(_make_m9b_marked_cell(col_w[1], row["cn_text"], pr["zh_spans"], pr["zh_marks"]))
+        tr.append(_make_m9b_marked_cell(col_w[2], row["en_text"], pr["en_spans"], pr["en_marks"], is_english=True))
+        if tri_mode == "script":
+            scr_t = "\n".join(dict.fromkeys(t for t in pr["script_tgts"] if t)) or "【剧本无外文列】"
+            tr.append(_make_movie_shaded_cell(col_w[3], scr_t, (), font_name=target_font))
+        else:
+            tri_row = pr.get("tri_row")
+            tgt_txt = _m9b_tgt_cell_text(tri_row, tri_mode)
+            has_t = bool(tri_row is not None and (tri_row.get("target_text") or "").strip())
+            tr.append(
+                _make_m9b_marked_cell(
+                    col_w[3],
+                    tgt_txt,
+                    pr["tgt_spans"] if has_t else (),
+                    pr["tgt_marks"] if has_t else (),
+                    font_name=target_font,
+                )
+            )
+    body.append(tbl)
+    if not para_records:
+        body.append(_quote_mod._make_article_heading_paragraph("未在最新总库中匹配到电影音频稿用到的段落", space_before=120))
+
+    if unmatched_items:
+        body.append(_quote_mod._make_article_heading_paragraph(f"未在最新总库匹配到的剧本段落（{len(unmatched_items)} 处，需人工排查）", space_before=240))
+        u_w = (1960, 4200, 4200, 4200)
+        u_tbl = _quote_mod._make_bordered_table(u_w)
+        u_hdr = ET.SubElement(u_tbl, f"{W}tr")
+        for w_i, h_t in zip(u_w, ("序号 / 剧本行号", "剧本中文", "剧本英文", "剧本外文")):
+            u_hdr.append(_quote_mod._make_shaded_cell(w_i, h_t, (), bold=True, first_line_indent=0, font_sz_half_pt="20", header_fill="E2E8F0"))
+        for ui, it in enumerate(unmatched_items, start=1):
+            tr = ET.SubElement(u_tbl, f"{W}tr")
+            tr.append(_quote_mod._make_shaded_cell(u_w[0], f"#{ui} | 行 {it.get('line_range') or '-'}", (), first_line_indent=0, font_sz_half_pt="18"))
+            tr.append(_make_movie_shaded_cell(u_w[1], it.get("cn", ""), ()))
+            tr.append(_make_movie_shaded_cell(u_w[2], it.get("en", ""), (), is_english=True))
+            tr.append(_make_movie_shaded_cell(u_w[3], it.get("tgt", ""), (), font_name=target_font))
+        body.append(u_tbl)
+
+    body.append(ET.Element(f"{W}p"))
+    _quote_mod._append_landscape_sectpr(body)
+    return _quote_mod._write_standard_word_package(out_path, doc_root)
+
+
+def _render_m9b_all_paragraphs_docx(
+    article_groups: Sequence[Tuple[str, List[Dict[str, Any]]]],
+    used_by_key: Dict[Tuple[str, int, int], Dict[str, Any]],
+    out_path: Path,
+    doc_title: str,
+    include_tgt: bool,
+    tri_find: Callable[[Dict[str, Any]], Optional[Dict[str, Any]]],
+    tri_mode: str,
+    target_font: str = "",
+) -> Path:
+    """文档 2（中英，include_tgt=False）/ 文档 3（中英外，include_tgt=True）：涉及篇目全部段落，电影用到段落按改点标色。"""
+    doc_root = ET.Element(f"{W}document")
+    body = ET.SubElement(doc_root, f"{W}body")
+    if doc_title:
+        body.append(_make_m9b_title_paragraph(doc_title))
+    body.append(_make_m9b_legend_paragraph(include_tgt=include_tgt))
+    col_w = (3640, 5460, 5460) if include_tgt else (5828, 8742)
+
+    for g_i, (art_title, rows) in enumerate(article_groups):
+        body.append(_quote_mod._make_article_heading_paragraph(art_title, space_before=60 if g_i == 0 else 200))
+        tbl = _quote_mod._make_bordered_table(col_w)
+        for row in rows:
+            pr = used_by_key.get(_m9b_para_key(row))
+            tr = ET.SubElement(tbl, f"{W}tr")
+            tr.append(_make_m9b_marked_cell(col_w[0], row["cn_text"], pr["zh_spans"] if pr else (), pr["zh_marks"] if pr else ()))
+            tr.append(
+                _make_m9b_marked_cell(
+                    col_w[1], row["en_text"], pr["en_spans"] if pr else (), pr["en_marks"] if pr else (), is_english=True
+                )
+            )
+            if include_tgt:
+                tri_row = pr["tri_row"] if pr else tri_find(row)
+                has_t = bool(tri_row is not None and (tri_row.get("target_text") or "").strip())
+                tr.append(
+                    _make_m9b_marked_cell(
+                        col_w[2],
+                        _m9b_tgt_cell_text(tri_row, tri_mode),
+                        pr["tgt_spans"] if (pr and has_t) else (),
+                        pr["tgt_marks"] if (pr and has_t) else (),
+                        font_name=target_font,
+                    )
+                )
+        body.append(tbl)
+
+    if not article_groups:
+        body.append(_quote_mod._make_article_heading_paragraph("未在最新总库中匹配到电影音频稿涉及的篇目", space_before=60))
+    body.append(ET.Element(f"{W}p"))
+    _quote_mod._append_landscape_sectpr(body)
+    return _quote_mod._write_standard_word_package(out_path, doc_root)
+
+
+def _export_m9b_paragraph_docs(
+    usage_records: Sequence[Dict[str, Any]],
+    unmatched_items: Sequence[Dict[str, Any]],
+    lib_idx: "TrilingualLibraryIndex",
+    lib_p: Path,
+    master_trilingual_dir: Union[str, Path],
+    out_d: Path,
+    safe_stem: str,
+    doc_title: str,
+    eff_date: str,
+    log_fn: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Any]:
+    """Generate the 3 new 9B Word documents; returns paths + stats."""
+    tri_idx: Optional[TrilingualLibraryIndex] = None
+    tri_mode = "none"
+    tri_dir_s = str(master_trilingual_dir or "").strip().strip("\"'")
+    same_as_lib = False
+    if tri_dir_s:
+        tri_p = Path(tri_dir_s).resolve()
+        if not tri_p.exists():
+            if log_fn:
+                log_fn(f"⚠️ 外文三语稿总库路径不存在：{tri_p}（文档 1/3 外文列将降级）")
+        else:
+            tri_idx = load_trilingual_library_index(tri_p, log_fn=log_fn)
+            if tri_idx.has_trilingual:
+                tri_mode = "master"
+                same_as_lib = os.path.normcase(str(tri_p)) == os.path.normcase(str(lib_p))
+            else:
+                if log_fn:
+                    log_fn("⚠️ 外文三语稿总库中未检测到第 3 列外文，文档 1/3 外文列将降级")
+                tri_idx = None
+    if tri_idx is None and lib_idx.has_trilingual:
+        tri_idx = lib_idx
+        tri_mode = "library"
+        same_as_lib = True
+        if log_fn:
+            log_fn("ℹ️ 未提供外文三语稿总库：最新总库本身含外文列，三语输出改用最新总库外文")
+    tri_find = _m9b_tri_row_finder(tri_idx, same_as_lib)
+
+    para_records = _build_m9b_paragraph_records(usage_records, tri_find)
+    used_by_key = {_m9b_para_key(pr["row"]): pr for pr in para_records}
+
+    # 涉及篇目：被电影用到的段落所在文章（同一文件 + 同一表格 + 同一篇名）
+    involved: Dict[Tuple[str, int, str], int] = {}
+    for pr in para_records:
+        ak = _m9b_article_key(pr["row"])
+        if ak not in involved:
+            involved[ak] = len(involved)
+    rows_by_art: Dict[Tuple[str, int, str], List[Dict[str, Any]]] = {ak: [] for ak in involved}
+    for r in lib_idx.rows:
+        ak = _m9b_article_key(r)
+        if ak in rows_by_art:
+            rows_by_art[ak].append(r)
+    art_order = sorted(involved.keys(), key=lambda ak: min((r["sort_key"] for r in rows_by_art[ak]), default=(0, 0, 0)))
+    article_groups: List[Tuple[str, List[Dict[str, Any]]]] = [
+        (ak[2] or Path(ak[0]).stem, sorted(rows_by_art[ak], key=lambda r: r["sort_key"])) for ak in art_order
+    ]
+    total_rows = sum(len(rs) for _, rs in article_groups)
+
+    out: Dict[str, Any] = {
+        "trilingual_source": tri_mode,
+        "used_paragraph_count": len(para_records),
+        "involved_article_count": len(article_groups),
+        "all_paragraph_count": total_rows,
+        "kind_counts": {k: sum(1 for pr in para_records if pr["kind"] == k) for k in _M9B_KIND_RANK},
+        "tri_matched_count": 0,
+        "used_paragraphs_docx_path": "",
+        "all_cn_en_docx_path": "",
+        "all_trilingual_docx_path": "",
+        "paragraph_records": para_records,
+    }
+
+    doc1 = _render_m9b_used_paragraphs_docx(
+        para_records,
+        unmatched_items,
+        out_d / f"{safe_stem}_电影用到的中英外段落_{eff_date}.docx",
+        doc_title=doc_title,
+        tri_mode=tri_mode if tri_mode != "none" else "script",
+    )
+    out["used_paragraphs_docx_path"] = str(doc1)
+    doc2 = _render_m9b_all_paragraphs_docx(
+        article_groups,
+        used_by_key,
+        out_d / f"{safe_stem}_全部段落中英底稿_标色版_{eff_date}.docx",
+        doc_title=doc_title,
+        include_tgt=False,
+        tri_find=tri_find,
+        tri_mode=tri_mode,
+    )
+    out["all_cn_en_docx_path"] = str(doc2)
+    if tri_mode != "none":
+        out["tri_matched_count"] = sum(
+            1 for _, rs in article_groups for r in rs if (tri_find(r) or {}).get("target_text", "").strip()
+        )
+        doc3 = _render_m9b_all_paragraphs_docx(
+            article_groups,
+            used_by_key,
+            out_d / f"{safe_stem}_全部段落三语稿_标色版_{eff_date}.docx",
+            doc_title=doc_title,
+            include_tgt=True,
+            tri_find=tri_find,
+            tri_mode=tri_mode,
+        )
+        out["all_trilingual_docx_path"] = str(doc3)
+        if log_fn and out["tri_matched_count"] < total_rows:
+            log_fn(f"⚠️ 三语稿：{total_rows - out['tri_matched_count']} / {total_rows} 个段落未在外文三语稿总库中找到对应外文（已在文档中标注）")
+    elif log_fn:
+        log_fn("⚠️ 未提供「外文三语稿总库」且最新总库无外文列：跳过《全部段落三语稿》，《电影用到的中英外段落》外文列暂列剧本外文")
+    return out
+
+
 def run_audio_substantive_diff_pipeline(
     script_path: Union[str, Path],
     library_dir: Union[str, Path],
@@ -4626,6 +5357,8 @@ def run_audio_substantive_diff_pipeline(
     date_str: str = "",
     log_fn: Optional[Callable[[str], None]] = None,
     progress_fn: Optional[Callable[[float, str], None]] = None,
+    master_trilingual_dir: Union[str, Path] = "",
+    export_paragraph_docs: bool = True,
 ) -> Dict[str, Any]:
     """
     Function 9B — 音频稿实质性改点双栏对比:
@@ -4633,16 +5366,25 @@ def run_audio_substantive_diff_pipeline(
       - Compares each quote block in recorded script against latest library paragraph-by-paragraph
       - Filters out identical segments (and pronoun `(s)`/`(pl)` tags, speaker introducers, and optionally pure punctuation/quote/case diffs)
       - Exports `音频稿实质性改点对比表.xlsx` & `.docx` ready for English-team substantive review
+      - `export_paragraph_docs=True` additionally exports (colors identical to 零散改点 UP yellow / RV cyan):
+          1. `<剧本>_电影用到的中英外段落_<date>.docx`（外文取自 `master_trilingual_dir` 外文三语稿总库）
+          2. `<剧本>_全部段落中英底稿_标色版_<date>.docx`（涉及篇目全部中英段落，电影用到段落标色）
+          3. `<剧本>_全部段落三语稿_标色版_<date>.docx`（与文档 2 一一对应的中英外三列；无外文来源时跳过）
     """
     t0 = time.perf_counter()
     lib_p = Path(library_dir).resolve()
     out_d = Path(output_dir).resolve()
     out_d.mkdir(parents=True, exist_ok=True)
+    eff_date = (date_str or "").strip() or datetime.now().strftime("%Y%m%d")
 
     resolved_src = resolve_movie_source(script_path, oauth=oauth, log_fn=log_fn)
     try:
         inp_p = resolved_src.local_path
         script_disp_name = resolved_src.display_name or inp_p.name
+        m9b_safe_stem = docx_xml_utils.sanitize_filename_part(
+            resolved_src.display_name or inp_p.stem, fallback="AudioScript", max_len=90
+        )
+        m9b_doc_title = _resolve_doc_title(resolved_src.display_name, inp_p.stem)
         if progress_fn:
             progress_fn(10.0, "正在从音频稿提取引文段落...")
         if inp_p.suffix.lower() == ".docx":
@@ -4675,6 +5417,9 @@ def run_audio_substantive_diff_pipeline(
     matched_audio: List[Tuple[Dict[str, Any], Optional[Dict[str, Any]], str, str]] = []
     ai_audio_recs: List[Dict[str, Any]] = []
     audio_idx_to_ai: Dict[int, int] = {}
+    usage_records: List[Dict[str, Any]] = []
+    unmatched_para_items: List[Dict[str, Any]] = []
+    para_docs_error = ""
 
     for blk in blocks:
         for sub_blk, m_res in match_block_to_library_multi(blk, lib_idx):
@@ -4717,6 +5462,12 @@ def run_audio_substantive_diff_pipeline(
     for b_i, (blk, m_res, scr_en, scr_tgt) in enumerate(matched_audio):
         if m_res is None:
             unmatched_count += 1
+            unmatched_para_items.append({
+                "line_range": blk.get("line_range", ""),
+                "cn": blk.get("merged_cn_raw") or blk.get("merged_cn_t2s", ""),
+                "en": scr_en,
+                "tgt": scr_tgt,
+            })
             diff_items.append({
                 "seq": len(diff_items) + 1,
                 "line_range": blk.get("line_range", ""),
@@ -4757,6 +5508,35 @@ def run_audio_substantive_diff_pipeline(
         scr_en, scr_tgt = _strip_spoken_introducers_for_line(
             blk.get("merged_cn_raw", ""), scr_en, lib_en_span, scr_tgt, lib_tgt_span
         )
+        if export_paragraph_docs and not para_docs_error:
+            try:
+                joined_en, en_pieces = _m9b_join_spans_with_map(lib_row["en_text"], eff_en_spans)
+                cls = _classify_audio_en_change(scr_en, joined_en, ignore_trivial_punct=ignore_trivial_punct)
+                en_marks_lib: List[Tuple[int, int, str]] = []
+                for ms, me, mc in cls["en_marks"]:
+                    en_marks_lib.extend((a, b, mc) for a, b in _m9b_map_joined_span(ms, me, en_pieces))
+                sent_acts_lib: List[Tuple[int, int, str]] = []
+                for ss, se, sa in cls["sent_acts"]:
+                    mapped = _m9b_map_joined_span(ss, se, en_pieces)
+                    if mapped:
+                        sent_acts_lib.append((mapped[0][0], mapped[-1][1], sa))
+                usage_records.append({
+                    "order": b_i,
+                    "row": lib_row,
+                    "line_range": blk.get("line_range", ""),
+                    "time_range": blk.get("time_range", ""),
+                    "zh_spans": list(ai_rec.get("merged_zh_spans") or m_res["zh_spans"]),
+                    "en_spans": [tuple(sp) for sp in eff_en_spans if sp[1] > sp[0]],
+                    "en_marks": en_marks_lib,
+                    "sent_acts": sent_acts_lib,
+                    "kind": cls["kind"],
+                    "scr_tgt": scr_tgt,
+                    "lib_tgt_spans": list(eff_tgt_spans or []),
+                })
+            except Exception as ex_cls:  # never break the original 9B outputs
+                para_docs_error = f"改点分类失败：{ex_cls}"
+                if log_fn:
+                    log_fn(f"⚠️ 9B 段落文档改点分类异常（原对比表不受影响）：{ex_cls}")
         # Check English equality & substantive difference
         en_exact_norm = _norm_for_line_compare(scr_en, is_english=True) == _norm_for_line_compare(lib_en_span, is_english=True)
         en_words_norm_eq = _norm_words_only(scr_en, is_english=True) == _norm_words_only(lib_en_span, is_english=True)
@@ -4870,6 +5650,46 @@ def run_audio_substantive_diff_pipeline(
         ],
     )
     docx_out = _render_audio_substantive_docx(diff_items, out_d / "音频稿实质性改点对比表.docx")
+    saved_files: List[str] = [str(xlsx_out), str(docx_out)]
+
+    para_docs: Dict[str, Any] = {}
+    if export_paragraph_docs and not para_docs_error:
+        if progress_fn:
+            progress_fn(90.0, "正在导出 电影用到的中英外段落 / 全部段落中英底稿 / 三语稿 Word...")
+        try:
+            para_docs = _export_m9b_paragraph_docs(
+                usage_records=usage_records,
+                unmatched_items=unmatched_para_items,
+                lib_idx=lib_idx,
+                lib_p=lib_p,
+                master_trilingual_dir=master_trilingual_dir,
+                out_d=out_d,
+                safe_stem=m9b_safe_stem,
+                doc_title=m9b_doc_title,
+                eff_date=eff_date,
+                log_fn=log_fn,
+            )
+            for k_p in ("used_paragraphs_docx_path", "all_cn_en_docx_path", "all_trilingual_docx_path"):
+                if para_docs.get(k_p):
+                    saved_files.append(para_docs[k_p])
+            if log_fn:
+                kc = para_docs.get("kind_counts", {})
+                log_fn(
+                    f"📄 9B 段落文档：电影用到 {para_docs['used_paragraph_count']} 段（重译 {kc.get('rv', 0)} | 改句 {kc.get('up', 0)} | "
+                    f"无改点 {kc.get('none', 0) + kc.get('punct', 0)}），涉及 {para_docs['involved_article_count']} 篇 / "
+                    f"{para_docs['all_paragraph_count']} 段"
+                )
+                for k_p, lbl in (
+                    ("used_paragraphs_docx_path", "文档 1 电影用到的中英外段落"),
+                    ("all_cn_en_docx_path", "文档 2 全部段落中英底稿（标色版）"),
+                    ("all_trilingual_docx_path", "文档 3 全部段落三语稿（标色版）"),
+                ):
+                    if para_docs.get(k_p):
+                        log_fn(f"  ✅ {lbl}：{Path(para_docs[k_p]).name}")
+        except Exception as ex_pd:
+            para_docs_error = f"段落文档导出失败：{ex_pd}"
+            if log_fn:
+                log_fn(f"⚠️ 9B 段落 Word 导出失败（原对比表已正常生成）：{ex_pd}")
 
     if progress_fn:
         progress_fn(100.0, "9B 音频稿实质性改点对比完成")
@@ -4888,6 +5708,15 @@ def run_audio_substantive_diff_pipeline(
         "diff_items": diff_items,
         "xlsx_path": str(xlsx_out),
         "docx_path": str(docx_out),
-        "saved_files": [str(xlsx_out), str(docx_out)],
+        "used_paragraphs_docx_path": para_docs.get("used_paragraphs_docx_path", ""),
+        "all_cn_en_docx_path": para_docs.get("all_cn_en_docx_path", ""),
+        "all_trilingual_docx_path": para_docs.get("all_trilingual_docx_path", ""),
+        "trilingual_source": para_docs.get("trilingual_source", ""),
+        "used_paragraph_count": para_docs.get("used_paragraph_count", 0),
+        "involved_article_count": para_docs.get("involved_article_count", 0),
+        "all_paragraph_count": para_docs.get("all_paragraph_count", 0),
+        "change_kind_counts": para_docs.get("kind_counts", {}),
+        "paragraph_docs_error": para_docs_error,
+        "saved_files": saved_files,
         "elapsed_sec": round(time.perf_counter() - t0, 2),
     }

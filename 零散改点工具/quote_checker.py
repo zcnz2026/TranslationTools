@@ -2564,6 +2564,69 @@ def _make_article_heading_paragraph(title_text: str, space_before: int = 160) ->
     return p
 
 
+DOC_TITLE_PARA_MARKER = "SermonDocTitle"
+
+
+def _compose_doc_titles_line(doc_titles: Sequence[str]) -> str:
+    """Single title -> verbatim; multiple (merged output) -> `《A》、《B》` (order-preserving, de-duplicated)."""
+    uniq: List[str] = []
+    for t in doc_titles or ():
+        s = str(t or "").strip()
+        if s and s not in uniq:
+            uniq.append(s)
+    if not uniq:
+        return ""
+    if len(uniq) == 1:
+        return uniq[0]
+    return "、".join(f"《{s.strip('《》')}》" for s in uniq)
+
+
+def _make_doc_title_paragraph(title_text: str) -> ET.Element:
+    """
+    Sermon / script title as the VERY FIRST body paragraph: one standalone, bold, centered line
+    (宋体/Georgia 16pt, black). Tagged with a zero-length bookmark `SermonDocTitle` so downstream
+    零散改点 (`pipeline.py`) can recognise & carry it into 发译者版 / 完整留底版 / 无改点版.
+    """
+    p = ET.Element(f"{W}p")
+    pPr = ET.SubElement(p, f"{W}pPr")
+    ET.SubElement(pPr, f"{W}keepNext")
+    ET.SubElement(pPr, f"{W}widowControl", {f"{W}val": "0"})
+    ET.SubElement(
+        pPr,
+        f"{W}spacing",
+        {f"{W}before": "0", f"{W}after": "160", f"{W}line": "440", f"{W}lineRule": "exact"},
+    )
+    ET.SubElement(pPr, f"{W}jc", {f"{W}val": "center"})
+    ET.SubElement(pPr, f"{W}outlineLvl", {f"{W}val": "0"})
+    ET.SubElement(p, f"{W}bookmarkStart", {f"{W}id": "9001", f"{W}name": DOC_TITLE_PARA_MARKER})
+    ET.SubElement(p, f"{W}bookmarkEnd", {f"{W}id": "9001"})
+    r = ET.SubElement(p, f"{W}r")
+    rPr = ET.SubElement(r, f"{W}rPr")
+    ET.SubElement(
+        rPr,
+        f"{W}rFonts",
+        {f"{W}ascii": "Georgia", f"{W}hAnsi": "Georgia", f"{W}eastAsia": "宋体", f"{W}cs": "Georgia"},
+    )
+    ET.SubElement(rPr, f"{W}b")
+    ET.SubElement(rPr, f"{W}bCs")
+    ET.SubElement(rPr, f"{W}color", {f"{W}val": "000000"})
+    ET.SubElement(rPr, f"{W}sz", {f"{W}val": "32"})
+    ET.SubElement(rPr, f"{W}szCs", {f"{W}val": "32"})
+    t = ET.SubElement(r, f"{W}t")
+    if title_text != title_text.strip():
+        t.attrib[XML_SPACE] = "preserve"
+    t.text = title_text
+    return p
+
+
+def _prepend_doc_title(body: ET.Element, doc_titles: Sequence[str]) -> str:
+    """Insert the bold doc-title line as body paragraph 0 (no-op when no title). Returns the line text."""
+    line = _compose_doc_titles_line(doc_titles)
+    if line:
+        body.insert(0, _make_doc_title_paragraph(line))
+    return line
+
+
 def _make_shaded_cell(
     width_dxa: int,
     full_text: str,
@@ -2701,11 +2764,16 @@ def render_chinese_blue_text_docx(
     ET.SubElement(blue_rPr, f"{W}sz", {f"{W}val": "24"})
     ET.SubElement(blue_rPr, f"{W}szCs", {f"{W}val": "24"})
 
+    top_line = _prepend_doc_title(body, [r.get("doc_title") or "" for r in doc_blue_records])
+    single_titled = bool(top_line) and len(doc_blue_records) == 1
+
     rendered_any = False
     for idx_s, s_rec in enumerate(doc_blue_records):
         s_title = (s_rec.get("doc_title") or "").strip() or "未命名讲道稿"
         items = [x.strip() for x in (s_rec.get("zh_blue_items") or ()) if x and x.strip()]
-        body.append(_make_article_heading_paragraph(s_title, space_before=40 if idx_s == 0 else 240))
+        if not single_titled:
+            # Single-document output already opens with the bold title line -> no duplicate heading
+            body.append(_make_article_heading_paragraph(s_title, space_before=40 if idx_s == 0 else 240))
         rendered_any = True
         if not items:
             p_empty = ET.Element(f"{W}p")
@@ -2745,6 +2813,7 @@ def render_chinese_blue_text_docx(
 def render_extracted_quotes_docx(
     para_records: Sequence[Dict],
     out_path: Path,
+    doc_titles: Sequence[str] = (),
 ) -> Path:
     """
     Render extracted `[中文 | 英文]` library paragraphs in strict citation order
@@ -2754,6 +2823,9 @@ def render_extracted_quotes_docx(
     """
     doc_root = ET.Element(f"{W}document")
     body = ET.SubElement(doc_root, f"{W}body")
+    if not doc_titles:
+        doc_titles = [str(r.get("first_doc_title") or "") for r in para_records]
+    _prepend_doc_title(body, doc_titles)
 
     # Preserve strict chronological citation order (`first_seq`), grouping ONLY consecutive items sharing `article_title`
     ordered_records = sorted(
@@ -2814,6 +2886,7 @@ def render_doc_dedup_report_docx(
     classic_quotes: Sequence[Dict] = (),
     unmatched_titles: Sequence[str] = (),
     ai_audit_note: str = "",
+    doc_titles: Sequence[str] = (),
 ) -> Path:
     """
     Render a clean Word `.docx` cross-document duplicate-citation report:
@@ -2822,6 +2895,7 @@ def render_doc_dedup_report_docx(
     """
     doc_root = ET.Element(f"{W}document")
     body = ET.SubElement(doc_root, f"{W}body")
+    _prepend_doc_title(body, doc_titles or [str(s.get("doc_title") or "") for s in doc_summaries])
 
     body.append(_make_article_heading_paragraph("讲道稿排查神话 · 跨篇重复引用与排查报告", space_before=40))
 
@@ -3327,7 +3401,9 @@ def run_doc_quotes_pipeline(
         else:
             merged_name = f"讲道稿神话摘取汇总_共{len(doc_summaries)}篇_{eff_date}.docx"
         merged_path = docx_xml_utils.safe_join_output_file(out_d, merged_name)
-        merged_path = render_extracted_quotes_docx(all_unique_records, merged_path)
+        merged_path = render_extracted_quotes_docx(
+            all_unique_records, merged_path, doc_titles=[s["doc_title"] for s in doc_summaries]
+        )
         saved_files.append(str(merged_path))
         _log(f"📘 已生成讲道稿神话摘取汇总文档：{merged_path.name}（共去重摘取 {len(all_unique_records)} 段）")
 
@@ -3342,7 +3418,7 @@ def run_doc_quotes_pipeline(
                 continue
             s_out_name = f"讲道稿神话摘取_{s_lbl}_{eff_date}.docx"
             s_out_p = docx_xml_utils.safe_join_output_file(per_dir, s_out_name)
-            s_out_p = render_extracted_quotes_docx(owned_recs, s_out_p)
+            s_out_p = render_extracted_quotes_docx(owned_recs, s_out_p, doc_titles=[s_sum["doc_title"]])
             saved_files.append(str(s_out_p))
             _log(f"  📄 已生成单篇摘取文档：{s_out_p.name}（摘取 {len(owned_recs)} 段）")
 
