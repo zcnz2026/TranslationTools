@@ -1227,6 +1227,125 @@ def _append_part_rows_into_table(
     return appended
 
 
+# ---------------- Mid-document Footnotes Relocation (合并 part 时中间脚注挪到文末) ----------------
+
+_FOOTNOTE_HEADER_EN_RE = re.compile(r"^(?:foot\s*notes?|notes?)\s*[:：]?$", re.IGNORECASE)
+_FOOTNOTE_HEADER_CN_RE = re.compile(r"^(?:注|注释|註釋|脚注|腳注|脚註|註腳|注脚|附注)\s*[:：]?$")
+
+
+def _row_cell_texts(tr: ET.Element) -> List[str]:
+    return [re.sub(r"\s+", " ", _EMPTY_PARA_WS_RE.sub(" ", _get_tc_text(tc))).strip() for tc in tr.findall(f"{W}tc")]
+
+
+def _is_footnotes_header_row(tr: ET.Element) -> bool:
+    """`['' | 注：, 'Footnotes:' / 'Notes:' / 'Footnote:', <any foreign label>]` header row."""
+    cells = _row_cell_texts(tr)
+    if len(cells) < 2:
+        return False
+    c1, c2 = cells[0], cells[1]
+    if c1 and not _FOOTNOTE_HEADER_CN_RE.match(c1):
+        return False
+    return bool(_FOOTNOTE_HEADER_EN_RE.match(c2))
+
+
+def _is_footnote_item_row(tr: ET.Element) -> bool:
+    """Footnote entry / continuation row: Col 1 (Chinese) empty, Col 2 or Col 3 non-empty."""
+    cells = _row_cell_texts(tr)
+    if len(cells) < 2 or cells[0]:
+        return False
+    return any(cells[1:])
+
+
+def _make_blank_row_like(tr: ET.Element) -> ET.Element:
+    """Clone `tr` keeping row/cell properties (borders, widths) and paragraph props, but no text runs."""
+    new_tr = copy.deepcopy(tr)
+    for tc in new_tr.findall(f"{W}tc"):
+        ps = tc.findall(f"{W}p")
+        keep_ppr = None
+        if ps:
+            ppr0 = ps[0].find(f"{W}pPr")
+            keep_ppr = copy.deepcopy(ppr0) if ppr0 is not None else None
+        for ch in list(tc):
+            if _local_tag(ch) != "tcPr":
+                tc.remove(ch)
+        new_p = ET.SubElement(tc, f"{W}p")
+        if keep_ppr is not None:
+            new_p.append(keep_ppr)
+    return new_tr
+
+
+def relocate_mid_document_footnotes_to_end(tbl: Optional[ET.Element]) -> int:
+    """
+    After merging Part tables, move every `Footnotes:` block that sits in the MIDDLE of the merged table
+    (i.e. followed by more body/date rows) to the very end of the table, after the closing date row.
+
+    - Block = optional blank row directly above + header row (`'' | Footnotes: | Забележка:`) + following
+      footnote rows (Col 1 empty, Col 2/3 non-empty) up to the next Col-1 body row / blank row / table end.
+    - All blocks (including one already at the tail) are merged into ONE block: the first header row (with its
+      original XML/run styling) followed by every footnote entry in document order.
+    - Exactly one blank row is kept directly above the relocated header; no double blank rows are left at the
+      original positions.
+
+    Returns the number of mid-document blocks relocated (0 = table untouched).
+    """
+    if tbl is None:
+        return 0
+    rows = tbl.findall(f"{W}tr")
+    n = len(rows)
+    blocks: List[Dict[str, Any]] = []
+    i = 0
+    while i < n:
+        if _is_footnotes_header_row(rows[i]):
+            j = i + 1
+            while j < n and not _is_all_empty_row(rows[j]) and _is_footnote_item_row(rows[j]) and not _is_footnotes_header_row(rows[j]):
+                j += 1
+            spacer = rows[i - 1] if i - 1 >= 0 and _is_all_empty_row(rows[i - 1]) else None
+            tail = all(_is_all_empty_row(r) for r in rows[j:])
+            blocks.append({"spacer": spacer, "header": rows[i], "items": rows[i + 1 : j], "tail": tail})
+            i = j
+            continue
+        i += 1
+
+    if not any(not b["tail"] for b in blocks):
+        return 0
+    mid_cnt = sum(1 for b in blocks if not b["tail"])
+
+    # Detach every block (mid + tail) and close up the seams so no double blank rows remain.
+    blank_template: Optional[ET.Element] = None
+    for b in blocks:
+        cur = list(tbl.findall(f"{W}tr"))
+        hdr_idx = next(k for k, r in enumerate(cur) if r is b["header"])
+        start = hdr_idx - 1 if (b["spacer"] is not None and hdr_idx - 1 >= 0 and cur[hdr_idx - 1] is b["spacer"]) else hdr_idx
+        end = hdr_idx + 1 + len(b["items"])
+        for r in cur[start:end]:
+            tbl.remove(r)
+        if b["spacer"] is not None and blank_template is None:
+            blank_template = b["spacer"]
+        after = list(tbl.findall(f"{W}tr"))
+        if 0 < start < len(after) and _is_all_empty_row(after[start - 1]) and _is_all_empty_row(after[start]):
+            tbl.remove(after[start])
+
+    # Strip trailing blank rows so exactly ONE blank row precedes the relocated Footnotes header.
+    remaining = list(tbl.findall(f"{W}tr"))
+    while remaining and _is_all_empty_row(remaining[-1]):
+        if blank_template is None:
+            blank_template = remaining[-1]
+        tbl.remove(remaining[-1])
+        remaining.pop()
+
+    if blank_template is None:
+        existing_blank = next((r for r in remaining if _is_all_empty_row(r)), None)
+        blank_template = copy.deepcopy(existing_blank) if existing_blank is not None else _make_blank_row_like(blocks[0]["header"])
+
+    if remaining:
+        tbl.append(blank_template)
+    tbl.append(blocks[0]["header"])
+    for b in blocks:
+        for it in b["items"]:
+            tbl.append(it)
+    return mid_cnt
+
+
 def merge_internal_part_tables_in_body(
     root: ET.Element,
     output_mode: str = "single_only",
@@ -1291,6 +1410,7 @@ def merge_internal_part_tables_in_body(
             body.remove(extra_tbl)
         extra_tbl_cnt += 1
 
+    relocate_mid_document_footnotes_to_end(first_tbl)
     strip_staggered_grid_props_from_table(first_tbl)
     return True, extra_tbl_cnt
 
@@ -6747,19 +6867,126 @@ def build_fellowship_output_name(
     return f"{pfx}_{clean_title}-三语稿-{dt}.docx"
 
 
+_MONO_TITLE_MAX_LEN = 72
+_MONO_FILENAME_MAX_LEN = 120
+
+
+def _is_unsafe_cut_char(ch: str) -> bool:
+    """True if a cut placed right BEFORE `ch` would split a grapheme (combining marks, ZWJ/ZWNJ, variation selectors)."""
+    if not ch:
+        return False
+    if unicodedata.category(ch) in ("Mn", "Mc", "Me"):
+        return True
+    return ch in ("\u200c", "\u200d") or 0xFE00 <= ord(ch) <= 0xFE0F
+
+
+def _is_virama_like(ch: str) -> bool:
+    return bool(ch) and (unicodedata.combining(ch) == 9 or "VIRAMA" in unicodedata.name(ch, "") or ch == "\u17d2")
+
+
+def truncate_title_with_ellipsis(title: str, max_len: int = _MONO_TITLE_MAX_LEN) -> str:
+    """
+    Shorten `title` to at most `max_len` characters (including the trailing `...`).
+    Prefers the last word boundary (space); otherwise cuts on a safe grapheme boundary so Bengali / Khmer /
+    Myanmar / Hindi combining vowel signs and viramas are never split from their base consonant.
+    """
+    s = re.sub(r"\s+", " ", title or "").strip()
+    if max_len <= 3 or len(s) <= max_len:
+        return s
+    budget = max_len - 3
+    head = s[:budget]
+    cut = -1
+    if s[budget] == " ":
+        cut = budget
+    else:
+        sp = head.rfind(" ")
+        if sp >= max(1, int(budget * 0.5)):
+            cut = sp
+    if cut < 0:
+        cut = budget
+        while cut > 1 and (_is_unsafe_cut_char(s[cut]) or _is_virama_like(s[cut - 1])):
+            cut -= 1
+    out = s[:cut].rstrip(" ,;:，；：、-—–_.。")
+    return (out or s[:budget]) + "..."
+
+
+def _looks_like_title_text(cn: str, en: str, fl: str) -> bool:
+    if not fl or len(fl) > 200:
+        return False
+    if cn:
+        if len(cn) > 80:
+            return False
+        if len(re.findall(r"[。！？!?]", cn)) >= 2 or cn.endswith("。") or re.search(r"[：:]\s*[“\"]", cn):
+            return False
+    if en and (len(en) > 180 or len(re.findall(r"[.!?](?:\s|$)", en)) >= 2):
+        return False
+    if len(re.findall(r"[.!?।။។ฯ](?:\s|$)", fl)) >= 2:
+        return False
+    return True
+
+
+def extract_monolingual_col3_title(tri_root: ET.Element, fallback_title: str = "") -> str:
+    """
+    Return the foreign (Col 3) main title from Row 0 of the first table of `tri_root`, e.g.
+    `Как човек да се стреми към истината (39)`, sanitized for filenames. Falls back to `fallback_title` when Row 0 is
+    a body paragraph (e.g. Part 2/3 files without a title row) or no table exists.
+    """
+    fb = sanitize_filename_part(fallback_title) if (fallback_title or "").strip() else ""
+    if tri_root is None:
+        return fb
+    tbl = tri_root.find(f".//{W}tbl")
+    if tbl is None:
+        return fb
+    rows = tbl.findall(f"{W}tr")
+    if not rows:
+        return fb
+    tr0 = rows[0]
+    tcs = tr0.findall(f"{W}tc")
+    if len(tcs) < 3:
+        return fb
+    cn, en, fl = _row_cell_texts(tr0)[:3]
+    if not fl:
+        return fb
+    next_tr = rows[1] if len(rows) > 1 else None
+    is_title = _looks_like_title_text(cn, en, fl)
+    if not is_title:
+        try:
+            is_title = _is_main_title_table_row(tr0, next_tr) and len(fl) <= 200
+        except Exception:
+            is_title = False
+    if not is_title and fallback_title and cn:
+        ratio = difflib.SequenceMatcher(None, re.sub(r"\s+", "", cn), re.sub(r"\s+", "", fallback_title)).ratio()
+        is_title = ratio >= 0.8 and len(fl) <= 200
+    if not is_title:
+        return fb
+    fl = _TITLE_PART_WORD_RE.sub("", fl).strip(" _-—–")
+    return sanitize_filename_part(fl) if fl else fb
+
+
 def build_monolingual_output_name(
     lang_code: str,
     base_title: str,
     date_yyyymmdd: str,
     part_num: Optional[int] = None,
+    col3_title: str = "",
+    max_title_len: int = _MONO_TITLE_MAX_LEN,
 ) -> str:
-    """Format target-language monolingual output filename alongside trilingual output."""
+    """Format target-language monolingual output filename alongside trilingual output.
+
+    `BN_সুসমাচার প্রচার করা হল ...-20261224.docx` / `BG_Как човек ... (39)-02-20261225.docx`: prefers the Col 3
+    foreign title (`col3_title`), falls back to `base_title`, no `-外文单语稿` suffix, long titles end with `...`.
+    """
     code = sanitize_filename_part((lang_code or "XX").strip().upper()).rstrip("_") or "XX"
-    clean_title = sanitize_filename_part(clean_title_noise(base_title, is_filename_stem=False) or base_title)
+    if (col3_title or "").strip():
+        clean_title = sanitize_filename_part(col3_title)
+    else:
+        clean_title = sanitize_filename_part(clean_title_noise(base_title, is_filename_stem=False) or base_title)
     dt = re.sub(r"[^0-9]", "", date_yyyymmdd or "") or datetime.now().strftime("%Y%m%d")
-    if part_num is not None:
-        return f"{code}_{clean_title}-{part_num:02d}-外文单语稿-{dt}.docx"
-    return f"{code}_{clean_title}-外文单语稿-{dt}.docx"
+    part_seg = f"-{part_num:02d}" if part_num is not None else ""
+    overhead = len(code) + 1 + len(part_seg) + 1 + len(dt) + len(".docx")
+    title_budget = max(12, min(max_title_len, _MONO_FILENAME_MAX_LEN - overhead))
+    final_title = truncate_title_with_ellipsis(clean_title, title_budget)
+    return f"{code}_{final_title}{part_seg}-{dt}.docx"
 
 
 def export_monolingual_col3_docx(
@@ -7067,6 +7294,10 @@ def run_fellowship_pipeline(
 
         body = doc_root.find(f"{W}body")
         tbl = body.find(f"{W}tbl")
+        if tbl is None:
+            # e.g. a previously exported monolingual `BG_<外文标题>-YYYYMMDD.docx` (no `-外文单语稿` tag anymore) re-dragged in
+            log(f"   ⚠️ 跳过：{src_p.name} 中未找到三语表格（可能是已导出的外文单语稿），不参与整理/合并。")
+            continue
 
         # Resolve effective language per file early so consecutive-space normalization & typography know `doc_lang_code`
         doc_lang_code = (lang_code or "AUTO").strip().upper()
@@ -7216,6 +7447,19 @@ def run_fellowship_pipeline(
                 title_seq_tracker[tk_norm] = seq_n
                 item["part_num"] = seq_n
 
+    # Foreign Col 3 title per doc for monolingual filenames; Part 2..N without a title row borrow the title of a
+    # sibling part (same base title) so all parts share `BG_<外文标题>-NN-日期.docx`.
+    if export_monolingual:
+        for item in processed_docs:
+            item["col3_title"] = extract_monolingual_col3_title(item["root"], fallback_title="")
+        title_to_col3: Dict[str, str] = {}
+        for item in processed_docs:
+            if item["col3_title"]:
+                title_to_col3.setdefault(item["base_title"].strip().lower(), item["col3_title"])
+        for item in processed_docs:
+            if not item["col3_title"]:
+                item["col3_title"] = title_to_col3.get(item["base_title"].strip().lower(), "")
+
     saved_files: List[str] = []
     saved_paths_seen: Set[str] = set()
     monolingual_files: List[str] = []
@@ -7249,6 +7493,7 @@ def run_fellowship_pipeline(
                     base_title=item["base_title"],
                     date_yyyymmdd=dt_str,
                     part_num=item["part_num"],
+                    col3_title=item.get("col3_title", ""),
                 )
                 mono_dst = out_dir_p / mono_name
                 export_monolingual_col3_docx(item["src_path"], mono_dst, item["root"], lang_code=it_code)
@@ -7296,6 +7541,11 @@ def run_fellowship_pipeline(
                     for c_el in extra["comments_root"].findall(f"{W}comment"):
                         merged_comments_root.append(copy.deepcopy(c_el))
 
+            # Move mid-document `Footnotes:` blocks (e.g. at the end of Part 3) to the very end, after the date row
+            fn_moved = relocate_mid_document_footnotes_to_end(merged_tbl)
+            if fn_moved:
+                log(f"   ↪ 已将中间 part 的 {fn_moved} 处 Footnotes 脚注区块挪到全文末尾（日期之后）")
+
             if merged_comments_root is not None and len(merged_comments_root.findall(f"{W}comment")) == 0:
                 merged_comments_root = None
 
@@ -7319,11 +7569,15 @@ def run_fellowship_pipeline(
             )
 
             if export_monolingual:
+                grp_col3_title = extract_monolingual_col3_title(merged_root, fallback_title="") or next(
+                    (d.get("col3_title", "") for d in grp_docs if d.get("col3_title")), ""
+                )
                 mono_name = build_monolingual_output_name(
                     lang_code=grp_code,
                     base_title=first["base_title"],
                     date_yyyymmdd=dt_str,
                     part_num=None,
+                    col3_title=grp_col3_title,
                 )
                 mono_dst = out_dir_p / mono_name
                 export_monolingual_col3_docx(first["src_path"], mono_dst, merged_root, lang_code=grp_code)

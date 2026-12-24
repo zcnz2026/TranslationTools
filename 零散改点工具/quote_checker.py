@@ -57,10 +57,17 @@ import docx_xml_utils  # noqa: E402
 from library_index import normalize_cn, normalize_cn_loose, t2s  # noqa: E402
 
 try:
-    from ai_client import ApiKeyPool, call_gemini_json, format_friendly_api_error, get_shared_key_pool
+    from ai_client import (
+        ApiKeyPool,
+        call_gemini_json,
+        compute_adaptive_ai_workers,
+        format_friendly_api_error,
+        get_shared_key_pool,
+    )
 except ImportError:
     ApiKeyPool = None  # type: ignore
     call_gemini_json = None  # type: ignore
+    compute_adaptive_ai_workers = None  # type: ignore
     format_friendly_api_error = None  # type: ignore
 
 W = docx_xml_utils.W
@@ -2172,7 +2179,11 @@ def verify_doc_spans_with_ai(
         )
         return resp.get("items") or []
 
-    workers = max(1, min(2 if len(pool) > 2 else 1, total_batches))
+    workers = (
+        compute_adaptive_ai_workers(len(pool), total_batches)
+        if callable(compute_adaptive_ai_workers)
+        else max(1, min(2 if len(pool) > 2 else 1, total_batches))
+    )
     id_to_rec = {idx: rec for idx, rec in indexed}
 
     with ThreadPoolExecutor(max_workers=workers) as ex:

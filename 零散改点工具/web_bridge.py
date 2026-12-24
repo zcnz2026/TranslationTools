@@ -37,6 +37,8 @@ class WorkbenchWebBridge:
 
         self._last_snapshot_json: str = ""
         self._last_logs: Dict[str, str] = {}
+        # Per-log-box cheap change fingerprint: key -> Tk text index of "end-1c" ("line.col")
+        self._log_end_idx: Dict[str, str] = {}
         self._poll_after_id: Optional[str] = None
         self._orig_msgbox: Dict[str, Callable] = {}
         self._key_test_running: bool = False
@@ -276,6 +278,10 @@ class WorkbenchWebBridge:
             "net_health": dict(getattr(a, "_last_net_health", {}) or {}),
             "update_info": getattr(a, "_latest_update_info", None),
             "oauth": oauth_info,
+            "instance_no": int(getattr(a, "instance_no", 0) or 0),
+            "sc1_path_history": (
+                a._sc1_history_snapshot() if callable(getattr(a, "_sc1_history_snapshot", None)) else {}
+            ),
             "options": {
                 "lang_combos": list(lang_combos),
                 "models": [m[0] for m in getattr(a, "dynamic_models", [])],
@@ -328,30 +334,130 @@ class WorkbenchWebBridge:
             },
         }
 
-    def _collect_all_logs(self) -> Dict[str, str]:
+    # Web log key -> (owner attribute path) ; owner None = app itself
+    _LOG_WIDGETS: Tuple[Tuple[str, Optional[str], str], ...] = (
+        ("main", None, "log_text"),
+        ("recolor", None, "rc_log_text"),
+        ("fa", None, "fa_log_text"),
+        ("dd", None, "dd_log_text"),
+        ("wc", None, "wc_log_text"),
+        ("fel", None, "fel_log_text"),
+        ("quote_check", None, "sm_log_text"),
+        ("typeset", None, "ts_log_text"),
+        ("ingest", "ingest_panel", "log_box"),
+        ("book_update", "book_update_panel", "log_box"),
+        ("hymn_rev", "hymn_rev_panel", "log_box"),
+        ("hymn_ingest", "hymn_ingest_panel", "log_box"),
+        ("movie_suite", "movie_panel", "log_box"),
+        ("quality_suite", "quality_panel", "log_box"),
+    )
+    _APP_LOG_KEYS: Tuple[str, ...] = ("main", "recolor", "fa", "dd", "wc", "fel", "quote_check", "typeset")
+    _RUN_FLAG_LOG_KEYS: Dict[str, Tuple[str, ...]] = {
+        "ingest": ("ingest",),
+        "book_update": ("book_update",),
+        "hymn_rev": ("hymn_rev",),
+        "hymn_ingest": ("hymn_ingest",),
+        "movie": ("movie_suite",),
+        "quality": ("quality_suite",),
+    }
+    POLL_MS_RUNNING = 250
+    POLL_MS_IDLE = 450
+    _TAIL_PROBE_CHARS = 64
+
+    def _get_log_widget(self, key: str) -> Any:
+        for k, owner_attr, w_attr in self._LOG_WIDGETS:
+            if k == key:
+                owner = self.app if owner_attr is None else getattr(self.app, owner_attr, None)
+                return getattr(owner, w_attr, None) if owner is not None else None
+        return None
+
+    def _is_any_task_running(self) -> bool:
         a = self.app
-        ing = getattr(a, "ingest_panel", None)
-        bu = getattr(a, "book_update_panel", None)
-        hr = getattr(a, "hymn_rev_panel", None)
-        hi = getattr(a, "hymn_ingest_panel", None)
-        mv = getattr(a, "movie_panel", None)
-        ql = getattr(a, "quality_panel", None)
-        return {
-            "main": self._read_text(getattr(a, "log_text", None)),
-            "recolor": self._read_text(getattr(a, "rc_log_text", None)),
-            "fa": self._read_text(getattr(a, "fa_log_text", None)),
-            "dd": self._read_text(getattr(a, "dd_log_text", None)),
-            "wc": self._read_text(getattr(a, "wc_log_text", None)),
-            "fel": self._read_text(getattr(a, "fel_log_text", None)),
-            "quote_check": self._read_text(getattr(a, "sm_log_text", None)),
-            "typeset": self._read_text(getattr(a, "ts_log_text", None)),
-            "ingest": self._read_text(getattr(ing, "log_box", None)),
-            "book_update": self._read_text(getattr(bu, "log_box", None)),
-            "hymn_rev": self._read_text(getattr(hr, "log_box", None)),
-            "hymn_ingest": self._read_text(getattr(hi, "log_box", None)),
-            "movie_suite": self._read_text(getattr(mv, "log_box", None)),
-            "quality_suite": self._read_text(getattr(ql, "log_box", None)),
+        if getattr(a, "is_running", False):
+            return True
+        for attr in ("ingest_panel", "book_update_panel", "hymn_rev_panel", "hymn_ingest_panel", "movie_panel", "quality_panel"):
+            if getattr(getattr(a, attr, None), "_running", False):
+                return True
+        return False
+
+    def _poll_log_keys(self) -> List[str]:
+        """Only the visible page's log + the logs of pages with a task currently running are polled."""
+        a = self.app
+        keys: List[str] = []
+        active = str(getattr(a, "active_tab_key", "main") or "main")
+        if any(k == active for k, _o, _w in self._LOG_WIDGETS):
+            keys.append(active)
+        if getattr(a, "is_running", False):
+            run_tab = str(getattr(a, "_running_tab_key", "") or "")
+            for k in ((run_tab,) if run_tab in self._APP_LOG_KEYS else self._APP_LOG_KEYS):
+                if k not in keys:
+                    keys.append(k)
+        panel_attr = {
+            "ingest": "ingest_panel",
+            "book_update": "book_update_panel",
+            "hymn_rev": "hymn_rev_panel",
+            "hymn_ingest": "hymn_ingest_panel",
+            "movie": "movie_panel",
+            "quality": "quality_panel",
         }
+        for flag, attr in panel_attr.items():
+            if getattr(getattr(a, attr, None), "_running", False):
+                for k in self._RUN_FLAG_LOG_KEYS[flag]:
+                    if k not in keys:
+                        keys.append(k)
+        return keys
+
+    def _refresh_log_cache(self, keys: Optional[List[str]] = None) -> Tuple[Dict[str, str], Dict[str, str]]:
+        """
+        Cheaply detect log changes via the Tk `index("end-1c")` fingerprint (no full-text copy when unchanged).
+        When the box only grew (normal `_append_log`), read ONLY the new tail. Returns (full_replacements, appends)
+        and keeps `self._last_logs` authoritative.
+        """
+        replaced: Dict[str, str] = {}
+        appended: Dict[str, str] = {}
+        wanted = set(keys) if keys is not None else None
+        for k, _o, _w in self._LOG_WIDGETS:
+            if wanted is not None and k not in wanted:
+                continue
+            tw = self._get_log_widget(k)
+            if tw is None:
+                if k not in self._last_logs:
+                    self._last_logs[k] = ""
+                continue
+            try:
+                end_idx = str(tw.index("end-1c"))
+            except Exception:
+                continue
+            prev_idx = self._log_end_idx.get(k)
+            prev_txt = self._last_logs.get(k)
+            if prev_idx == end_idx and prev_txt is not None:
+                continue
+            new_txt: Optional[str] = None
+            if prev_idx and prev_txt:
+                try:
+                    if tw.compare(prev_idx, "<", end_idx):
+                        probe = tw.get(f"{prev_idx} - {self._TAIL_PROBE_CHARS} chars", prev_idx)
+                        head = tw.get("1.0", f"1.0 + {self._TAIL_PROBE_CHARS} chars")
+                        n_head = min(len(head), len(prev_txt))
+                        if probe and prev_txt.endswith(probe) and head[:n_head] == prev_txt[:n_head]:
+                            tail = tw.get(prev_idx, "end-1c")
+                            self._last_logs[k] = prev_txt + tail
+                            self._log_end_idx[k] = end_idx
+                            if tail:
+                                appended[k] = appended.get(k, "") + tail
+                            continue
+                except Exception:
+                    new_txt = None
+            new_txt = self._read_text(tw)
+            self._log_end_idx[k] = end_idx
+            if new_txt != prev_txt:
+                self._last_logs[k] = new_txt
+                replaced[k] = new_txt
+        return replaced, appended
+
+    def _collect_all_logs(self) -> Dict[str, str]:
+        self._refresh_log_cache(None)
+        return {k: self._last_logs.get(k, "") for k, _o, _w in self._LOG_WIDGETS}
 
     def push_full_state(self) -> None:
         if self.host is None:
@@ -359,13 +465,15 @@ class WorkbenchWebBridge:
         snap = self.collect_state_snapshot()
         logs = self._collect_all_logs()
         self._last_snapshot_json = json.dumps(snap, ensure_ascii=False, sort_keys=True)
-        self._last_logs = dict(logs)
         self.host.send_json({"type": "full_state", "state": snap, "logs": logs})
+
+    def _next_poll_delay_ms(self) -> int:
+        return self.POLL_MS_RUNNING if self._is_any_task_running() else self.POLL_MS_IDLE
 
     def _schedule_delta_poll(self) -> None:
         if self.host is None or not self.root.winfo_exists():
             return
-        self._poll_after_id = self.root.after(140, self._on_delta_tick)
+        self._poll_after_id = self.root.after(self._next_poll_delay_ms(), self._on_delta_tick)
 
     def _on_delta_tick(self) -> None:
         self._poll_after_id = None
@@ -375,16 +483,19 @@ class WorkbenchWebBridge:
             if self.host.is_active:
                 snap = self.collect_state_snapshot()
                 snap_json = json.dumps(snap, ensure_ascii=False, sort_keys=True)
-                logs = self._collect_all_logs()
-                changed_logs = {k: v for k, v in logs.items() if self._last_logs.get(k) != v}
-                if snap_json != self._last_snapshot_json or changed_logs:
+                replaced, appended = self._refresh_log_cache(self._poll_log_keys())
+                state_changed = snap_json != self._last_snapshot_json
+                if state_changed or replaced or appended:
                     self._last_snapshot_json = snap_json
-                    self._last_logs.update(changed_logs)
-                    self.host.send_json({
+                    payload: Dict[str, Any] = {
                         "type": "state_sync",
-                        "state": snap if snap_json else None,
-                        "logs": changed_logs,
-                    })
+                        # Only ship the (large) state object when it really changed; log-only ticks stay tiny
+                        "state": snap if state_changed else None,
+                        "logs": replaced,
+                    }
+                    if appended:
+                        payload["logs_append"] = appended
+                    self.host.send_json(payload)
         except Exception:
             pass
         finally:
@@ -443,7 +554,17 @@ class WorkbenchWebBridge:
             self.push_full_state()
             return
         if mtype == "set_var":
-            self._handle_set_var(str(msg.get("scope") or "app"), str(msg.get("name") or ""), msg.get("value"))
+            v_scope = str(msg.get("scope") or "app")
+            v_name = str(msg.get("name") or "")
+            committed = bool(msg.get("commit"))
+            note_fn = getattr(self.app, "_sc1_note_path_edit", None) if v_scope == "app" else None
+            if callable(note_fn) and not committed:
+                # Debounced keystrokes: mark the row as "being typed" BEFORE the value lands (no half paths remembered)
+                note_fn(v_name, committed=False)
+            self._handle_set_var(v_scope, v_name, msg.get("value"))
+            if callable(note_fn) and committed:
+                # Committed edit (blur / Enter -> `commit: true`): remember it right away
+                note_fn(v_name, committed=True)
             return
         if mtype == "set_text":
             self._handle_set_text(str(msg.get("name") or ""), str(msg.get("value") or ""))
@@ -1016,6 +1137,20 @@ class WorkbenchWebBridge:
             return
         if cmd == "clear_caches":
             a._on_clear_all_caches()
+            return
+        if cmd == "open_new_window":
+            if callable(getattr(a, "_open_new_workbench_window", None)):
+                a._open_new_workbench_window()
+            return
+        if cmd in ("sc1_history_pick", "sc1_history_remove", "sc1_history_clear"):
+            field = str(msg.get("field") or "")
+            path_val = str(msg.get("path") or "")
+            if cmd == "sc1_history_pick" and callable(getattr(a, "_sc1_history_pick", None)):
+                a._sc1_history_pick(field, path_val)
+            elif cmd == "sc1_history_remove" and callable(getattr(a, "_sc1_history_remove", None)):
+                a._sc1_history_remove(field, path_val)
+            elif cmd == "sc1_history_clear" and callable(getattr(a, "_sc1_history_clear", None)):
+                a._sc1_history_clear(field)
             return
         if cmd == "check_network":
             a._on_network_indicator_clicked()

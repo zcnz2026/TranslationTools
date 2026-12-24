@@ -256,7 +256,7 @@ try:
 except ImportError:
     WorkbenchWebBridge = None  # type: ignore[assignment]
 
-RAW_APP_VERSION = "2.3.4"
+RAW_APP_VERSION = "2.3.5"
 APP_VERSION = f"v{RAW_APP_VERSION}"
 check_for_updates = getattr(_updater_mod, "check_for_updates", None)
 download_and_apply_update = getattr(_updater_mod, "download_and_apply_update", None)
@@ -265,14 +265,17 @@ run_finish_update_mode = getattr(_updater_mod, "run_finish_update_mode", None)
 GITHUB_RELEASES_URL = "https://github.com/zcnz2026/TranslationTools/releases"
 
 from security_utils import (
+    claim_instance_slot,
     cleanup_stale_ephemeral_workdirs,
     dpapi_decrypt_str,
     dpapi_encrypt_str,
     get_user_app_data_dir,
+    is_pid_alive,
     load_api_key_from_env,
     open_path_in_os,
     parse_api_keys,
     redact_secrets,
+    release_instance_slot,
 )
 from word_counter import (
     analyze_docx_word_count,
@@ -603,6 +606,281 @@ def _env_search_dirs() -> list[Path]:
 
 
 SETTINGS_FILE = _app_base_dir() / "app_settings.json"
+
+
+# ---------------- Tab 1 常用路径历史 (multi-path memory) ----------------
+
+SC1_HISTORY_FIELDS: tuple[str, ...] = ("library_dir", "master_path", "dedup_dir")
+SC1_HISTORY_MAX = 12
+SC1_HISTORY_SETTINGS_KEY = "sc1_path_history"
+
+
+def _sc1_path_key(p) -> str:
+    """Case/sep-insensitive identity used to de-duplicate remembered paths."""
+    s = str(p or "").strip()
+    if not s:
+        return ""
+    try:
+        return os.path.normcase(os.path.normpath(s))
+    except Exception:
+        return s.lower()
+
+
+def _clean_history_path(p) -> str:
+    s = str(p or "").strip().strip('"').strip()
+    if not s or len(s) > 1024 or any(ch in s for ch in ("\r", "\n", "\x00")):
+        return ""
+    return s
+
+
+def sanitize_sc1_path_history(raw, max_items: int = SC1_HISTORY_MAX) -> dict[str, list[str]]:
+    """Validate a persisted `sc1_path_history` payload into {field: [unique non-empty paths, newest first]}."""
+    out: dict[str, list[str]] = {f: [] for f in SC1_HISTORY_FIELDS}
+    if not isinstance(raw, dict):
+        return out
+    for field in SC1_HISTORY_FIELDS:
+        items = raw.get(field)
+        if not isinstance(items, (list, tuple)):
+            continue
+        seen: set[str] = set()
+        for it in items:
+            clean = _clean_history_path(it)
+            k = _sc1_path_key(clean)
+            if clean and k not in seen:
+                seen.add(k)
+                out[field].append(clean)
+            if len(out[field]) >= max_items:
+                break
+    return out
+
+
+def push_sc1_path_history(items: list[str], path, max_items: int = SC1_HISTORY_MAX) -> list[str]:
+    """Return a new list with `path` moved/inserted at the front (deduplicated, capped)."""
+    clean = _clean_history_path(path)
+    if not clean:
+        return list(items or [])[:max_items]
+    k = _sc1_path_key(clean)
+    rest = [x for x in (items or []) if _sc1_path_key(x) != k]
+    return ([clean] + rest)[:max_items]
+
+
+def merge_sc1_path_history(ours, disk, removed: dict | None = None, max_items: int = SC1_HISTORY_MAX) -> dict[str, list[str]]:
+    """
+    Union-merge two windows' path histories: this window's order first, then paths only the other window
+    remembered (minus paths this window explicitly deleted). Nothing another window just learned is lost.
+    """
+    a = sanitize_sc1_path_history(ours, max_items=max_items)
+    b = sanitize_sc1_path_history(disk, max_items=max_items)
+    out: dict[str, list[str]] = {}
+    for field in SC1_HISTORY_FIELDS:
+        dead = {_sc1_path_key(x) for x in ((removed or {}).get(field) or ())}
+        merged: list[str] = []
+        seen: set[str] = set()
+        for p in a[field] + b[field]:
+            k = _sc1_path_key(p)
+            if k in seen or k in dead:
+                continue
+            seen.add(k)
+            merged.append(p)
+        out[field] = merged[:max_items]
+    return out
+
+
+_ENC_TOKEN_PREFIXES = ("dpapi:v1:", "posix:v1:")
+
+
+def _settings_values_equal(a, b) -> bool:
+    if a == b:
+        return True
+    if isinstance(a, str) and isinstance(b, str) and a.startswith(_ENC_TOKEN_PREFIXES) and b.startswith(_ENC_TOKEN_PREFIXES):
+        # DPAPI ciphertexts are randomized per call: compare the protected plaintext instead
+        try:
+            return dpapi_decrypt_str(a) == dpapi_decrypt_str(b)
+        except Exception:
+            return False
+    return False
+
+
+def merge_settings_for_save(disk: dict, ours: dict, baseline: dict, history_removed: dict | None = None) -> dict:
+    """
+    Multi-window safe settings merge.
+      - keys THIS window changed (vs. what it loaded/last saved = `baseline`) -> this window's value;
+      - keys this window did not touch -> keep the latest on-disk value (another window may have changed it);
+      - keys only another window added -> kept; keys this window dropped (legacy / cleared) -> dropped;
+      - `sc1_path_history` -> union of both windows' histories (minus paths deleted here).
+    """
+    disk = disk if isinstance(disk, dict) else {}
+    baseline = baseline if isinstance(baseline, dict) else {}
+    hist_key = SC1_HISTORY_SETTINGS_KEY
+    if not disk:
+        merged = dict(ours)
+    else:
+        merged = {}
+        for k in list(ours.keys()) + [k for k in disk.keys() if k not in ours]:
+            if k == hist_key:
+                continue
+            if k in ours:
+                if k not in baseline or not _settings_values_equal(ours[k], baseline[k]):
+                    merged[k] = ours[k]
+                elif k in disk:
+                    merged[k] = disk[k]
+                # else: unchanged here but deleted by another window -> drop
+            elif k not in baseline:
+                merged[k] = disk[k]
+    if hist_key in ours or hist_key in disk:
+        merged[hist_key] = merge_sc1_path_history(ours.get(hist_key), disk.get(hist_key), history_removed)
+    return merged
+
+
+def read_settings_file(path: Path) -> dict:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+class _SettingsFileLock:
+    """Tiny cross-process advisory lock (`<settings>.lock`, O_EXCL) with stale-lock recovery."""
+
+    def __init__(self, target: Path, timeout: float = 3.0, stale_after: float = 15.0):
+        self.lock_path = Path(str(target) + ".lock")
+        self.timeout = timeout
+        self.stale_after = stale_after
+        self.acquired = False
+
+    def __enter__(self) -> "_SettingsFileLock":
+        deadline = time.monotonic() + max(0.0, self.timeout)
+        while True:
+            try:
+                fd = os.open(str(self.lock_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    os.write(fd, str(os.getpid()).encode("ascii"))
+                finally:
+                    os.close(fd)
+                self.acquired = True
+                return self
+            except FileExistsError:
+                if self._is_stale():
+                    try:
+                        os.unlink(self.lock_path)
+                    except OSError:
+                        pass
+                    continue
+            except OSError:
+                return self  # read-only dir etc.: proceed best-effort without the lock
+            if time.monotonic() >= deadline:
+                return self  # never block the UI forever; atomic replace still prevents torn JSON
+            time.sleep(0.02)
+
+    def _is_stale(self) -> bool:
+        try:
+            age = time.time() - os.stat(self.lock_path).st_mtime
+            owner = int(self.lock_path.read_text(encoding="ascii", errors="ignore").strip() or 0)
+        except (OSError, ValueError):
+            return False
+        if age > self.stale_after:
+            return True
+        if owner and owner != os.getpid() and is_pid_alive is not None and not is_pid_alive(owner):
+            return True
+        return False
+
+    def __exit__(self, *_exc) -> None:
+        if self.acquired:
+            try:
+                os.unlink(self.lock_path)
+            except OSError:
+                pass
+            self.acquired = False
+
+
+def atomic_write_settings_file(path: Path, cfg: dict) -> None:
+    """Write JSON to a sibling temp file, fsync, then `os.replace()` (readers never see a torn file)."""
+    path = Path(path)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{os.urandom(3).hex()}.tmp")
+    data = json.dumps(cfg, ensure_ascii=False, indent=2).encode("utf-8")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        last_err: Exception | None = None
+        for _ in range(40):
+            try:
+                os.replace(tmp, path)
+                last_err = None
+                break
+            except PermissionError as ex:  # Windows: target momentarily open by another window's reader
+                last_err = ex
+                time.sleep(0.025)
+        if last_err is not None:
+            raise last_err
+        if sys.platform != "win32":
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def save_settings_merged(path: Path, ours: dict, baseline: dict, history_removed: dict | None = None) -> dict:
+    """Lock -> read latest on-disk settings -> merge this window's changes -> atomic write. Returns merged dict."""
+    path = Path(path)
+    with _SettingsFileLock(path):
+        disk = read_settings_file(path) if path.exists() else {}
+        merged = merge_settings_for_save(disk, ours, baseline, history_removed)
+        atomic_write_settings_file(path, merged)
+    return merged
+
+
+# ---------------- 多开工作台 (multi-window) ----------------
+
+
+def _find_macos_app_bundle(exe: Path) -> Path | None:
+    for p in [exe] + list(exe.parents):
+        if p.name.lower().endswith(".app"):
+            return p
+    return None
+
+
+def build_new_instance_command() -> list[str]:
+    """Command line that starts another independent workbench window (frozen EXE / macOS .app / source)."""
+    if getattr(sys, "frozen", False):
+        exe = Path(sys.executable).resolve()
+        if sys.platform == "darwin":
+            bundle = _find_macos_app_bundle(exe)
+            if bundle is not None:
+                return ["open", "-n", str(bundle)]
+        return [str(exe)]
+    return [sys.executable, str(Path(__file__).resolve())]
+
+
+def launch_new_workbench_instance() -> "subprocess.Popen":
+    import subprocess
+
+    cmd = build_new_instance_command()
+    clean_env_fn = getattr(_updater_mod, "_build_clean_relaunch_env", None)
+    env = clean_env_fn() if callable(clean_env_fn) else dict(os.environ)
+    kwargs: dict = {"cwd": str(_app_base_dir()), "env": env, "close_fds": True}
+    if sys.platform == "win32":
+        # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP: fully independent window, no console flash
+        kwargs["creationflags"] = 0x00000008 | 0x00000200
+        kwargs["stdin"] = subprocess.DEVNULL
+        kwargs["stdout"] = subprocess.DEVNULL
+        kwargs["stderr"] = subprocess.DEVNULL
+    else:
+        kwargs["start_new_session"] = True
+    return subprocess.Popen(cmd, **kwargs)
 
 
 class _WinRect(ctypes.Structure):
@@ -2316,6 +2594,9 @@ class ScatteredRevisionApp:
         self._timer_after_id: str | None = None
         self._upd_after_id: str | None = None
         self.settings: dict = self._read_raw_settings_dict()
+        # What this window loaded/last wrote: lets `_save_settings` merge only ITS OWN changes (multi-window safe)
+        self._settings_baseline: dict = dict(self.settings)
+        self.instance_no: int = 0
         self.dnd = WinFileDropManager(self.root, fallback_cb=self._on_drop_fallback)
 
         self._setup_styles()
@@ -2449,6 +2730,10 @@ class ScatteredRevisionApp:
         # 「记住当前路径」开关（默认关闭）：开启后记住 外文三语总库 / 核对最新中英底稿 / 关联未入库包查重 三栏
         self.sc1_remember_paths_var = tk.BooleanVar(value=False)
         self._sc1_remember_save_after_id: Optional[str] = None
+        # 常用路径历史（每栏最多 12 条，最近使用在前）+ 本窗口删除过的路径（合并落盘时不再复活）
+        self._sc1_path_history: dict[str, list[str]] = {f: [] for f in SC1_HISTORY_FIELDS}
+        self._sc1_history_removed: dict[str, set[str]] = {f: set() for f in SC1_HISTORY_FIELDS}
+        self._sc1_typing_ts: dict[str, float] = {}
 
         self.progress_var = tk.DoubleVar(value=0.0)
         self.stage_var = tk.StringVar(value="状态：就绪（请选择文档与目录后点击「一键输出定稿」）")
@@ -2895,6 +3180,8 @@ class ScatteredRevisionApp:
                 self.sc1_remember_paths_var.set(self._as_strict_bool(cfg.get("sc1_remember_paths", False)))
                 if self.sc1_remember_paths_var.get():
                     self._restore_sc1_remembered_paths(cfg.get("sc1_remembered_paths"))
+                # 常用路径历史始终加载（仅供下拉选择；是否自动回填仍由「记住常用路径」开关决定）
+                self._sc1_path_history = sanitize_sc1_path_history(cfg.get(SC1_HISTORY_SETTINGS_KEY))
 
                 self.fa_use_titles_var.set(bool(cfg.get("fa_use_titles", True)))
                 self.fa_balance_cols_var.set(bool(cfg.get("fa_balance_cols", True)))
@@ -3071,15 +3358,232 @@ class ScatteredRevisionApp:
         if not getattr(self, "_closing", False):
             self._save_settings()
 
+    # ----- 常用路径历史（多路径记忆下拉菜单）-----
+
+    _SC1_HISTORY_VARS: dict = {
+        "library_dir": "library_dir_var",
+        "master_path": "sc1_master_path_var",
+        "dedup_dir": "sc1_dedup_dir_var",
+    }
+    _SC1_HISTORY_CHECK_VARS: dict = {
+        "master_path": "sc1_sync_master_var",
+        "dedup_dir": "sc1_enable_dedup_var",
+    }
+    _SC1_HISTORY_LABELS: dict = {
+        "library_dir": "外文三语总库",
+        "master_path": "核对最新中英底稿",
+        "dedup_dir": "关联未入库包查重",
+    }
+    _SC1_TYPING_GRACE_S = 1.5
+
+    def _sc1_history_snapshot(self) -> dict:
+        hist = getattr(self, "_sc1_path_history", None) or {}
+        return {f: list(hist.get(f) or []) for f in SC1_HISTORY_FIELDS}
+
+    def _sc1_field_for_var(self, var_name: str) -> str:
+        for field, attr in self._SC1_HISTORY_VARS.items():
+            if attr == var_name:
+                return field
+        return ""
+
+    def _sc1_record_path(self, field: str, path) -> bool:
+        """Push `path` to the front of `field`'s history (only while「记住常用路径」is ON). Returns True if changed."""
+        if field not in SC1_HISTORY_FIELDS or not self._sc1_remember_active():
+            return False
+        clean = _clean_history_path(path)
+        if not clean:
+            return False
+        cur = list(self._sc1_path_history.get(field) or [])
+        new = push_sc1_path_history(cur, clean)
+        self._sc1_history_removed.setdefault(field, set()).discard(_sc1_path_key(clean))
+        if new == cur:
+            return False
+        self._sc1_path_history[field] = new
+        return True
+
+    def _sc1_is_user_typing(self, field: str) -> bool:
+        """True while the user is still typing into the field (Tk entry focused / recent Web keystrokes)."""
+        if time.time() - float(self._sc1_typing_ts.get(field, 0.0)) < self._SC1_TYPING_GRACE_S:
+            return True
+        ent = {
+            "library_dir": getattr(self, "ent_library_dir", None),
+            "master_path": getattr(self, "ent_sc1_master_path", None),
+            "dedup_dir": getattr(self, "ent_sc1_dedup_dir", None),
+        }.get(field)
+        if ent is None:
+            return False
+        try:
+            return self.root.focus_get() is ent
+        except Exception:
+            return False
+
+    def _sc1_capture_paths_into_history(self, force: bool = False) -> bool:
+        """
+        Record the three rows' current non-empty paths. Non-forced captures (every settings save) skip half-typed
+        values and values already captured before (so a path the user just deleted/cleared from the list is not
+        silently re-added while it still sits in the box); `force` (run start) always records.
+        """
+        if not self._sc1_remember_active():
+            return False
+        last = self.__dict__.setdefault("_sc1_last_captured", {})
+        changed = False
+        for field, attr in self._SC1_HISTORY_VARS.items():
+            var = getattr(self, attr, None)
+            if var is None:
+                continue
+            try:
+                val = str(var.get() or "").strip()
+            except Exception:
+                continue
+            if not val or (not force and self._sc1_is_user_typing(field)):
+                continue
+            key = _sc1_path_key(val)
+            if not force and last.get(field) == key:
+                continue
+            last[field] = key
+            changed = self._sc1_record_path(field, val) or changed
+        return changed
+
+    def _sc1_note_path_edit(self, var_name: str, committed: bool = False) -> None:
+        """Web/Tk edit hook: keystrokes only mark 'typing'; a committed edit (blur/Enter) is remembered at once."""
+        field = self._sc1_field_for_var(var_name)
+        if not field:
+            return
+        if not committed:
+            self._sc1_typing_ts[field] = time.time()
+            return
+        self._sc1_typing_ts.pop(field, None)
+        var = getattr(self, self._SC1_HISTORY_VARS[field], None)
+        if var is not None and self._sc1_record_path(field, var.get()):
+            self.__dict__.setdefault("_sc1_last_captured", {})[field] = _sc1_path_key(var.get())
+            self._save_settings()
+
+    def _sc1_commit_entry(self, field: str, _event=None) -> None:
+        self._sc1_note_path_edit(self._SC1_HISTORY_VARS.get(field, ""), committed=True)
+
+    def _sc1_history_pick(self, field: str, path: str) -> None:
+        """Fill the row from a remembered path (and auto-tick the row's checkbox for 底稿 / 查重包)."""
+        attr = self._SC1_HISTORY_VARS.get(field)
+        clean = _clean_history_path(path)
+        if not attr or not clean:
+            return
+        self._sc1_typing_ts.pop(field, None)
+        getattr(self, attr).set(clean)
+        chk_attr = self._SC1_HISTORY_CHECK_VARS.get(field)
+        if chk_attr and getattr(self, chk_attr, None) is not None:
+            getattr(self, chk_attr).set(True)
+        if field == "library_dir":
+            try:
+                self._on_library_entry_committed()
+            except Exception:
+                pass
+        self._sc1_record_path(field, clean)
+        self.__dict__.setdefault("_sc1_last_captured", {})[field] = _sc1_path_key(clean)
+        self._save_settings()
+        if not Path(clean).exists():
+            self._append_log(
+                f"⚠️ 已从常用历史回填「{self._SC1_HISTORY_LABELS.get(field, field)}」，但该路径当前不存在：{clean}（可在下拉菜单中点 × 删除）",
+                target_tab="main",
+            )
+
+    def _sc1_history_remove(self, field: str, path: str) -> None:
+        if field not in SC1_HISTORY_FIELDS:
+            return
+        k = _sc1_path_key(path)
+        if not k:
+            return
+        self._sc1_path_history[field] = [x for x in self._sc1_path_history.get(field, []) if _sc1_path_key(x) != k]
+        self._sc1_history_removed.setdefault(field, set()).add(k)
+        self._save_settings()
+
+    def _sc1_history_clear(self, field: str) -> None:
+        if field not in SC1_HISTORY_FIELDS:
+            return
+        dead = self._sc1_history_removed.setdefault(field, set())
+        for x in self._sc1_path_history.get(field, []):
+            dead.add(_sc1_path_key(x))
+        self._sc1_path_history[field] = []
+        self._save_settings()
+
+    def _sc1_show_history_menu(self, field: str, anchor_widget=None) -> None:
+        """Classic Tk UI: pop up the「常用历史 ▾」menu (pick / delete single / clear this row)."""
+        items = list(self._sc1_path_history.get(field) or [])
+        menu = tk.Menu(self.root, tearoff=0)
+        if not items:
+            hint = "（暂无记录）" if self._sc1_remember_active() else "（暂无记录：请先勾选「记住常用路径」）"
+            menu.add_command(label=hint, state=tk.DISABLED)
+        for p in items:
+            name = Path(p).name or p
+            menu.add_command(
+                label=f"{name}    —  {p}",
+                command=lambda pp=p: self._sc1_history_pick(field, pp),
+            )
+        if items:
+            menu.add_separator()
+            del_menu = tk.Menu(menu, tearoff=0)
+            for p in items:
+                del_menu.add_command(label=f"×  {p}", command=lambda pp=p: self._sc1_history_remove(field, pp))
+            menu.add_cascade(label="删除单条记录", menu=del_menu)
+            menu.add_command(label="清空本栏记录", command=lambda: self._sc1_history_clear(field))
+        try:
+            w = anchor_widget
+            if w is not None:
+                x, y = w.winfo_rootx(), w.winfo_rooty() + w.winfo_height()
+            else:
+                x, y = self.root.winfo_pointerx(), self.root.winfo_pointery()
+            menu.tk_popup(x, y)
+        finally:
+            try:
+                menu.grab_release()
+            except Exception:
+                pass
+
+    def _make_sc1_history_button(self, parent, field: str):
+        btn = ttk.Button(parent, text="历史▾", style="Compact.TButton", width=6)
+        btn.configure(command=lambda b=btn: self._sc1_show_history_menu(field, b))
+        return btn
+
+    # ----- 多开工作台窗口 -----
+
+    def _open_new_workbench_window(self) -> None:
+        """Start another independent workbench window (separate process, own tasks / languages)."""
+        try:
+            self._save_settings()  # the new window starts from this window's latest paths/history
+        except Exception:
+            pass
+        try:
+            launch_new_workbench_instance()
+        except Exception as ex:
+            messagebox.showerror("多开窗口失败", f"未能启动新的工作台窗口：{ex}")
+            return
+        self._append_log(
+            "🪟 已启动新的工作台窗口（独立进程）：可同时处理不同语系/任务，各窗口临时目录互不干扰，设置与常用路径安全合并保存。",
+            target_tab=str(getattr(self, "active_tab_key", "main") or "main")
+            if getattr(self, "active_tab_key", "main") != "settings"
+            else "main",
+        )
+
+    def _apply_instance_title(self, instance_no: int) -> None:
+        self.instance_no = int(instance_no or 0)
+        if self.instance_no >= 2:
+            try:
+                base = str(self.root.title() or "")
+                if "窗口 #" not in base:
+                    self.root.title(f"[窗口 #{self.instance_no}] {base}")
+            except Exception:
+                pass
+
     def _on_sc1_remember_toggled(self) -> None:
+        if self._sc1_remember_active():
+            self._sc1_last_captured = {}  # enabling remembers the paths currently loaded in the three rows
         self._save_settings()
         if self._sc1_remember_active():
             self._append_log(
-                "📌 已开启「记住当前路径」：外文三语总库 / 核对最新中英底稿 / 关联未入库包查重 三栏将在批处理结束、切换重跑及下次启动时自动保留（手动修改后以新路径为准）。",
+                "📌 已开启「记住常用路径」：外文三语总库 / 核对最新中英底稿 / 关联未入库包查重 三栏用过的路径会加入各栏「常用历史 ▾」下拉（每栏最多 12 条，切换别的语种也不会忘记旧路径），并在批处理结束、切换重跑及下次启动时自动保留当前路径。",
                 target_tab="main",
             )
         else:
-            self._append_log("📌 已关闭「记住当前路径」：下次启动三栏路径将保持空白。", target_tab="main")
+            self._append_log("📌 已关闭「记住常用路径」：下次启动三栏路径将保持空白、不再新增历史记录（已存的历史仍可在「常用历史 ▾」中选择或删除）。", target_tab="main")
 
     def _save_settings(self):
         raw_to_store = self._pool_multiline_text.strip() or "\n".join(self._get_all_keys_list())
@@ -3095,6 +3599,8 @@ class ScatteredRevisionApp:
         self._sync_fa_hl_mode_vars()
         self._sync_rc_hl_mode_vars()
         self._refresh_top_status_summary()
+        if hasattr(self, "_sc1_path_history"):
+            self._sc1_capture_paths_into_history(force=False)
 
         raw_proxy = self.network_proxy_var.get().strip() if hasattr(self, "network_proxy_var") else ""
         if callable(set_network_proxy):
@@ -3126,6 +3632,7 @@ class ScatteredRevisionApp:
             "sc1_enable_ai": self.sc1_enable_ai_var.get(),
             "sc1_remember_paths": self._sc1_remember_active(),
             "sc1_remembered_paths": self._collect_sc1_remembered_paths() if self._sc1_remember_active() else {},
+            SC1_HISTORY_SETTINGS_KEY: self._sc1_history_snapshot(),
             "rc_enable_ai": self.rc_enable_ai_var.get(),
             "rc_balance_cols": self.rc_balance_cols_var.get(),
             "rc_dual_outputs": self.rc_dual_outputs_var.get(),
@@ -3169,17 +3676,17 @@ class ScatteredRevisionApp:
                     pass
         self.settings = dict(cfg)
         try:
-            if sys.platform != "win32":
-                fd = os.open(str(SETTINGS_FILE), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    json.dump(cfg, f, ensure_ascii=False, indent=2)
-                try:
-                    os.chmod(SETTINGS_FILE, 0o600)
-                except OSError:
-                    pass
-            else:
-                with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
-                    json.dump(cfg, f, ensure_ascii=False, indent=2)
+            merged = save_settings_merged(
+                SETTINGS_FILE,
+                cfg,
+                getattr(self, "_settings_baseline", {}) or {},
+                getattr(self, "_sc1_history_removed", None),
+            )
+            self._settings_baseline = dict(cfg)
+            self.settings = dict(merged)
+            if isinstance(merged.get(SC1_HISTORY_SETTINGS_KEY), dict):
+                # Pick up paths another concurrent window remembered meanwhile
+                self._sc1_path_history = sanitize_sc1_path_history(merged[SC1_HISTORY_SETTINGS_KEY])
         except Exception:
             pass
 
@@ -3431,6 +3938,15 @@ class ScatteredRevisionApp:
             command=self._on_clear_all_caches,
         )
         self.top_clear_cache_btn.pack(side=tk.RIGHT, padx=(0, 6))
+
+        self.top_new_window_btn = make_subtle_button(
+            top_inner,
+            text="🪟 多开窗口",
+            padx=9,
+            pady=3,
+            command=self._open_new_workbench_window,
+        )
+        self.top_new_window_btn.pack(side=tk.RIGHT, padx=(0, 6))
 
         self.top_status_lbl = tk.Label(
             top_inner,
@@ -4070,8 +4586,12 @@ class ScatteredRevisionApp:
         self.ent_library_dir.grid(row=1, column=1, sticky=tk.EW, pady=2, padx=4)
         self.ent_library_dir.bind("<Return>", self._on_library_entry_committed)
         self.ent_library_dir.bind("<FocusOut>", self._on_library_entry_committed)
+        self.ent_library_dir.bind("<Return>", lambda e: self._sc1_commit_entry("library_dir", e), add="+")
+        self.ent_library_dir.bind("<FocusOut>", lambda e: self._sc1_commit_entry("library_dir", e), add="+")
         lib_btns = ttk.Frame(path_frame)
         lib_btns.grid(row=1, column=2, columnspan=2, sticky=tk.W)
+        self.btn_sc1_lib_history = self._make_sc1_history_button(lib_btns, "library_dir")
+        self.btn_sc1_lib_history.pack(side=tk.LEFT, padx=2)
         ttk.Button(lib_btns, text="浏览...", style="Compact.TButton", command=self._browse_library).pack(
             side=tk.LEFT, padx=2
         )
@@ -4084,7 +4604,7 @@ class ScatteredRevisionApp:
         self.btn_refresh_lib.pack(side=tk.LEFT, padx=2)
         self.chk_sc1_remember_paths = ttk.Checkbutton(
             lib_btns,
-            text="记住当前路径",
+            text="记住常用路径",
             variable=self.sc1_remember_paths_var,
             command=self._on_sc1_remember_toggled,
         )
@@ -4113,8 +4633,12 @@ class ScatteredRevisionApp:
         self.chk_sc1_master.grid(row=3, column=0, sticky=tk.W, pady=2)
         self.ent_sc1_master_path = ttk.Entry(path_frame, textvariable=self.sc1_master_path_var)
         self.ent_sc1_master_path.grid(row=3, column=1, sticky=tk.EW, pady=2, padx=4)
+        self.ent_sc1_master_path.bind("<Return>", lambda e: self._sc1_commit_entry("master_path", e), add="+")
+        self.ent_sc1_master_path.bind("<FocusOut>", lambda e: self._sc1_commit_entry("master_path", e), add="+")
         master_btns = ttk.Frame(path_frame)
         master_btns.grid(row=3, column=2, columnspan=2, sticky=tk.W)
+        self.btn_sc1_master_history = self._make_sc1_history_button(master_btns, "master_path")
+        self.btn_sc1_master_history.pack(side=tk.LEFT, padx=2)
         ttk.Button(
             master_btns,
             text="选文件...",
@@ -4138,8 +4662,12 @@ class ScatteredRevisionApp:
         self.chk_sc1_dedup.grid(row=4, column=0, sticky=tk.W, pady=2)
         self.ent_sc1_dedup_dir = ttk.Entry(path_frame, textvariable=self.sc1_dedup_dir_var)
         self.ent_sc1_dedup_dir.grid(row=4, column=1, sticky=tk.EW, pady=2, padx=4)
+        self.ent_sc1_dedup_dir.bind("<Return>", lambda e: self._sc1_commit_entry("dedup_dir", e), add="+")
+        self.ent_sc1_dedup_dir.bind("<FocusOut>", lambda e: self._sc1_commit_entry("dedup_dir", e), add="+")
         dedup_btns = ttk.Frame(path_frame)
         dedup_btns.grid(row=4, column=2, columnspan=2, sticky=tk.W)
+        self.btn_sc1_dedup_history = self._make_sc1_history_button(dedup_btns, "dedup_dir")
+        self.btn_sc1_dedup_history.pack(side=tk.LEFT, padx=2)
         ttk.Button(dedup_btns, text="浏览...", style="Compact.TButton", command=self._browse_sc1_dedup_dir).pack(
             side=tk.LEFT, padx=2
         )
@@ -7932,9 +8460,21 @@ class ScatteredRevisionApp:
         has_dir = any(p.is_dir() for p in paths)
         raw_docx = self._fel_collect_recursive_docx(paths)
         if has_dir:
-            # Exclude already-merged non-part `*-三语稿-*.docx` or `*-外文单语稿-*.docx`, while KEEPING `-01-三语稿-` part files!
-            def _is_already_merged_output(p: Path) -> bool:
+            # Exclude already-merged non-part `*-三语稿-*.docx` or monolingual outputs (legacy `-外文单语稿-` or new tableless `{CODE}_...-{YYYYMMDD}.docx`), while KEEPING `-01-三语稿-` part files!
+            def _is_monolingual_doc(p: Path) -> bool:
                 if "外文单语稿" in p.stem:
+                    return True
+                if re.match(r"^[A-Z]{2,4}_.+-20\d{6}$", p.stem) and "三语稿" not in p.stem:
+                    try:
+                        info = inspect_fellowship_docx_quick(p)
+                        if int(info.get("table_count") or 0) == 0:
+                            return True
+                    except Exception:
+                        pass
+                return False
+
+            def _is_already_merged_output(p: Path) -> bool:
+                if _is_monolingual_doc(p):
                     return True
                 if re.search(r"[\s\-—–_]三语稿(?:[\s\-—–_]*20\d{6})?$", p.stem):
                     return extract_part_num_from_filename(p.name) is None
@@ -7942,7 +8482,7 @@ class ScatteredRevisionApp:
 
             found_docx = [p for p in raw_docx if not _is_already_merged_output(p)]
             if not found_docx:
-                found_docx = [p for p in raw_docx if "外文单语稿" not in p.stem] or raw_docx
+                found_docx = [p for p in raw_docx if not _is_monolingual_doc(p)] or raw_docx
         else:
             found_docx = raw_docx
         if not found_docx:
@@ -9819,6 +10359,7 @@ class ScatteredRevisionApp:
 
 
     def _on_run_oneclick(self):
+        self._sc1_capture_paths_into_history(force=True)
         self._save_settings()
         inp = self.input_docx_var.get().strip()
         lib = self.library_dir_var.get().strip()
@@ -10922,6 +11463,12 @@ class ScatteredRevisionApp:
     def _on_close(self):
         self._closing = True
         self._save_settings()
+        if getattr(self, "_instance_slot_owned", False):
+            try:
+                release_instance_slot(self.instance_no)
+            except Exception:
+                pass
+            self._instance_slot_owned = False
         for aid in (
             self._poll_after_id,
             self._timer_after_id,
@@ -10964,8 +11511,8 @@ def _run_frozen_self_test() -> int:
     from ai_client import format_friendly_api_error as _ai_friendly_err
     from ai_client import local_align_col3_spans
 
-    if RAW_APP_VERSION != "2.3.4":
-        raise RuntimeError(f"RAW_APP_VERSION expected '2.3.4', got {RAW_APP_VERSION!r}")
+    if RAW_APP_VERSION != "2.3.5":
+        raise RuntimeError(f"RAW_APP_VERSION expected '2.3.5', got {RAW_APP_VERSION!r}")
 
     is_frozen = bool(getattr(sys, "frozen", False))
     if is_frozen and hasattr(sys, "_MEIPASS"):
@@ -11160,7 +11707,7 @@ def _run_frozen_self_test() -> int:
             raise RuntimeError("pipeline.resolve_sc1_input_docx_list missing in self-test")
 
         upd_ver = str(getattr(_upd_test, "APP_VERSION", "")).lstrip("vV")
-        expected_vers = ("2.3.4",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0", "2.0.1", "2.0.2", "2.0.3", "2.0.4", "2.0.5", "2.0.6", "2.0.7", "2.0.8", "2.0.9", "2.1.0", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.1.9", "2.2.0", "2.2.1", "2.2.2", "2.2.3", "2.2.4", "2.3.0", "2.3.1", "2.3.2", "2.3.3", "2.3.4")
+        expected_vers = ("2.3.5",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0", "2.0.1", "2.0.2", "2.0.3", "2.0.4", "2.0.5", "2.0.6", "2.0.7", "2.0.8", "2.0.9", "2.1.0", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.1.9", "2.2.0", "2.2.1", "2.2.2", "2.2.3", "2.2.4", "2.3.0", "2.3.1", "2.3.2", "2.3.3", "2.3.4", "2.3.5")
         if upd_ver not in expected_vers:
             raise RuntimeError(f"updater.APP_VERSION mismatch: {getattr(_upd_test, 'APP_VERSION', None)!r}")
         if is_frozen or (base_d / "typeset_registrar.py").is_file():
@@ -11717,7 +12264,17 @@ def main():
             pass
     _enable_high_dpi()
     root = create_tk_root()
-    ScatteredRevisionApp(root)
+    app = ScatteredRevisionApp(root)
+    try:
+        slot_no = claim_instance_slot()
+    except Exception:
+        slot_no = 0
+    if slot_no:
+        import atexit
+
+        app._instance_slot_owned = True
+        app._apply_instance_title(slot_no)
+        atexit.register(release_instance_slot, slot_no)
     root.mainloop()
 
 

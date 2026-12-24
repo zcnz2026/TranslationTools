@@ -45,7 +45,13 @@ def _ensure_skill_scripts() -> None:
 
 _ensure_skill_scripts()
 
-from ai_client import ApiKeyPool, call_gemini_json, format_friendly_api_error, get_shared_key_pool  # noqa: E402
+from ai_client import (  # noqa: E402
+    ApiKeyPool,
+    call_gemini_json,
+    compute_adaptive_ai_workers,
+    format_friendly_api_error,
+    get_shared_key_pool,
+)
 import docx_xml_utils  # noqa: E402
 from library_index import normalize_cn, normalize_cn_loose, split_cn_sentences, t2s  # noqa: E402
 import pipeline as _pipeline_mod  # noqa: E402
@@ -2671,11 +2677,37 @@ def align_movie_shaded_spans_with_ai(
     )
 
     batch_size = 5
+    # Paragraphs quoted several times with the same spans (common in 9A/9B, which build one record per matched
+    # script block) are sent to AI only once; the resolved spans are copied to every duplicate afterwards.
+    dup_followers: Dict[int, List[int]] = {}
+    ai_rep_indices: List[int] = []
+    rep_by_sig: Dict[Tuple[Any, ...], int] = {}
+    for idx in partial_indices:
+        rec_s = para_records[idx]
+        row_s = rec_s["row"]
+        sig = (
+            row_s.get("cn_text", "") or "",
+            row_s.get("en_text", "") or "",
+            (row_s.get("target_text", "") or "") if need_tri else "",
+            tuple((int(zs), int(ze)) for zs, ze in (rec_s.get("merged_zh_spans") or [])),
+        )
+        rep = rep_by_sig.get(sig)
+        if rep is None:
+            rep_by_sig[sig] = idx
+            ai_rep_indices.append(idx)
+            dup_followers[idx] = []
+        else:
+            dup_followers[rep].append(idx)
+
+    # Large key pools: shrink batches (>= 2 paragraphs) so every available worker thread gets a batch.
+    potential_workers = compute_adaptive_ai_workers(len(pool), (len(ai_rep_indices) + 1) // 2)
+    if potential_workers > 1:
+        batch_size = max(2, min(5, -(-len(ai_rep_indices) // potential_workers)))
     batches: List[List[int]] = [
-        partial_indices[i : i + batch_size] for i in range(0, len(partial_indices), batch_size)
+        ai_rep_indices[i : i + batch_size] for i in range(0, len(ai_rep_indices), batch_size)
     ]
     total_batches = len(batches)
-    workers = 1 if total_batches <= 3 else min(2, total_batches)
+    workers = compute_adaptive_ai_workers(len(pool), total_batches)
 
     io_lock = threading.Lock()
     done_lock = threading.Lock()
@@ -2689,8 +2721,11 @@ def align_movie_shaded_spans_with_ai(
                 log_fn(msg)
 
     if log_fn:
+        dup_cnt = len(partial_indices) - len(ai_rep_indices)
+        dup_hint = f"，其中 {dup_cnt} 个重复段落复用结果" if dup_cnt > 0 else ""
+        par_hint = f"，{workers} 线程并发 {total_batches} 批 / 密钥池 {len(pool)} 个 Key" if workers > 1 else ""
         _safe_log(
-            f"🤖 启动 AI 精准对齐中英{'/外文' if need_tri else ''}标色边界（共 {len(partial_indices)} 个局部选段段落，模型 {model}）..."
+            f"🤖 启动 AI 精准对齐中英{'/外文' if need_tri else ''}标色边界（共 {len(partial_indices)} 个局部选段段落{dup_hint}{par_hint}，模型 {model}）..."
         )
 
     def _process_batch(b_rec_indices: List[int]) -> None:
@@ -2795,8 +2830,13 @@ def align_movie_shaded_spans_with_ai(
                 rec["merged_en_spans"] = res_en
                 if res_tgt is not None:
                     rec["merged_target_spans"] = res_tgt
+                followers = dup_followers.get(pid) or []
+                for f_idx in followers:
+                    para_records[f_idx]["merged_en_spans"] = list(res_en)
+                    if res_tgt is not None:
+                        para_records[f_idx]["merged_target_spans"] = list(res_tgt)
                 with done_lock:
-                    aligned_paras += 1
+                    aligned_paras += 1 + len(followers)
 
             pending_ids = next_pending
 

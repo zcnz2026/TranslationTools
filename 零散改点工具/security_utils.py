@@ -399,10 +399,169 @@ def _resolve_secure_work_root() -> Path:
     return app_root
 
 
-def _prune_stale_workdirs(app_root: Path, max_age_seconds: float = 6 * 3600) -> int:
-    """Opportunistically remove sibling workdirs in `app_root` older than `max_age_seconds` (default 6h)."""
-    if max_age_seconds <= 0 or not app_root.is_dir():
+# ---------------------------------------------------------------------------
+# Multi-instance safety: PID liveness, workdir owner markers, instance slots
+# ---------------------------------------------------------------------------
+
+WORKDIR_PID_FILENAME = ".pid"
+_EPHEMERAL_DIR_RE = re.compile(r"_\d{8}_\d{6}_[0-9a-f]{8,12}$")
+
+
+def is_pid_alive(pid: int) -> bool:
+    """Return True when a process with `pid` is currently running on this machine."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if sys.platform == "win32":
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                # ERROR_ACCESS_DENIED (5) means the process exists but belongs to another security context
+                return ctypes.get_last_error() == 5
+            try:
+                code = wintypes.DWORD(0)
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return True
+                return int(code.value) == 259  # STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def write_workdir_pid_marker(workdir: Path, pid: Optional[int] = None) -> None:
+    """Record the owning process id inside `workdir/.pid` (multi-window cleanup protection)."""
+    try:
+        (Path(workdir) / WORKDIR_PID_FILENAME).write_text(str(int(pid or os.getpid())), encoding="ascii")
+    except OSError:
+        pass
+
+
+def read_workdir_owner_pid(workdir: Path) -> int:
+    """Return the owner PID recorded in `workdir/.pid`, or 0 when absent/unreadable."""
+    marker = Path(workdir) / WORKDIR_PID_FILENAME
+    try:
+        if marker.is_symlink() or not marker.is_file():
+            return 0
+        return int(marker.read_text(encoding="ascii", errors="ignore").strip() or 0)
+    except (OSError, ValueError):
         return 0
+
+
+def is_workdir_owned_by_other_live_process(workdir: Path) -> bool:
+    """True when `workdir/.pid` names a different process that is still running (must NOT be deleted)."""
+    owner = read_workdir_owner_pid(workdir)
+    return bool(owner) and owner != os.getpid() and is_pid_alive(owner)
+
+
+def _instances_root() -> Path:
+    root = get_user_app_data_dir() / "instances"
+    if root.exists() and _is_reparse_or_symlink(root):
+        raise RuntimeError(f"检测到不安全的符号链接或重解析点实例目录，已拒绝访问：{root}")
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def claim_instance_slot(max_slots: int = 64, root: Optional[Path] = None) -> int:
+    """
+    Claim the lowest free workbench window number (1 = first window, 2 = second concurrent window, ...).
+    Slots held by exited processes are reclaimed automatically. Returns 0 on failure.
+    """
+    try:
+        base = Path(root) if root is not None else _instances_root()
+        base.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        return 0
+    my_pid = os.getpid()
+    for n in range(1, max(1, int(max_slots)) + 1):
+        slot = base / f"slot_{n}.pid"
+        for _attempt in range(2):
+            try:
+                fd = os.open(str(slot), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                try:
+                    owner = int(slot.read_text(encoding="ascii", errors="ignore").strip() or 0)
+                except (OSError, ValueError):
+                    owner = 0
+                if owner == my_pid:
+                    return n
+                if owner and is_pid_alive(owner):
+                    break
+                try:
+                    slot.unlink()
+                except OSError:
+                    break
+                continue
+            except OSError:
+                return 0
+            try:
+                os.write(fd, str(my_pid).encode("ascii"))
+            finally:
+                os.close(fd)
+            return n
+    return 0
+
+
+def release_instance_slot(slot_no: int, root: Optional[Path] = None) -> None:
+    """Release a slot previously returned by `claim_instance_slot` (only if this process still owns it)."""
+    if not slot_no:
+        return
+    try:
+        base = Path(root) if root is not None else _instances_root()
+        slot = base / f"slot_{int(slot_no)}.pid"
+        if int(slot.read_text(encoding="ascii", errors="ignore").strip() or 0) == os.getpid():
+            slot.unlink()
+    except (OSError, ValueError, RuntimeError):
+        pass
+
+
+def count_live_instances(root: Optional[Path] = None) -> int:
+    """Number of currently running workbench windows that hold an instance slot."""
+    try:
+        base = Path(root) if root is not None else _instances_root()
+        live = 0
+        for slot in base.glob("slot_*.pid"):
+            try:
+                if is_pid_alive(int(slot.read_text(encoding="ascii", errors="ignore").strip() or 0)):
+                    live += 1
+            except (OSError, ValueError):
+                continue
+        return live
+    except Exception:
+        return 0
+
+
+def _prune_stale_workdirs(app_root: Path, max_age_seconds: float = 6 * 3600, prune_all: bool = False) -> int:
+    """
+    Opportunistically remove sibling workdirs in `app_root` older than `max_age_seconds` (default 6h).
+    Workdirs whose `.pid` marker names ANOTHER still-running process are always skipped, so a second
+    concurrent window clicking「清理缓存」can never delete the files the first window is processing.
+    """
+    if not app_root.is_dir():
+        return 0
+    if max_age_seconds <= 0 and not prune_all:
+        return 0
+    max_age_seconds = max(0.0, float(max_age_seconds))
     cutoff = time.time() - float(max_age_seconds)
     pruned = 0
     try:
@@ -415,6 +574,14 @@ def _prune_stale_workdirs(app_root: Path, max_age_seconds: float = 6 * 3600) -> 
         try:
             p = Path(entry.path)
             if not entry.is_dir(follow_symlinks=False) or _is_reparse_or_symlink(p):
+                continue
+            if is_workdir_owned_by_other_live_process(p):
+                continue
+            if prune_all and max_age_seconds <= 0:
+                # 「清理缓存」: only per-run ephemeral dirs (`<stem>_YYYYmmdd_HHMMSS_<hex>`); keep deterministic session dirs
+                if _EPHEMERAL_DIR_RE.search(p.name):
+                    shutil.rmtree(p, ignore_errors=True)
+                    pruned += 1
                 continue
             st = os.stat(p)
             latest_mtime = st.st_mtime
@@ -454,6 +621,7 @@ def get_secure_user_workdir(stem: str) -> Path:
     target.mkdir(parents=True, exist_ok=True)
     if _is_reparse_or_symlink(target):
         raise RuntimeError(f"工作目录校验异常（疑似重解析点）：{target}")
+    write_workdir_pid_marker(target)
     return target
 
 
@@ -476,6 +644,7 @@ def create_ephemeral_workdir(stem: str, max_age_hours: float = 6.0) -> Path:
         target.mkdir(parents=True, exist_ok=False)
         if _is_reparse_or_symlink(target):
             raise RuntimeError(f"工作目录校验异常（疑似重解析点）：{target}")
+        write_workdir_pid_marker(target)
         return target
 
     raise RuntimeError(f"无法创建唯一临时工作目录：{app_root}")
@@ -515,10 +684,14 @@ def create_secure_update_stagedir(max_age_hours: float = 2.0) -> Path:
 
 
 def cleanup_stale_ephemeral_workdirs(max_age_seconds: float = 0.0) -> int:
-    """Prune ephemeral workdirs under `%LOCALAPPDATA%\\ScatteredRevisionTool\\work`."""
+    """
+    Prune ephemeral workdirs under `%LOCALAPPDATA%\\ScatteredRevisionTool\\work` (`max_age_seconds <= 0`
+    = every workdir). Directories owned (`.pid`) by another still-running workbench window are skipped.
+    """
     try:
         app_root = _resolve_secure_work_root()
-        return _prune_stale_workdirs(app_root, max_age_seconds=max(0.0, float(max_age_seconds)))
+        age = max(0.0, float(max_age_seconds))
+        return _prune_stale_workdirs(app_root, max_age_seconds=age, prune_all=age <= 0)
     except Exception:
         return 0
 

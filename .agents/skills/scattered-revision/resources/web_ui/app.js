@@ -73,7 +73,7 @@
 
   // ---------------- Live Client State ----------------
   let S = {
-    version: "2.3.4",
+    version: "2.3.5",
     active_tab: "main",
     any_running: false,
     running_flags: {},
@@ -151,7 +151,8 @@
   function sendVar(scope, name, value) {
     if (!S.vars[scope]) S.vars[scope] = {};
     S.vars[scope][name] = value;
-    postHost({ type: "set_var", scope: scope, name: name, value: value });
+    // `commit: true` = deliberate change (blur / Enter / pick) -> backend may remember it in path history
+    postHost({ type: "set_var", scope: scope, name: name, value: value, commit: true });
     patchConditionalStates();
   }
 
@@ -244,9 +245,18 @@
     } else if (opts.buttons && opts.buttons.length === 1) {
       btnHtml = `<button type="button" class="btn btn-sm btn-full" ${enAttr} onclick="sendAction('${esc(opts.buttons[0].cmd)}')">${esc(opts.buttons[0].label)}</button>`;
     }
+    const inputHtml = `<input type="text" class="inp" data-var-scope="${esc(opts.scope || "app")}" data-var-name="${esc(opts.varName)}" placeholder="${esc(opts.placeholder || "支持直接拖入或点击右侧按钮选择...")}" ${enAttr} />`;
+    const inputCell = opts.historyField
+      ? `<div class="inp-hist-wrap">
+          ${inputHtml}
+          <button type="button" class="hist-btn" data-hist-field="${esc(opts.historyField)}" data-hist-var="${esc(opts.varName)}" data-hist-check="${esc(opts.checkVar || "")}" data-hist-label="${esc(opts.label)}" aria-haspopup="listbox" aria-expanded="false" title="常用路径历史：点击选择之前用过的路径">
+            <span class="hist-btn-txt">常用</span><span class="hist-count" data-hist-count="1"></span><span class="hist-caret" aria-hidden="true">▾</span>
+          </button>
+        </div>`
+      : inputHtml;
     return `<div class="form-row" ${dropAttr}>
       ${labelCell}
-      <input type="text" class="inp" data-var-scope="${esc(opts.scope || "app")}" data-var-name="${esc(opts.varName)}" placeholder="${esc(opts.placeholder || "支持直接拖入或点击右侧按钮选择...")}" ${enAttr} />
+      ${inputCell}
       ${btnHtml}
     </div>`;
   }
@@ -340,17 +350,17 @@
       <div class="card">
         <div class="card-hdr">
           <div class="card-title">1. 文件与总库路径 <span class="card-sub">支持一键混拖对比修订稿、外文三语总库文件夹与输出目录</span></div>
-          <span title="开启后：「外文三语总库」「核对最新中英底稿」「关联未入库包查重」三栏当前加载的路径（及勾选状态）会在批处理结束、切换重跑和下次启动时自动保留，直到您手动修改或关闭此开关。">
-            ${buildCheck("app", "sc1_remember_paths_var", "记住当前路径（总库 / 底稿 / 查重包）")}
+          <span title="开启后：「外文三语总库」「核对最新中英底稿」「关联未入库包查重」三栏用过的路径会自动加入各栏右侧「常用 ▾」下拉菜单（每栏最多 12 条，切换别的语种也不会忘记旧路径），并在批处理结束、切换重跑和下次启动时自动保留当前路径。关闭后启动保持空白、不再新增记录。">
+            ${buildCheck("app", "sc1_remember_paths_var", "记住常用路径（总库 / 底稿 / 查重包）")}
           </span>
         </div>
         ${buildDropZone("sc1_smart", "将「对比修订稿 (.docx / 文件夹) + 外文三语总库目录 + 输出目录」拖入此处自动归位", "sc1_browse_input_file")}
         <div class="form-stack">
           ${buildPathRow({ label: "对比修订稿", required: true, varName: "input_docx_var", zone: "sc1_input", placeholder: "选择或拖入单篇对比修订 .docx 或批量文件夹...", buttons: [{ label: "选文件", cmd: "sc1_browse_input_file" }, { label: "选目录", cmd: "sc1_browse_input_dir" }] })}
-          ${buildPathRow({ label: "外文三语总库", required: true, varName: "library_dir_var", zone: "sc1_lib", placeholder: "选择或拖入目标语种三语总库目录...", buttons: [{ label: "选择目录", cmd: "sc1_browse_lib" }, { label: "刷新索引", cmd: "sc1_refresh_lib" }] })}
+          ${buildPathRow({ label: "外文三语总库", required: true, varName: "library_dir_var", zone: "sc1_lib", historyField: "library_dir", placeholder: "选择或拖入目标语种三语总库目录...", buttons: [{ label: "选择目录", cmd: "sc1_browse_lib" }, { label: "刷新索引", cmd: "sc1_refresh_lib" }] })}
           ${buildPathRow({ label: "定稿输出目录", required: true, varName: "output_dir_var", zone: "sc1_out", placeholder: "选择输出定稿保存目录...", buttons: [{ label: "选择目录", cmd: "sc1_browse_out" }] })}
-          ${buildPathRow({ label: "核对最新中英底稿", checkVar: "sc1_sync_master_var", varName: "sc1_master_path_var", zone: "sc1_master", enableIf: "app:sc1_sync_master_var", placeholder: "勾选后选入最新中英底稿文件或目录...", buttons: [{ label: "选文件", cmd: "sc1_browse_master_file" }, { label: "选目录", cmd: "sc1_browse_master_dir" }] })}
-          ${buildPathRow({ label: "关联未入库包查重", checkVar: "sc1_enable_dedup_var", varName: "sc1_dedup_dir_var", zone: "sc1_dedup", enableIf: "app:sc1_enable_dedup_var", placeholder: "勾选后选入未入库改点包文件夹自动剔重...", buttons: [{ label: "选择目录", cmd: "sc1_browse_dedup" }] })}
+          ${buildPathRow({ label: "核对最新中英底稿", checkVar: "sc1_sync_master_var", varName: "sc1_master_path_var", zone: "sc1_master", historyField: "master_path", enableIf: "app:sc1_sync_master_var", placeholder: "勾选后选入最新中英底稿文件或目录...", buttons: [{ label: "选文件", cmd: "sc1_browse_master_file" }, { label: "选目录", cmd: "sc1_browse_master_dir" }] })}
+          ${buildPathRow({ label: "关联未入库包查重", checkVar: "sc1_enable_dedup_var", varName: "sc1_dedup_dir_var", zone: "sc1_dedup", historyField: "dedup_dir", enableIf: "app:sc1_enable_dedup_var", placeholder: "勾选后选入未入库改点包文件夹自动剔重...", buttons: [{ label: "选择目录", cmd: "sc1_browse_dedup" }] })}
         </div>
       </div>
 
@@ -1411,6 +1421,13 @@
       sumEl.textContent = String(getVar("app", "top_status_summary_var", "") || "模型: 就绪");
     }
 
+    const instEl = document.getElementById("instanceBadge");
+    if (instEl) {
+      const instNo = Number(S.instance_no || 0);
+      instEl.textContent = instNo >= 2 ? `窗口 #${instNo}` : "";
+      instEl.classList.toggle("hidden", instNo < 2);
+    }
+
     // Network pill
     const netEl = document.getElementById("netBadge");
     const netTxtEl = document.getElementById("netText");
@@ -1640,21 +1657,219 @@
     vp.querySelectorAll("[data-log-key]").forEach((box) => {
       const k = box.getAttribute("data-log-key");
       const raw = String(LOGS[k] || "");
-      if (logSignatures[k] === raw) return;
+      const prev = logSignatures[k];
+      if (prev === raw) return;
       const nearBottom = (box.scrollHeight - box.scrollTop - box.clientHeight) < 48;
       logSignatures[k] = raw;
       if (!raw.trim()) {
         box.innerHTML = `<div class="log-line log-dim">等待任务执行，所有进度细节与校验结果将在此实时显示...</div>`;
-      } else {
-        const lines = raw.split(/\r?\n/);
-        box.innerHTML = lines.map((ln) => {
-          const cls = classifyLogLine(ln);
-          return `<div class="log-line ${cls}">${esc(ln)}</div>`;
-        }).join("");
-        if (nearBottom) box.scrollTop = box.scrollHeight;
+        return;
       }
+      const renderLine = (ln) => `<div class="log-line ${classifyLogLine(ln)}">${esc(ln)}</div>`;
+      if (prev && prev.trim() && raw.length > prev.length && raw.startsWith(prev) && box.lastElementChild) {
+        // Append-only fast path: re-render just the (possibly extended) last line + the new lines
+        const prevCount = prev.split(/\r?\n/).length;
+        const lines = raw.split(/\r?\n/);
+        box.removeChild(box.lastElementChild);
+        box.insertAdjacentHTML("beforeend", lines.slice(prevCount - 1).map(renderLine).join(""));
+      } else {
+        box.innerHTML = raw.split(/\r?\n/).map(renderLine).join("");
+      }
+      if (nearBottom) box.scrollTop = box.scrollHeight;
     });
   }
+
+  // ---------------- Tab 1「常用路径历史 ▾」下拉菜单 ----------------
+  let histMenu = null;  // { field, varName, checkVar, label, btn }
+
+  function getPathHistory(field) {
+    const h = (S && S.sc1_path_history) || {};
+    return Array.isArray(h[field]) ? h[field] : [];
+  }
+
+  function splitPathTail(p) {
+    const s = String(p || "").replace(/[\\/]+$/, "");
+    const idx = Math.max(s.lastIndexOf("\\"), s.lastIndexOf("/"));
+    return idx >= 0 ? { name: s.slice(idx + 1) || s, parent: s.slice(0, idx) } : { name: s, parent: "" };
+  }
+
+  function patchHistoryButtons(vp) {
+    vp.querySelectorAll(".hist-btn[data-hist-field]").forEach((btn) => {
+      const n = getPathHistory(btn.getAttribute("data-hist-field")).length;
+      const badge = btn.querySelector("[data-hist-count]");
+      if (badge) {
+        badge.textContent = n ? String(n) : "";
+        badge.classList.toggle("hidden", !n);
+      }
+      btn.classList.toggle("hist-empty", !n);
+      if (!btn._histBound) {
+        btn._histBound = true;
+        btn.addEventListener("click", (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (histMenu && histMenu.btn === btn) closeHistoryMenu();
+          else openHistoryMenu(btn);
+        });
+      }
+    });
+    if (histMenu && !document.body.contains(histMenu.btn)) closeHistoryMenu();
+    else if (histMenu) renderHistoryMenu();
+  }
+
+  function ensureHistPopover() {
+    let pop = document.getElementById("histPopover");
+    if (!pop) {
+      pop = document.createElement("div");
+      pop.id = "histPopover";
+      pop.className = "hist-popover hidden";
+      pop.setAttribute("role", "listbox");
+      pop.addEventListener("click", onHistPopoverClick);
+      document.body.appendChild(pop);
+    }
+    return pop;
+  }
+
+  function positionHistPopover() {
+    if (!histMenu) return;
+    const pop = ensureHistPopover();
+    const wrap = histMenu.btn.closest(".inp-hist-wrap") || histMenu.btn;
+    const r = wrap.getBoundingClientRect();
+    const w = Math.max(360, Math.min(r.width, window.innerWidth - 24));
+    let x = Math.min(r.left, window.innerWidth - w - 12);
+    x = Math.max(12, x);
+    pop.style.width = w + "px";
+    pop.style.left = x + "px";
+    const below = window.innerHeight - r.bottom - 12;
+    const h = pop.offsetHeight || 240;
+    if (below < Math.min(h, 220) && r.top > below) {
+      pop.style.top = Math.max(8, r.top - h - 4) + "px";
+    } else {
+      pop.style.top = (r.bottom + 4) + "px";
+    }
+  }
+
+  function renderHistoryMenu() {
+    if (!histMenu) return;
+    const pop = ensureHistPopover();
+    const items = getPathHistory(histMenu.field);
+    const remember = Boolean(getVar("app", "sc1_remember_paths_var", false));
+    const curVal = String(getVar("app", histMenu.varName, "") || "").trim().toLowerCase();
+    const sig = JSON.stringify([histMenu.field, items, remember, curVal]);
+    if (pop.getAttribute("data-sig") === sig) return;
+    pop.setAttribute("data-sig", sig);
+    const head = `<div class="hist-head"><span>${esc(histMenu.label)} · 常用路径</span><span class="hist-head-meta">${items.length} / 12</span></div>`;
+    let body;
+    if (!items.length) {
+      body = `<div class="hist-empty-tip">${remember
+        ? "暂无记录：选择、拖入或输入路径后会自动出现在这里。"
+        : "暂无记录：请先勾选顶部「记住常用路径」，之后用过的路径都会记在这里。"}</div>`;
+    } else {
+      body = `<ul class="hist-list">${items.map((p, i) => {
+        const t = splitPathTail(p);
+        const isCur = curVal && String(p).trim().toLowerCase() === curVal;
+        return `<li class="hist-item${isCur ? " hist-current" : ""}" role="option" data-hist-idx="${i}" title="${esc(p)}">
+          <span class="hist-ico">${ICONS.folder}</span>
+          <span class="hist-text"><span class="hist-name">${esc(t.name)}${isCur ? '<span class="hist-cur-tag">当前</span>' : ""}</span><span class="hist-path">${esc(p)}</span></span>
+          <button type="button" class="hist-del" data-hist-del="${i}" title="删除这条记录" aria-label="删除这条记录">×</button>
+        </li>`;
+      }).join("")}</ul>`;
+    }
+    const foot = items.length
+      ? `<div class="hist-foot">${remember ? "" : '<span class="hist-foot-tip">「记住常用路径」已关闭：不再新增记录</span>'}<button type="button" class="hist-clear" data-hist-clear="1">清空本栏记录</button></div>`
+      : "";
+    pop.innerHTML = head + body + foot;
+    positionHistPopover();
+  }
+
+  function openHistoryMenu(btn) {
+    closeHistoryMenu();
+    histMenu = {
+      field: btn.getAttribute("data-hist-field"),
+      varName: btn.getAttribute("data-hist-var"),
+      checkVar: btn.getAttribute("data-hist-check") || "",
+      label: btn.getAttribute("data-hist-label") || "",
+      btn: btn
+    };
+    btn.setAttribute("aria-expanded", "true");
+    btn.classList.add("open");
+    const pop = ensureHistPopover();
+    pop.removeAttribute("data-sig");
+    pop.classList.remove("hidden");
+    renderHistoryMenu();
+  }
+
+  function closeHistoryMenu() {
+    if (histMenu && histMenu.btn) {
+      histMenu.btn.setAttribute("aria-expanded", "false");
+      histMenu.btn.classList.remove("open");
+    }
+    histMenu = null;
+    const pop = document.getElementById("histPopover");
+    if (pop) pop.classList.add("hidden");
+  }
+
+  function onHistPopoverClick(ev) {
+    if (!histMenu) return;
+    ev.stopPropagation();
+    const items = getPathHistory(histMenu.field);
+    const field = histMenu.field;
+    const delBtn = ev.target.closest("[data-hist-del]");
+    if (delBtn) {
+      const p = items[Number(delBtn.getAttribute("data-hist-del"))];
+      if (p == null) return;
+      S.sc1_path_history = Object.assign({}, S.sc1_path_history || {});
+      S.sc1_path_history[field] = items.filter((x) => x !== p);
+      window.sendAction("sc1_history_remove", { field: field, path: p });
+      renderHistoryMenu();
+      patchHistoryButtons(document.getElementById("pageViewport") || document);
+      return;
+    }
+    if (ev.target.closest("[data-hist-clear]")) {
+      S.sc1_path_history = Object.assign({}, S.sc1_path_history || {});
+      S.sc1_path_history[field] = [];
+      window.sendAction("sc1_history_clear", { field: field });
+      renderHistoryMenu();
+      patchHistoryButtons(document.getElementById("pageViewport") || document);
+      return;
+    }
+    const li = ev.target.closest("[data-hist-idx]");
+    if (li) {
+      const p = items[Number(li.getAttribute("data-hist-idx"))];
+      if (p == null) return;
+      if (!S.vars.app) S.vars.app = {};
+      S.vars.app[histMenu.varName] = p;
+      if (histMenu.checkVar) S.vars.app[histMenu.checkVar] = true;  // auto-tick 底稿 / 查重包
+      const inp = histMenu.btn.closest(".inp-hist-wrap") && histMenu.btn.closest(".inp-hist-wrap").querySelector("input");
+      if (inp) {
+        inp.disabled = false;
+        inp.value = p;
+      }
+      closeHistoryMenu();
+      window.sendAction("sc1_history_pick", { field: field, path: p });
+      patchPageValues();
+    }
+  }
+
+  document.addEventListener("click", (ev) => {
+    if (!histMenu) return;
+    const pop = document.getElementById("histPopover");
+    if (pop && pop.contains(ev.target)) return;
+    if (histMenu.btn.contains(ev.target)) return;
+    closeHistoryMenu();
+  });
+  document.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && histMenu) closeHistoryMenu(); });
+  window.addEventListener("resize", () => { if (histMenu) positionHistPopover(); });
+  document.addEventListener("scroll", (ev) => {
+    if (!histMenu) return;
+    const pop = document.getElementById("histPopover");
+    if (pop && pop.contains(ev.target)) return;
+    positionHistPopover();
+  }, true);
+
+  window.openNewWorkbenchWindow = function () {
+    window.sendAction("open_new_window");
+    showToast("info", "正在打开新的工作台窗口", "新窗口为独立进程，可同时处理不同语系 / 任务；设置与常用路径会安全合并保存。", { timeout: 4500 });
+  };
 
   function patchPageValues() {
     const vp = document.getElementById("pageViewport");
@@ -1699,6 +1914,7 @@
     patchTables(vp);
     patchProgressAndCta(vp);
     patchLogs(vp);
+    patchHistoryButtons(vp);
   }
 
   // A focused field is only protected from backend refresh while the user is REALLY typing in it.
@@ -1741,6 +1957,7 @@
     const sig = currentRouteSignature();
     if (sig !== renderedRouteSig) {
       renderedRouteSig = sig;
+      closeHistoryMenu();
       Object.keys(tableSignatures).forEach((k) => delete tableSignatures[k]);
       Object.keys(logSignatures).forEach((k) => delete logSignatures[k]);
       const fn = PAGE_RENDERERS[S.active_tab] || renderMainTab;
@@ -2386,6 +2603,11 @@
     } else if (msg.type === "state_sync") {
       if (msg.state) S = msg.state;
       if (msg.logs) Object.assign(LOGS, msg.logs);
+      if (msg.logs_append) {
+        Object.keys(msg.logs_append).forEach((k) => {
+          LOGS[k] = String(LOGS[k] || "") + String(msg.logs_append[k] || "");
+        });
+      }
       syncAll();
     } else if (msg.type === "toast_modal") {
       showToastModal(msg.level, msg.title, msg.message);

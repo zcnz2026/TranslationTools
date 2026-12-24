@@ -16,7 +16,7 @@
           <img class="brand-logo-img" src="../app_logo.svg" width="24" height="24" alt="多语种整理工作台图标" />
           <span>多语种整理工作台</span>
         </div>
-        <span id="sidebarVersion" class="ver-pill">v2.3.4</span>
+        <span id="sidebarVersion" class="ver-pill">v2.3.5</span>
       </div>
 
       <nav id="sidebarNav" class="nav-scroll" aria-label="主功能导航"></nav>
@@ -44,9 +44,11 @@
         </div>
         <div class="top-right-tools">
           <span id="indexingBadge" class="indexing-pill hidden">正在后台建库...</span>
+          <span id="instanceBadge" class="instance-pill hidden" title="当前为多开的第 N 个工作台窗口（独立进程，任务互不干扰）"></span>
           <span id="topStatusSummary" class="top-status-summary" onclick="switchTab('settings')" title="点击前往系统设置">模型: gemini-3.5-flash-lite | Key: 0 个</span>
           <button type="button" class="btn btn-sm" onclick="sendAction('clear_caches')" title="清理内存与本地索引缓存">清理缓存</button>
           <button type="button" class="btn btn-sm btn-secondary" onclick="openLangModal()">语种库</button>
+          <button type="button" class="btn btn-sm btn-newwin" onclick="openNewWorkbenchWindow()" title="再开一个独立的工作台窗口，可同时处理不同语系 / 任务（临时文件互不干扰，设置与常用路径安全合并保存）"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/></svg><span>多开窗口</span></button>
           <button type="button" class="btn btn-sm" onclick="switchTab('settings')">系统设置</button>
         </div>
       </header>

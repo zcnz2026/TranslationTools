@@ -34,15 +34,69 @@ import os
 from pathlib import Path
 import platform
 import queue
+import shutil
 import sys
 import tkinter as tk
 from typing import Any, Callable, Dict, List, Optional, Tuple
 import uuid
 
-from security_utils import get_user_app_data_dir
+from security_utils import get_user_app_data_dir, is_pid_alive
 
 IS_WIN = sys.platform == "win32"
 WEBVIEW2_CLIENT_GUID = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+WEBVIEW2_UDF_DIRNAME = "webview2_data"
+_ISOLATED_UDF_PREFIX = "inst_"
+
+
+def get_shared_webview2_udf_dir() -> Path:
+    """Shared WebView2 user-data folder (concurrent workbench windows normally share one browser process)."""
+    d = get_user_app_data_dir() / WEBVIEW2_UDF_DIRNAME
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def prune_stale_isolated_udf_dirs(base: Optional[Path] = None) -> int:
+    """Remove `webview2_data/inst_<pid>` folders whose owning workbench process has already exited."""
+    root = Path(base) if base is not None else get_shared_webview2_udf_dir()
+    removed = 0
+    try:
+        children = list(root.iterdir())
+    except OSError:
+        return 0
+    for child in children:
+        name = child.name
+        if not name.startswith(_ISOLATED_UDF_PREFIX) or not child.is_dir() or child.is_symlink():
+            continue
+        try:
+            owner = int(name[len(_ISOLATED_UDF_PREFIX):])
+        except ValueError:
+            continue
+        if owner == os.getpid() or is_pid_alive(owner):
+            continue
+        shutil.rmtree(child, ignore_errors=True)
+        if not child.exists():
+            removed += 1
+    return removed
+
+
+def resolve_webview2_udf_dir(isolated: bool = False) -> Path:
+    """
+    Return the WebView2 user-data folder for this process.
+      - default: the shared `webview2_data` folder (safe for several concurrent workbench windows);
+      - `isolated=True`: a private `webview2_data/inst_<pid>` folder, used automatically as a fallback when
+        the shared folder cannot be opened (e.g. locked by a crashed/incompatible browser process).
+    Stale `inst_<pid>` folders of exited processes are cleaned up on every call.
+    """
+    base = get_shared_webview2_udf_dir()
+    try:
+        prune_stale_isolated_udf_dirs(base)
+    except Exception:
+        pass
+    if not isolated:
+        return base
+    inst = base / f"{_ISOLATED_UDF_PREFIX}{os.getpid()}"
+    inst.mkdir(parents=True, exist_ok=True)
+    return inst
 
 if IS_WIN:
     from ctypes import wintypes
@@ -245,6 +299,9 @@ class DesktopWebViewHost:
         self._handlers: List[Any] = []
         self._pending_exec_handlers: Dict[int, Any] = {}
         self._exec_seq: int = 0
+        self._create_env_fn: Any = None
+        self._udf_isolated: bool = os.environ.get("SRT_WEBVIEW2_ISOLATED_UDF", "").strip() == "1"
+        self.udf_dir: Optional[Path] = None
 
     @property
     def is_active(self) -> bool:
@@ -271,15 +328,15 @@ class DesktopWebViewHost:
             create_env_internal = self._dll.CreateWebViewEnvironmentWithOptionsInternal
             create_env_internal.argtypes = [c_bool, c_int, c_wchar_p, c_void_p, c_void_p]
             create_env_internal.restype = HRESULT
+            self._create_env_fn = create_env_internal
 
-            udf_dir = get_user_app_data_dir() / "webview2_data"
-            udf_dir.mkdir(parents=True, exist_ok=True)
-
-            env_cb = _ComHandler(_EnvDoneProto, self._on_env_created)
-            self._handlers.append(env_cb)
-            hr = create_env_internal(True, 0, str(udf_dir), None, env_cb.ptr)
-            if hr != 0:
-                return False
+            if not self._create_environment():
+                if self._udf_isolated:
+                    return False
+                # Shared user-data folder unusable (e.g. held by an incompatible process) -> private per-PID folder
+                self._udf_isolated = True
+                if not self._create_environment():
+                    return False
 
             self.root.bind("<Configure>", self._on_root_configure, add="+")
             self._schedule_inbound_drain()
@@ -288,6 +345,17 @@ class DesktopWebViewHost:
             if callable(self.on_failed):
                 self.on_failed(str(ex))
             return False
+
+    def _create_environment(self) -> bool:
+        """Kick off async WebView2 environment creation in the current (shared or isolated) user-data folder."""
+        if self._create_env_fn is None:
+            return False
+        udf_dir = resolve_webview2_udf_dir(isolated=self._udf_isolated)
+        self.udf_dir = udf_dir
+        env_cb = _ComHandler(_EnvDoneProto, self._on_env_created)
+        self._handlers.append(env_cb)
+        hr = self._create_env_fn(True, 0, str(udf_dir), None, env_cb.ptr)
+        return hr == 0
 
     def _schedule_inbound_drain(self) -> None:
         if self._closed:
@@ -306,7 +374,18 @@ class DesktopWebViewHost:
             while not self._inbound_queue.empty():
                 item = self._inbound_queue.get_nowait()
                 kind = item[0]
-                if kind == "failed":
+                if kind == "retry_isolated":
+                    if self._closed:
+                        continue
+                    self._udf_isolated = True
+                    try:
+                        ok_retry = self._create_environment()
+                    except Exception as ex_retry:
+                        ok_retry = False
+                        item = ("failed", str(ex_retry))
+                    if not ok_retry and callable(self.on_failed):
+                        self.on_failed(str(item[1]) if len(item) > 1 else "WebView2 isolated UDF retry failed")
+                elif kind == "failed":
                     if callable(self.on_failed):
                         self.on_failed(str(item[1]))
                 elif kind == "exec_done":
@@ -341,6 +420,11 @@ class DesktopWebViewHost:
         return rc
 
     def _on_env_created(self, err: int, env_ptr: int) -> int:
+        if not self._closed and (err != 0 or not env_ptr) and not self._udf_isolated:
+            # Shared folder rejected by the runtime (another process with incompatible options/locks):
+            # retry once on the UI thread with a private `webview2_data/inst_<pid>` folder.
+            self._inbound_queue.put(("retry_isolated", f"WebView2 Environment init failed: {hex(err & 0xFFFFFFFF)}"))
+            return 0
         if self._closed or err != 0 or not env_ptr:
             self._inbound_queue.put(("failed", f"WebView2 Environment init failed: {hex(err & 0xFFFFFFFF)}"))
             return 0

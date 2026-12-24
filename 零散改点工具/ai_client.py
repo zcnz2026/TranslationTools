@@ -28,6 +28,96 @@ from security_utils import (
 MAX_API_RESP_BYTES = 10 * 1024 * 1024  # 10 MB upper bound for JSON API responses
 
 BACKOFF_429_SCHEDULE: Tuple[float, ...] = (1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0)
+
+# ---------------------------------------------------------------------------------------------
+# Adaptive AI concurrency
+# ---------------------------------------------------------------------------------------------
+AI_MAX_WORKERS_ENV = "MULTI_LANG_AI_MAX_WORKERS"
+AI_DISPATCH_GAP_ENV = "MULTI_LANG_AI_DISPATCH_GAP"
+DEFAULT_AI_MAX_WORKERS_CAP = 8
+_AI_MAX_WORKERS_HARD_LIMIT = 32
+# Sliding window used to tell "one key hit its own RPM" apart from "the whole proxy IP is throttled".
+_POOL_429_BURST_WINDOW_SEC = 20.0
+
+
+def _env_ai_max_workers_cap(default_cap: int) -> int:
+    """Return `MULTI_LANG_AI_MAX_WORKERS` (clamped to `[1, 32]`) when set to a valid integer, else `default_cap`."""
+    raw = (os.environ.get(AI_MAX_WORKERS_ENV) or "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val >= 1:
+                return min(val, _AI_MAX_WORKERS_HARD_LIMIT)
+        except ValueError:
+            pass
+    return max(1, int(default_cap or 1))
+
+
+def compute_adaptive_ai_workers(
+    pool_size: int,
+    total_tasks: int,
+    *,
+    max_workers: Optional[int] = None,
+    max_cap: int = DEFAULT_AI_MAX_WORKERS_CAP,
+) -> int:
+    """
+    Unified thread-count policy for every multi-batch AI stage.
+
+      - Explicit `max_workers` from the caller is respected (clamped to `[1, total_tasks]`).
+      - Otherwise scale safely with the key pool size:
+          * `pool_size <= 1`      -> 1  (a single key bursting concurrently trips RPM/429 instantly)
+          * `pool_size == 2`      -> min(total_tasks, 2)
+          * `3 <= pool_size <= 5` -> min(total_tasks, pool_size)
+          * `pool_size >= 6`      -> min(total_tasks, max_cap, pool_size)
+            (e.g. 33 keys -> 8 threads; every thread can hold its own distinct key)
+      - `MULTI_LANG_AI_MAX_WORKERS` env var overrides `max_cap` for advanced tuning (hard limit 32).
+    """
+    try:
+        tasks = int(total_tasks or 0)
+    except (TypeError, ValueError):
+        tasks = 0
+    if tasks <= 1:
+        return 1
+    if max_workers is not None:
+        try:
+            mw = int(max_workers)
+        except (TypeError, ValueError):
+            mw = 1
+        return max(1, min(tasks, mw))
+
+    cap = _env_ai_max_workers_cap(max_cap)
+    try:
+        n = int(pool_size or 0)
+    except (TypeError, ValueError):
+        n = 0
+    if n <= 1:
+        want = 1
+    elif n == 2:
+        want = 2
+    elif n <= 5:
+        want = n
+    else:
+        want = min(cap, n)
+    return max(1, min(tasks, want, cap))
+
+
+def _resolve_dispatch_gap(pool_size: int) -> float:
+    """
+    Pool-wide minimum spacing between two consecutive HTTP dispatches (anti-burst for the shared proxy IP).
+    Per-key RPM is protected separately by per-key cooldowns, so large pools can dispatch faster:
+      1 key -> 0.35s, 2..5 keys -> 0.55s, >=6 keys -> 0.15s. Override with `MULTI_LANG_AI_DISPATCH_GAP`.
+    """
+    raw = (os.environ.get(AI_DISPATCH_GAP_ENV) or "").strip()
+    if raw:
+        try:
+            return max(0.0, min(5.0, float(raw)))
+        except ValueError:
+            pass
+    if pool_size <= 1:
+        return 0.35
+    if pool_size <= 5:
+        return 0.55
+    return 0.15
 _GEMINI_VER_RE = re.compile(r"^gemini-(\d+)(?:\.(\d+))?(?:-|$)", re.IGNORECASE)
 FALLBACK_MIN35_MODELS: Tuple[str, ...] = (
     "gemini-3.5-flash-lite",
@@ -413,6 +503,11 @@ class ApiKeyPool:
         self._last_status: Optional[int] = None
         self._last_429_subtype: str = ""
         self._spike_fallback_model: Optional[str] = None
+        self._dispatch_gap: float = _resolve_dispatch_gap(len(self.keys))
+        # Pool-wide sliding windows (last `_POOL_429_BURST_WINDOW_SEC`) of dispatches and RPM-429s, used to decide
+        # whether a 429 is one key's own RPM (-> cool only that key, switch instantly) or IP-wide throttling.
+        self._recent_dispatch_ts: deque = deque()
+        self._recent_429_ts: deque = deque()
         self._key_stats: List[Dict[str, object]] = [
             {
                 "index": i,
@@ -503,6 +598,45 @@ class ApiKeyPool:
             self._global_pause_until = now + wait_s
             self._next_global_dispatch_ts = max(self._next_global_dispatch_ts, self._global_pause_until + 0.45)
             return wait_s, self._global_429_streak, True
+
+    def _prune_burst_windows_locked(self, now: float) -> None:
+        cutoff = now - _POOL_429_BURST_WINDOW_SEC
+        for dq in (self._recent_dispatch_ts, self._recent_429_ts):
+            while dq and dq[0] < cutoff:
+                dq.popleft()
+
+    def should_fast_switch_after_429(self, model_id: str = "") -> bool:
+        """
+        Decide how to react to an RPM 429 that `mark_failure` already isolated on ONE key:
+          - `True`  -> other live keys are not rate-cooled: switch to them immediately (no pool-wide pause),
+                       so a single throttled key never stalls the other concurrent workers;
+          - `False` -> no un-throttled key is left, or recent 429s dominate pool traffic (looks like IP-wide
+                       throttling): fall back to the coordinated pool-wide 1->128s exponential backoff ladder.
+        """
+        with self._lock:
+            n = len(self.keys)
+            if n <= 1:
+                return False
+            now = time.monotonic()
+            self._prune_burst_windows_locked(now)
+            live = 0
+            available = 0
+            for idx in range(n):
+                if idx in self._dead_reasons:
+                    continue
+                if model_id and (idx, model_id) in self._model_exhausted:
+                    continue
+                live += 1
+                # Short reservations (<= ~1.5s dispatch/success spacing) are not rate cooldowns.
+                if self._cooldown_until.get(idx, 0.0) <= now + 2.0:
+                    available += 1
+            if available <= 0:
+                return False
+            n429 = len(self._recent_429_ts)
+            n_calls = max(1, len(self._recent_dispatch_ts))
+            if n429 >= 3 and (n429 * 2 >= n_calls or n429 >= max(4, live // 2)):
+                return False
+            return True
 
     def _prune_key_window_locked(self, idx: int, now: float) -> int:
         dq = self._key_stats[idx]["recent_ts"]  # type: ignore[assignment]
@@ -607,7 +741,7 @@ class ApiKeyPool:
             n = len(self.keys)
             now = time.monotonic()
             start = self._cursor % n
-            dispatch_gap = 0.55 if n > 1 else 0.35
+            dispatch_gap = self._dispatch_gap
 
             # (inflight_cnt, calls_last_60s, total_calls, rr_order, idx)
             ready: List[Tuple[int, int, int, int, int]] = []
@@ -647,6 +781,8 @@ class ApiKeyPool:
                 earliest_fire = max(now, self._global_pause_until, self._next_global_dispatch_ts)
                 stagger_w = max(0.0, earliest_fire - now)
                 self._next_global_dispatch_ts = earliest_fire + dispatch_gap
+                self._recent_dispatch_ts.append(now)
+                self._prune_burst_windows_locked(now)
                 return chosen, 0.0, stagger_w
 
             if cooling:
@@ -668,6 +804,8 @@ class ApiKeyPool:
                 if self.rotation_mode == "round_robin":
                     self._cursor = (chosen + 1) % n
                 self._next_global_dispatch_ts = max(self._next_global_dispatch_ts, eff_fire + dispatch_gap)
+                self._recent_dispatch_ts.append(now)
+                self._prune_burst_windows_locked(now)
                 return chosen, wait_cd, stagger_w
 
             return None, 0.0, 0.0
@@ -789,6 +927,9 @@ class ApiKeyPool:
                     return "model_daily_exhausted"
 
                 st["err_429_rpm"] = int(st["err_429_rpm"]) + 1  # type: ignore[arg-type]
+                now_429 = time.monotonic()
+                self._recent_429_ts.append(now_429)
+                self._prune_burst_windows_locked(now_429)
                 c429 = int(st["consecutive_429"]) + 1  # type: ignore[arg-type]
                 st["consecutive_429"] = c429
                 base_cd = min(60.0, 10.0 * (2 ** min(c429 - 1, 3)))
@@ -1762,6 +1903,8 @@ def call_gemini_json(
         non_429_errors = 0
         max_non_429_errors = max(int(max_retries or 4), min(total_keys, 8))
         just_slept_429_backoff = False
+        fast_429_switches = 0
+        max_fast_429_switches = max(0, min(total_keys - 1, 6))
         switch_reason = ""
 
         while True:
@@ -1907,6 +2050,15 @@ def call_gemini_json(
                             break
                         _sleep_fn(1.0)
                         just_slept_429_backoff = True
+                        continue
+
+                    # Per-key isolation first: `mark_failure` already cooled ONLY the throttled key. While other live
+                    # keys are still un-throttled (and the pool is not IP-wide throttled), retry on them right away
+                    # instead of pausing every concurrent worker on the pool-wide backoff ladder.
+                    if fast_429_switches < max_fast_429_switches and pool.should_fast_switch_after_429(cur_model):
+                        fast_429_switches += 1
+                        if log_fn:
+                            log_fn(f"  ↪ {k_lbl} 触发 429 限流（仅冷却该 Key），立即切换池内其他健康 Key 重试...")
                         continue
 
                     # Full exponential backoff ladder: 1s -> 2s -> 4s -> 8s -> 16s -> 32s -> 64s -> 128s
@@ -2170,7 +2322,7 @@ def test_all_api_keys(
     model: str,
     api_mode: str = "auto",
     on_each_cb: Optional[Callable[[int, int, dict], None]] = None,
-    max_workers: int = 6,
+    max_workers: Optional[int] = None,
 ) -> List[dict]:
     """
     Multi-threaded parallel health test for every configured API key.
@@ -2189,7 +2341,9 @@ def test_all_api_keys(
     quoted_model = urllib.parse.quote(safe_model, safe="")
 
     total = len(keys)
-    workers = max(1, min(total, int(max_workers or 4), 4))
+    # Each probe hits a distinct key, so scale with the pool: 33 keys -> 8 threads (was hard-capped at 4).
+    workers = compute_adaptive_ai_workers(total, total, max_workers=max_workers, max_cap=DEFAULT_AI_MAX_WORKERS_CAP)
+    probe_gap = 0.25 if total <= 5 else 0.15
     results_by_idx: Dict[int, dict] = {}
     cb_lock = threading.Lock()
     pace_lock = threading.Lock()
@@ -2206,7 +2360,7 @@ def test_all_api_keys(
             with pace_lock:
                 now_p = time.monotonic()
                 wait_p = max(0.0, next_probe_ts - now_p)
-                next_probe_ts = max(now_p, next_probe_ts) + 0.25
+                next_probe_ts = max(now_p, next_probe_ts) + probe_gap
             if wait_p > 0.01:
                 time.sleep(wait_p)
 
@@ -2347,7 +2501,8 @@ def test_all_api_keys(
         return item
 
     if workers == 1:
-        _probe_one(0)
+        for idx in range(total):
+            _probe_one(idx)
     else:
         with ThreadPoolExecutor(max_workers=workers) as executor:
             futs = [executor.submit(_probe_one, idx) for idx in range(total)]
@@ -3782,12 +3937,12 @@ def evaluate_step1_decisions(
 
     model = normalize_allowed_model_id(model)
     batch_size = 20
+    # Large key pools: split into smaller (>= 10 sentence) batches so more threads can work in parallel.
+    potential_workers = compute_adaptive_ai_workers(len(pool), (len(edited) + 9) // 10, max_workers=max_workers)
+    if potential_workers > 1:
+        batch_size = max(10, min(20, -(-len(edited) // potential_workers)))
     total_batches = (len(edited) + batch_size - 1) // batch_size
-    workers = (
-        min(total_batches, max(1, int(max_workers)))
-        if max_workers is not None
-        else min(total_batches, 1 if len(pool) <= 2 else 2)
-    )
+    workers = compute_adaptive_ai_workers(len(pool), total_batches, max_workers=max_workers)
 
     state_lock = threading.Lock()
     io_lock = threading.Lock()
@@ -3874,16 +4029,21 @@ def evaluate_step1_decisions(
                 local_dec[sid] = sug if sug in ("yellow", "cyan") else "yellow"
 
         with state_lock:
-            decisions.update(local_dec)
+            batch_results[b_idx] = local_dec
             completed_batches += 1
             done_cnt = completed_batches
 
         _safe_progress(done_cnt / total_batches, f"AI 初筛评估：已完成 {done_cnt}/{total_batches} 批")
 
+    batch_results: List[Optional[Dict[str, str]]] = [None] * total_batches
     with ThreadPoolExecutor(max_workers=workers) as executor:
         futures = [executor.submit(_run_batch, b_i) for b_i in range(total_batches)]
         for fut in futures:
             fut.result()
+    # Merge in batch order so the output is deterministic regardless of thread completion order.
+    for local_res in batch_results:
+        if local_res:
+            decisions.update(local_res)
 
     if stats_out is not None:
         stats_out.update(stats)
@@ -4159,11 +4319,7 @@ def align_step2_spans(
     }
 
     model = normalize_allowed_model_id(model)
-    workers = (
-        min(total_rows, max(1, int(max_workers)))
-        if max_workers is not None
-        else min(total_rows, 1 if len(pool) <= 2 else 2)
-    )
+    workers = compute_adaptive_ai_workers(len(pool), total_rows, max_workers=max_workers)
 
     state_lock = threading.Lock()
     io_lock = threading.Lock()
@@ -4393,17 +4549,22 @@ def align_step2_spans(
                 row_align = _pack_row_alignments(spans, has_col1, col1_final, col3_final)
 
         with state_lock:
-            alignments.update(row_align)
+            row_results[r_i] = row_align
             completed_rows += 1
             done_r = completed_rows
 
         mode_lbl = "本地位置估算" if fallback_event.is_set() else ("AI 中/外文对齐" if any_col1 else "AI 外文对齐")
         _safe_progress(done_r / total_rows, f"{mode_lbl}：已完成 {done_r}/{total_rows} 行")
 
+    row_results: List[Optional[Dict[str, Union[str, Dict[str, str]]]]] = [None] * total_rows
     with ThreadPoolExecutor(max_workers=workers) as executor:
         futures = [executor.submit(_align_single_row, r_i) for r_i in range(total_rows)]
         for fut in futures:
             fut.result()
+    # Merge in row order so the output is deterministic regardless of thread completion order.
+    for row_res in row_results:
+        if row_res:
+            alignments.update(row_res)
 
     if strict_ai and any_col3 and fallback_event.is_set():
         err_detail = stats.get("fallback_reason") or "API Key 调用失败或额度已耗尽"
