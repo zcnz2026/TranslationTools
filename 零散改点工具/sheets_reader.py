@@ -222,7 +222,7 @@ def clean_cell_spaces(text: str, preserve_double_spaces: bool = False) -> str:
     keep_dbl = preserve_double_spaces or has_thai_chars(raw)
     lines = raw.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     if keep_dbl:
-        cleaned = [ln.strip(" \t") for ln in lines]
+        cleaned = [re.sub(r"[ \t]{3,}", "  ", ln).strip(" \t") for ln in lines]
     else:
         cleaned = [re.sub(r"[ \t]{2,}", " ", ln).strip(" \t") for ln in lines]
     return "\n".join(cleaned).strip()

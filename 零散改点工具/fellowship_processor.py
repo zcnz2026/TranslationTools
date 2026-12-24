@@ -1849,9 +1849,12 @@ def collapse_consecutive_spaces_in_paragraph(p: ET.Element, preserve_double_spac
                 new_t = "".join(buf)
                 if new_t != src:
                     ch_el.text = new_t
-                    if new_t and (new_t.startswith(" ") or new_t.endswith(" ") or "  " in new_t):
-                        ch_el.attrib[XML_SPACE] = "preserve"
+                if new_t and (new_t.startswith(" ") or new_t.endswith(" ") or "  " in new_t):
+                    ch_el.attrib[XML_SPACE] = "preserve"
     return removed
+
+
+_THAI_CHAR_RE = re.compile(r"[\u0E00-\u0E7F]")
 
 
 def clean_table_trailing_spaces_and_empty_paragraphs(
@@ -1861,11 +1864,22 @@ def clean_table_trailing_spaces_and_empty_paragraphs(
     """In every non-empty table cell: strip trailing spaces and collapse consecutive ASCII spaces on each paragraph,
     and thoroughly remove all leading, trailing, and internal empty <w:p>s (including '\\u00a0', '\\u3000', '\\u200b', '\\ufeff'
     blank paragraphs), while keeping intentional whole-row blank separator rows (['', '', '']) with 1 clean <w:p> per cell.
+
+    Thai (`TH` / `[\\u0E00-\\u0E7F]`) in Col 3 is ALWAYS auto-detected so double spaces (`'  '`) are strictly preserved
+    and only 3+ consecutive spaces are collapsed to `'  '`.
     """
     if tbl is None:
         return 0, 0
     stripped_p_cnt = 0
     removed_empty_p_cnt = 0
+
+    table_has_thai_col3 = bool(preserve_double_spaces)
+    if not table_has_thai_col3:
+        for _tr in tbl.findall(f"{W}tr"):
+            _tcs = _tr.findall(f"{W}tc")
+            if len(_tcs) >= 3 and _THAI_CHAR_RE.search(_get_tc_text(_tcs[2])):
+                table_has_thai_col3 = True
+                break
 
     for tr in tbl.findall(f"{W}tr"):
         tcs = tr.findall(f"{W}tc")
@@ -1889,7 +1903,7 @@ def clean_table_trailing_spaces_and_empty_paragraphs(
             if not ps:
                 ET.SubElement(tc, f"{W}p")
                 continue
-            keep_dbl_col = bool(preserve_double_spaces and ci == 2)
+            keep_dbl_col = bool((table_has_thai_col3 and ci == 2) or _THAI_CHAR_RE.search(_get_tc_text(tc)))
             for p in ps:
                 c_tr = strip_trailing_spaces_in_paragraph(p)
                 c_in = collapse_consecutive_spaces_in_paragraph(p, preserve_double_spaces=keep_dbl_col)
@@ -6610,6 +6624,7 @@ def write_cleaned_docx(
     dst_docx: Path,
     doc_root: ET.Element,
     comments_root: Optional[ET.Element] = None,
+    preserve_double_spaces: bool = False,
 ):
     dst_docx.parent.mkdir(parents=True, exist_ok=True)
 
@@ -6647,7 +6662,9 @@ def write_cleaned_docx(
             if comments_root is not None:
                 normalize_nonbreaking_spaces_in_root(comments_root)
             for tbl_el in doc_root.findall(f".//{W}tbl"):
-                clean_table_trailing_spaces_and_empty_paragraphs(tbl_el)
+                clean_table_trailing_spaces_and_empty_paragraphs(
+                    tbl_el, preserve_double_spaces=preserve_double_spaces
+                )
 
             sanitize_fellowship_ooxml(doc_root, valid_rel_ids=valid_rel_ids)
             all_decl_pfxs = set(COMMON_NAMESPACES.keys()) | {
@@ -7482,7 +7499,13 @@ def run_fellowship_pipeline(
                 set_clean_top_title_paragraph(item["title_p"], f"{item['base_title']}-{item['part_num']:02d}")
             else:
                 set_clean_top_title_paragraph(item["title_p"], item["base_title"])
-            write_cleaned_docx(item["src_path"], dst_p, item["root"], comments_root=item["comments_root"])
+            write_cleaned_docx(
+                item["src_path"],
+                dst_p,
+                item["root"],
+                comments_root=item["comments_root"],
+                preserve_double_spaces=(it_code == "TH"),
+            )
             saved_files.append(str(dst_p))
             saved_paths_seen.add(str(dst_p))
             log(f"✅ 已输出单篇：{dst_p.name}")
@@ -7560,7 +7583,13 @@ def run_fellowship_pipeline(
                 part_num=None,
             )
             merged_dst = out_dir_p / merged_name
-            write_cleaned_docx(first["src_path"], merged_dst, merged_root, comments_root=merged_comments_root)
+            write_cleaned_docx(
+                first["src_path"],
+                merged_dst,
+                merged_root,
+                comments_root=merged_comments_root,
+                preserve_double_spaces=(grp_code == "TH"),
+            )
             if str(merged_dst) not in saved_paths_seen:
                 saved_files.append(str(merged_dst))
                 saved_paths_seen.add(str(merged_dst))
