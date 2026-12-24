@@ -73,7 +73,7 @@
 
   // ---------------- Live Client State ----------------
   let S = {
-    version: "2.3.3",
+    version: "2.3.4",
     active_tab: "main",
     any_running: false,
     running_flags: {},
@@ -1149,14 +1149,14 @@
         <div class="form-stack">
           ${buildPathRow({ scope: "movie", label: "音频稿剧本", required: true, varName: "m9b_script_var", zone: "m9b_script", placeholder: "本地 .xlsx/.docx 或 Google 链接...", buttons: [{ label: "选择文件", cmd: "m9b_pick_script" }] })}
           ${buildPathRow({ scope: "movie", label: "最新总库目录", required: true, varName: "m9b_lib_var", zone: "m9b_lib", buttons: [{ label: "选择目录", cmd: "m9b_pick_lib_dir" }] })}
-          ${buildPathRow({ scope: "movie", label: "外文三语稿总库", optional: true, varName: "m9b_trilingual_lib_var", zone: "m9b_trilingual_lib", placeholder: "可选：选入或拖入外文三语稿总库目录（用于导出中英外段落 / 对应三语稿）...", buttons: [{ label: "选择目录", cmd: "m9b_pick_trilingual_lib_dir" }] })}
+          ${buildPathRow({ scope: "movie", label: "外文三语稿总库", optional: true, varName: "m9b_trilingual_lib_var", zone: "m9b_trilingual_lib", placeholder: "可选：选入或拖入外文三语稿总库目录（填充对比表总库最新外文列并导出对应三语稿段落）...", buttons: [{ label: "选择目录", cmd: "m9b_pick_trilingual_lib_dir" }] })}
           ${buildPathRow({ scope: "movie", label: "对比表输出目录", required: true, varName: "m9b_out_var", zone: "m9b_out", buttons: [{ label: "选择目录", cmd: "m9b_pick_out_dir" }] })}
         </div>
         <div class="opts-row" style="margin-top:9px;">
           ${buildCheck("movie", "m9b_ignore_punct_var", "过滤纯标点 / 引号 / 空格 / 大小写差异（仅保留实质性英文改点供审核）")}
         </div>
         <div class="opts-row">
-          ${buildCheck("movie", "m9b_export_para_docs_var", "同步导出 3 份段落 Word（电影用到的中英外段落 / 全部中英底稿标色 / 对应三语稿）")}
+          ${buildCheck("movie", "m9b_export_para_docs_var", "同步导出 2 份用到段落 Word（中英底稿段落标色版 / 对应三语稿段落标色版）")}
         </div>
       </div>`;
     }

@@ -519,7 +519,7 @@ class MovieSuiteTabPanel:
         opt2.grid(row=6, column=0, columnspan=3, sticky=tk.EW, pady=2)
         ttk.Checkbutton(
             opt2,
-            text="同步导出 3 份段落 Word（电影用到的中英外段落 / 全部中英底稿标色 / 对应三语稿；按零散改点黄=改句、青=重译标色）",
+            text="同步导出 2 份用到段落 Word（中英底稿段落标色版 / 对应三语稿段落标色版；按零散改点黄=改句、青=重译标色）",
             variable=self.m9b_export_para_docs_var,
             command=self._save_app_settings,
         ).pack(side=tk.LEFT)
@@ -976,11 +976,15 @@ class MovieSuiteTabPanel:
                     log_fn=self._append_log,
                     progress_fn=self._set_progress,
                 )
+                extra_9a = ""
+                if res.get("shaded_cn_en_docx_path"):
+                    self._append_log(f"📄 9A 中英底稿标色版：{Path(res['shaded_cn_en_docx_path']).name}")
+                    extra_9a = f"\n中英底稿标色版：{Path(res['shaded_cn_en_docx_path']).name}"
                 msg = (
                     f"9A 排查改编稿神话完成！\n"
                     f"共核对 {res['total_blocks']} 块 / {res['total_lines_checked']} 行\n"
                     f"跳过一致 {res['identical_lines_skipped']} 行 | 登记变动 {res['changed_lines_count']} 行\n"
-                    f"输出：{Path(res['xlsx_path']).name}"
+                    f"输出：{Path(res['xlsx_path']).name}{extra_9a}"
                 )
                 self._ui_after(lambda: self._subtab_needs_autoclear.add(2))
                 self._ui_after(lambda: messagebox.showinfo("9A 完成", msg))
@@ -1047,9 +1051,8 @@ class MovieSuiteTabPanel:
                 extra_doc_pairs = [
                     (lbl, Path(res[k]).name)
                     for k, lbl in (
-                        ("used_paragraphs_docx_path", "电影用到段落"),
-                        ("all_cn_en_docx_path", "中英底稿标色版"),
-                        ("all_trilingual_docx_path", "三语稿标色版"),
+                        ("all_cn_en_docx_path", "中英底稿段落标色版"),
+                        ("all_trilingual_docx_path", "对应三语稿段落标色版"),
                     )
                     if res.get(k)
                 ]

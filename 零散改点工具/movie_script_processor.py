@@ -4273,10 +4273,16 @@ def run_adapted_script_diff_pipeline(
         "target": (target_col or "").strip(),
     }
 
+    eff_date = (date_str or "").strip() or datetime.now().strftime("%Y%m%d")
+
     resolved_src = resolve_movie_source(script_path, oauth=oauth, log_fn=log_fn)
     try:
         inp_p = resolved_src.local_path
         script_disp_name = resolved_src.display_name or inp_p.name
+        m9a_safe_stem = docx_xml_utils.sanitize_filename_part(
+            resolved_src.display_name or inp_p.stem, fallback="AdaptedScript", max_len=90
+        )
+        m9a_doc_title = _resolve_doc_title(resolved_src.display_name, inp_p.stem)
         if progress_fn:
             progress_fn(10.0, "正在提取改编稿神话行（默认识别 E/F/J 列）...")
         if inp_p.suffix.lower() == ".docx":
@@ -4553,6 +4559,43 @@ def run_adapted_script_diff_pipeline(
         ],
     )
     docx_out = _render_adapted_diff_docx(changed_rows, out_d / "改编稿神话改动登记表.docx")
+    saved_files: List[str] = [str(xlsx_out), str(docx_out)]
+
+    # Also export 2-column CN+EN shaded base doc containing ONLY the complete paragraphs used by the adapted script
+    shaded_cn_en_path = ""
+    try:
+        used_9a_map: Dict[Tuple[str, int, int], Dict[str, Any]] = {}
+        for rec in ai_records:
+            row_i = rec["row"]
+            pk_i = _m9b_para_key(row_i)
+            agg = used_9a_map.get(pk_i)
+            if agg is None:
+                agg = {
+                    "row": row_i,
+                    "merged_zh_spans": [],
+                    "merged_en_spans": [],
+                    "merged_target_spans": [],
+                }
+                used_9a_map[pk_i] = agg
+            agg["merged_zh_spans"].extend(rec.get("merged_zh_spans") or ())
+            agg["merged_en_spans"].extend(rec.get("merged_en_spans") or ())
+        if used_9a_map:
+            for agg in used_9a_map.values():
+                agg["merged_zh_spans"] = _quote_mod._merge_intervals(agg["merged_zh_spans"])
+                agg["merged_en_spans"] = _quote_mod._merge_intervals(agg["merged_en_spans"])
+            shaded_p = render_movie_shaded_docx(
+                list(used_9a_map.values()),
+                out_d / f"{m9a_safe_stem}_改编稿中英底稿_标色版_{eff_date}.docx",
+                include_target_col=False,
+                doc_title=m9a_doc_title,
+            )
+            shaded_cn_en_path = str(shaded_p)
+            saved_files.append(shaded_cn_en_path)
+            if log_fn:
+                log_fn(f"📄 9A 中英带底色底稿（仅含剧本用到 {len(used_9a_map)} 段）：{shaded_p.name}")
+    except Exception as ex_9a_sh:
+        if log_fn:
+            log_fn(f"⚠️ 9A 中英带底色底稿导出异常（原登记表不受影响）：{ex_9a_sh}")
 
     if progress_fn:
         progress_fn(100.0, "9A 排查改编稿神话完成")
@@ -4571,7 +4614,8 @@ def run_adapted_script_diff_pipeline(
         "changed_rows": changed_rows,
         "xlsx_path": str(xlsx_out),
         "docx_path": str(docx_out),
-        "saved_files": [str(xlsx_out), str(docx_out)],
+        "shaded_cn_en_docx_path": shaded_cn_en_path,
+        "saved_files": saved_files,
         "elapsed_sec": round(time.perf_counter() - t0, 2),
     }
 
@@ -5231,6 +5275,48 @@ def _render_m9b_all_paragraphs_docx(
     return _quote_mod._write_standard_word_package(out_path, doc_root)
 
 
+def _resolve_m9b_trilingual_source(
+    lib_idx: "TrilingualLibraryIndex",
+    lib_p: Path,
+    master_trilingual_dir: Union[str, Path],
+    log_fn: Optional[Callable[[str], None]] = None,
+) -> Tuple[Optional["TrilingualLibraryIndex"], str, bool, Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]]:
+    """Load `master_trilingual_dir` once for both 9B main diff (Col J/K) and 9B paragraph Word docs."""
+    tri_idx: Optional[TrilingualLibraryIndex] = None
+    tri_mode = "none"
+    tri_dir_s = str(master_trilingual_dir or "").strip().strip("\"'")
+    same_as_lib = False
+    if tri_dir_s:
+        tri_p = Path(tri_dir_s).resolve()
+        if not tri_p.exists():
+            if log_fn:
+                log_fn(f"⚠️ 外文三语稿总库路径不存在：{tri_p}（对比表外文列与三语段落稿将降级）")
+        elif os.path.normcase(str(tri_p)) == os.path.normcase(str(lib_p)):
+            if lib_idx.has_trilingual:
+                tri_idx = lib_idx
+                tri_mode = "master"
+                same_as_lib = True
+            elif log_fn:
+                log_fn("⚠️ 外文三语稿总库中未检测到第 3 列外文，对比表外文列与三语段落稿将降级")
+        else:
+            tri_idx = load_trilingual_library_index(tri_p, log_fn=log_fn)
+            if tri_idx.has_trilingual:
+                tri_mode = "master"
+                same_as_lib = False
+            else:
+                if log_fn:
+                    log_fn("⚠️ 外文三语稿总库中未检测到第 3 列外文，对比表外文列与三语段落稿将降级")
+                tri_idx = None
+    if tri_idx is None and lib_idx.has_trilingual:
+        tri_idx = lib_idx
+        tri_mode = "library"
+        same_as_lib = True
+        if log_fn:
+            log_fn("ℹ️ 未提供外文三语稿总库：最新总库本身含外文列，对比表外文列与三语段落稿改用最新总库外文")
+    tri_find = _m9b_tri_row_finder(tri_idx, same_as_lib)
+    return tri_idx, tri_mode, same_as_lib, tri_find
+
+
 def _export_m9b_paragraph_docs(
     usage_records: Sequence[Dict[str, Any]],
     unmatched_items: Sequence[Dict[str, Any]],
@@ -5242,48 +5328,29 @@ def _export_m9b_paragraph_docs(
     doc_title: str,
     eff_date: str,
     log_fn: Optional[Callable[[str], None]] = None,
+    tri_resolved: Optional[Tuple[Optional["TrilingualLibraryIndex"], str, bool, Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]]] = None,
 ) -> Dict[str, Any]:
-    """Generate the 3 new 9B Word documents; returns paths + stats."""
-    tri_idx: Optional[TrilingualLibraryIndex] = None
-    tri_mode = "none"
-    tri_dir_s = str(master_trilingual_dir or "").strip().strip("\"'")
-    same_as_lib = False
-    if tri_dir_s:
-        tri_p = Path(tri_dir_s).resolve()
-        if not tri_p.exists():
-            if log_fn:
-                log_fn(f"⚠️ 外文三语稿总库路径不存在：{tri_p}（文档 1/3 外文列将降级）")
-        else:
-            tri_idx = load_trilingual_library_index(tri_p, log_fn=log_fn)
-            if tri_idx.has_trilingual:
-                tri_mode = "master"
-                same_as_lib = os.path.normcase(str(tri_p)) == os.path.normcase(str(lib_p))
-            else:
-                if log_fn:
-                    log_fn("⚠️ 外文三语稿总库中未检测到第 3 列外文，文档 1/3 外文列将降级")
-                tri_idx = None
-    if tri_idx is None and lib_idx.has_trilingual:
-        tri_idx = lib_idx
-        tri_mode = "library"
-        same_as_lib = True
-        if log_fn:
-            log_fn("ℹ️ 未提供外文三语稿总库：最新总库本身含外文列，三语输出改用最新总库外文")
-    tri_find = _m9b_tri_row_finder(tri_idx, same_as_lib)
+    """Generate the 2 9B paragraph Word documents containing ONLY the complete paragraphs used in the script."""
+    if tri_resolved is not None:
+        tri_idx, tri_mode, same_as_lib, tri_find = tri_resolved
+    else:
+        tri_idx, tri_mode, same_as_lib, tri_find = _resolve_m9b_trilingual_source(
+            lib_idx, lib_p, master_trilingual_dir, log_fn=log_fn
+        )
 
     para_records = _build_m9b_paragraph_records(usage_records, tri_find)
     used_by_key = {_m9b_para_key(pr["row"]): pr for pr in para_records}
 
-    # 涉及篇目：被电影用到的段落所在文章（同一文件 + 同一表格 + 同一篇名）
+    # 仅保留剧本中实际用到的全部内容对应的完整段落（不再输出整篇文章未用到的段落），按篇目与原文顺序归类
     involved: Dict[Tuple[str, int, str], int] = {}
+    rows_by_art: Dict[Tuple[str, int, str], List[Dict[str, Any]]] = {}
     for pr in para_records:
-        ak = _m9b_article_key(pr["row"])
+        r = pr["row"]
+        ak = _m9b_article_key(r)
         if ak not in involved:
             involved[ak] = len(involved)
-    rows_by_art: Dict[Tuple[str, int, str], List[Dict[str, Any]]] = {ak: [] for ak in involved}
-    for r in lib_idx.rows:
-        ak = _m9b_article_key(r)
-        if ak in rows_by_art:
-            rows_by_art[ak].append(r)
+            rows_by_art[ak] = []
+        rows_by_art[ak].append(r)
     art_order = sorted(involved.keys(), key=lambda ak: min((r["sort_key"] for r in rows_by_art[ak]), default=(0, 0, 0)))
     article_groups: List[Tuple[str, List[Dict[str, Any]]]] = [
         (ak[2] or Path(ak[0]).stem, sorted(rows_by_art[ak], key=lambda r: r["sort_key"])) for ak in art_order
@@ -5303,42 +5370,34 @@ def _export_m9b_paragraph_docs(
         "paragraph_records": para_records,
     }
 
-    doc1 = _render_m9b_used_paragraphs_docx(
-        para_records,
-        unmatched_items,
-        out_d / f"{safe_stem}_电影用到的中英外段落_{eff_date}.docx",
-        doc_title=doc_title,
-        tri_mode=tri_mode if tri_mode != "none" else "script",
-    )
-    out["used_paragraphs_docx_path"] = str(doc1)
-    doc2 = _render_m9b_all_paragraphs_docx(
+    doc_cn_en = _render_m9b_all_paragraphs_docx(
         article_groups,
         used_by_key,
-        out_d / f"{safe_stem}_全部段落中英底稿_标色版_{eff_date}.docx",
+        out_d / f"{safe_stem}_电影用到段落中英底稿_标色版_{eff_date}.docx",
         doc_title=doc_title,
         include_tgt=False,
         tri_find=tri_find,
         tri_mode=tri_mode,
     )
-    out["all_cn_en_docx_path"] = str(doc2)
+    out["all_cn_en_docx_path"] = str(doc_cn_en)
     if tri_mode != "none":
         out["tri_matched_count"] = sum(
             1 for _, rs in article_groups for r in rs if (tri_find(r) or {}).get("target_text", "").strip()
         )
-        doc3 = _render_m9b_all_paragraphs_docx(
+        doc_tri = _render_m9b_all_paragraphs_docx(
             article_groups,
             used_by_key,
-            out_d / f"{safe_stem}_全部段落三语稿_标色版_{eff_date}.docx",
+            out_d / f"{safe_stem}_电影用到段落三语稿_标色版_{eff_date}.docx",
             doc_title=doc_title,
             include_tgt=True,
             tri_find=tri_find,
             tri_mode=tri_mode,
         )
-        out["all_trilingual_docx_path"] = str(doc3)
+        out["all_trilingual_docx_path"] = str(doc_tri)
         if log_fn and out["tri_matched_count"] < total_rows:
             log_fn(f"⚠️ 三语稿：{total_rows - out['tri_matched_count']} / {total_rows} 个段落未在外文三语稿总库中找到对应外文（已在文档中标注）")
     elif log_fn:
-        log_fn("⚠️ 未提供「外文三语稿总库」且最新总库无外文列：跳过《全部段落三语稿》，《电影用到的中英外段落》外文列暂列剧本外文")
+        log_fn("⚠️ 未提供「外文三语稿总库」且最新总库无外文列：跳过《电影用到段落三语稿》")
     return out
 
 
@@ -5377,10 +5436,16 @@ def run_audio_substantive_diff_pipeline(
     out_d.mkdir(parents=True, exist_ok=True)
     eff_date = (date_str or "").strip() or datetime.now().strftime("%Y%m%d")
 
+    eff_date = (date_str or "").strip() or datetime.now().strftime("%Y%m%d")
+
     resolved_src = resolve_movie_source(script_path, oauth=oauth, log_fn=log_fn)
     try:
         inp_p = resolved_src.local_path
         script_disp_name = resolved_src.display_name or inp_p.name
+        m9a_safe_stem = docx_xml_utils.sanitize_filename_part(
+            resolved_src.display_name or inp_p.stem, fallback="AdaptedScript", max_len=90
+        )
+        m9a_doc_title = _resolve_doc_title(resolved_src.display_name, inp_p.stem)
         m9b_safe_stem = docx_xml_utils.sanitize_filename_part(
             resolved_src.display_name or inp_p.stem, fallback="AudioScript", max_len=90
         )
@@ -5405,6 +5470,8 @@ def run_audio_substantive_diff_pipeline(
     if progress_fn:
         progress_fn(28.0, "正在加载最新总库索引...")
     lib_idx = load_trilingual_library_index(lib_p, log_fn=log_fn)
+    tri_resolved = _resolve_m9b_trilingual_source(lib_idx, lib_p, master_trilingual_dir, log_fn=log_fn)
+    _tri_idx, _tri_mode, _tri_same_as_lib, _tri_find = tri_resolved
 
     if progress_fn:
         progress_fn(55.0, "正在逐段对比音频稿与总库最新英文/外文...")
@@ -5493,17 +5560,21 @@ def run_audio_substantive_diff_pipeline(
         en_s, en_e = eff_en_spans[0][0], eff_en_spans[-1][1]
 
         eff_tgt_spans = ai_rec.get("merged_target_spans") or []
-        if eff_tgt_spans and lib_row.get("target_text"):
-            lib_tgt_span = " ".join((lib_row.get("target_text", "") or "")[s:e].strip() for s, e in eff_tgt_spans if e > s).strip()
-        else:
+        tri_row = _tri_find(lib_row)
+        tgt_full_text = (tri_row.get("target_text", "") or "") if tri_row is not None else (lib_row.get("target_text", "") or "")
+        if _tri_same_as_lib and eff_tgt_spans and tgt_full_text:
+            lib_tgt_span = " ".join(tgt_full_text[s:e].strip() for s, e in eff_tgt_spans if e > s).strip()
+        elif tgt_full_text:
             scr_tgt_lines = [scr_tgt] if scr_tgt else []
             tgt_s, tgt_e = _locate_target_span_in_lib(
-                lib_row.get("target_text", ""),
+                tgt_full_text,
                 scr_tgt_lines,
                 (en_s, en_e),
                 len(lib_row["en_text"]),
             )
-            lib_tgt_span = (lib_row.get("target_text", "") or "")[tgt_s:tgt_e].strip()
+            lib_tgt_span = tgt_full_text[tgt_s:tgt_e].strip()
+        else:
+            lib_tgt_span = ""
 
         scr_en, scr_tgt = _strip_spoken_introducers_for_line(
             blk.get("merged_cn_raw", ""), scr_en, lib_en_span, scr_tgt, lib_tgt_span
@@ -5655,7 +5726,7 @@ def run_audio_substantive_diff_pipeline(
     para_docs: Dict[str, Any] = {}
     if export_paragraph_docs and not para_docs_error:
         if progress_fn:
-            progress_fn(90.0, "正在导出 电影用到的中英外段落 / 全部段落中英底稿 / 三语稿 Word...")
+            progress_fn(90.0, "正在导出 电影用到段落中英底稿 / 对应三语稿 Word...")
         try:
             para_docs = _export_m9b_paragraph_docs(
                 usage_records=usage_records,
@@ -5668,21 +5739,20 @@ def run_audio_substantive_diff_pipeline(
                 doc_title=m9b_doc_title,
                 eff_date=eff_date,
                 log_fn=log_fn,
+                tri_resolved=tri_resolved,
             )
-            for k_p in ("used_paragraphs_docx_path", "all_cn_en_docx_path", "all_trilingual_docx_path"):
+            for k_p in ("all_cn_en_docx_path", "all_trilingual_docx_path"):
                 if para_docs.get(k_p):
                     saved_files.append(para_docs[k_p])
             if log_fn:
                 kc = para_docs.get("kind_counts", {})
                 log_fn(
-                    f"📄 9B 段落文档：电影用到 {para_docs['used_paragraph_count']} 段（重译 {kc.get('rv', 0)} | 改句 {kc.get('up', 0)} | "
-                    f"无改点 {kc.get('none', 0) + kc.get('punct', 0)}），涉及 {para_docs['involved_article_count']} 篇 / "
-                    f"{para_docs['all_paragraph_count']} 段"
+                    f"📄 9B 用到段落文档：共 {para_docs['used_paragraph_count']} 段（重译 {kc.get('rv', 0)} | 改句 {kc.get('up', 0)} | "
+                    f"无改点 {kc.get('none', 0) + kc.get('punct', 0)}），涉及 {para_docs['involved_article_count']} 篇"
                 )
                 for k_p, lbl in (
-                    ("used_paragraphs_docx_path", "文档 1 电影用到的中英外段落"),
-                    ("all_cn_en_docx_path", "文档 2 全部段落中英底稿（标色版）"),
-                    ("all_trilingual_docx_path", "文档 3 全部段落三语稿（标色版）"),
+                    ("all_cn_en_docx_path", "中英底稿段落（标色版）"),
+                    ("all_trilingual_docx_path", "对应三语稿段落（标色版）"),
                 ):
                     if para_docs.get(k_p):
                         log_fn(f"  ✅ {lbl}：{Path(para_docs[k_p]).name}")
