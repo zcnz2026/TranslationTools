@@ -34,7 +34,7 @@ from lang_registry import load_languages  # noqa: E402
 #   - bare `(123 words)`, empty `( words)`, compact `(up452 rv609)`
 # Does NOT match article/part numbers like `(1)` or `(5)`.
 _WORD_COUNT_TAG_RE = re.compile(
-    r"[\s_]*\(\s*(?:"
+    r"[\s_]*\(\s*(?:\d+\s*characters?|"
     r"(?:(?:UP|RV|PR|TR)\s*\d+\s*(?:words?)?|(?:UP|RV|PR|TR)\s+words?|\d*\s*words?)"
     r"(?:\s*[,，/&\s]\s*(?:(?:UP|RV|PR|TR)\s*\d+\s*(?:words?)?|\d+\s*words?))*"
     r"(?:\s*[,，]\s*[^()0-9][^()]*)?"
@@ -461,6 +461,31 @@ _WC_SKIP_TAGS = frozenset({
 _PURE_PRONOUN_TAG_RE = re.compile(r"^\s*\((?:s|pl)\)\s*$", re.IGNORECASE)
 
 
+# Counting modes: "highlight" counts UP/RV highlights when present (else the full column); the other two always count
+# the full English / Chinese column, no matter which highlights it contains. Blue font is a separate switch
+# (`exclude_blue_font`) that applies to every mode.
+COUNT_MODE_HIGHLIGHT = "highlight"
+COUNT_MODE_EN_FULL = "en_full"
+COUNT_MODE_CN_FULL = "cn_full"
+_FULL_COLUMN_MODES = frozenset({COUNT_MODE_EN_FULL, COUNT_MODE_CN_FULL})
+
+_EN_FUNCTION_WORDS = frozenset(
+    "the and of to in is that you it for not this are be with as they have god what your do".split()
+)
+
+
+def _looks_like_english(text: str) -> bool:
+    """True when `text` is English prose (used to tell 中英 two-column tables from 中韩 / 中+other-language ones)."""
+    letters = [ch for ch in text if ch.isalpha()]
+    if not letters or sum(ch.isascii() for ch in letters) / len(letters) < 0.9:
+        return False
+    words = re.findall(r"[a-z]+", text.lower())
+    if len(words) < 12:
+        # Too short to judge by vocabulary (title-only tables): pure ASCII letters are taken as English
+        return all(ch.isascii() for ch in letters)
+    return sum(w in _EN_FUNCTION_WORDS for w in words) / len(words) >= 0.15
+
+
 def is_blue_color_hex(color_val: Optional[str]) -> bool:
     """
     Return True if `color_val` (from `w:color/@w:val`) represents a blue font color:
@@ -512,6 +537,25 @@ def _extract_w_highlight_val(rPr: Optional[ET.Element]) -> Optional[str]:
         return None
     val = (hl.attrib.get(f"{W}val") or hl.attrib.get("val") or "").strip()
     return val or None
+
+
+def _run_shading_kind(rPr: Optional[ET.Element]) -> str:
+    """
+    Classify character shading (底纹) used in place of a highlight: "yellow", "cyan" (cyan / vivid blue), "green" or "".
+    Pale fills such as this tool's own `C1E4F5` reference shading are deliberately not matched.
+    """
+    shd = rPr.find("w:shd", docx_xml_utils.NS) if rPr is not None else None
+    fill = (shd.attrib.get(f"{docx_xml_utils.W}fill") or "").strip().upper() if shd is not None else ""
+    if not _HEX6_RE.fullmatch(fill):
+        return ""
+    red, green, blue = (int(fill[i : i + 2], 16) for i in (0, 2, 4))
+    if red >= 230 and green >= 230 and blue <= 120:
+        return "yellow"
+    if green >= 150 and green > red * 1.3 and green > blue * 1.3:
+        return "green"
+    if blue >= 128 and blue > red * 1.5 and blue >= green * 0.8:
+        return "cyan"
+    return ""
 
 
 def _build_styles_lookup(styles_root: Optional[ET.Element]) -> dict:
@@ -748,15 +792,25 @@ def count_col2_words_with_options(
     exclude_blue_font: bool = False,
     up_color: Optional[str] = None,
     rv_color: Optional[str] = None,
+    green_as_rv: bool = False,
+    count_mode: str = COUNT_MODE_HIGHLIGHT,
+    include_shading: bool = False,
 ) -> dict:
     """
     Unified word counter across all tables in `root` supporting `exclude_blue_font`:
       - Standard 3-column tables (`[中文 | 英文 | 外文]`): counts English words in Column 2 (`tcs[1]`),
         skipping rows marked `SKIPPED_ROW_MARKER` in Column 3 (`tcs[2]`).
+      - English 2-column tables (`[中文 | 英文]`): counts English words in Column 2 as well.
       - Korean 2-column tables (`[中文 | 韩文]`): counts Chinese units in Column 1 (`tcs[0]`),
         skipping rows marked `SKIPPED_ROW_MARKER` in Column 2 (`tcs[1]`).
+      - `green_as_rv`: count green highlights as RV (off for the other tabs, whose output never uses green).
+      - `include_shading`: treat yellow / cyan / green character shading like the matching highlight.
+      - `count_mode`: `en_full` / `cn_full` ignore highlights and count the full English column (words) or
+        the full Chinese column (characters, no spaces, punctuation included).
       - Returns:
         {
+            "unit": str,                # "words" or "characters"
+            "doc_has_highlights": bool, # Highlights present in the document, regardless of `count_mode`
             "up_words": int,            # Yellow UP words (0 when has_highlights=False)
             "rv_words": int,            # Cyan RV words (0 when has_highlights=False)
             "full_words": int,          # Full Col 2 words (with blue font & adjacent punct excluded if exclude_blue_font=True)
@@ -787,6 +841,19 @@ def count_col2_words_with_options(
     full_cn_chunks: list[str] = []
 
     has_highlights = False
+    full_column_mode = count_mode in _FULL_COLUMN_MODES
+    cn_chars_mode = count_mode == COUNT_MODE_CN_FULL
+    raw_cn_chars = 0
+    kept_cn_chars = 0
+
+    two_col_is_en = _looks_like_english(
+        " ".join(
+            docx_xml_utils.get_cell_plain_text(tcs[1])
+            for tr in root.iter(f"{docx_xml_utils.W}tr")
+            for tcs in (tr.findall("w:tc", ns),)
+            if len(tcs) == 2
+        )
+    )
 
     def _collect_p_stream(
         node: ET.Element,
@@ -811,10 +878,13 @@ def count_col2_words_with_options(
                     ch, p_color, p_hl, styles_info, in_hyperlink=in_hyperlink
                 )
                 is_blue = is_blue_color_hex(c_val)
-                if h_val == eff_up_color:
+                shd_kind = _run_shading_kind(ch.find("w:rPr", ns)) if include_shading and h_val is None else ""
+                if h_val == eff_up_color or shd_kind == "yellow":
                     h_kind = "up"
-                elif h_val in rv_vals:
+                elif h_val in rv_vals or shd_kind == "cyan":
                     h_kind = "rv"
+                elif h_val == "green" or shd_kind == "green":
+                    h_kind = "rv" if green_as_rv else "none"
                 else:
                     h_kind = "none"
 
@@ -855,13 +925,15 @@ def count_col2_words_with_options(
             if len(tcs) == 2:
                 if docx_xml_utils.get_cell_plain_text(tcs[1]).strip() == skipped_marker:
                     continue
-                tc_src = tcs[0]
-                is_cn_mode = True
+                tc_src = tcs[1] if two_col_is_en else tcs[0]
+                is_cn_mode = not two_col_is_en
             else:
                 if docx_xml_utils.get_cell_plain_text(tcs[2]).strip() == skipped_marker:
                     continue
                 tc_src = tcs[1]
                 is_cn_mode = False
+            if cn_chars_mode:
+                tc_src = tcs[0]
 
             for p in tc_src.findall("w:p", ns):
                 p_color, p_hl = _resolve_paragraph_inherited_color_and_hl(p, styles_info)
@@ -870,6 +942,15 @@ def count_col2_words_with_options(
                 p_blues: list[bool] = []
                 _collect_p_stream(p, p_color, p_hl, p_chars, p_hls, p_blues)
                 if not p_chars:
+                    continue
+
+                if cn_chars_mode:
+                    cn_mask = (
+                        _mask_blue_and_adjacent_punct(p_chars, p_blues) if exclude_blue_font else [False] * len(p_chars)
+                    )
+                    visible = [not (ch.isspace() or ch in _ZW_CHARS) for ch in p_chars]
+                    raw_cn_chars += sum(visible)
+                    kept_cn_chars += sum(v and not ex for v, ex in zip(visible, cn_mask))
                     continue
 
                 if is_cn_mode:
@@ -925,6 +1006,13 @@ def count_col2_words_with_options(
         final_rv = raw_rv
         final_full = raw_full
 
+    if cn_chars_mode:
+        raw_full, final_full = raw_cn_chars, kept_cn_chars
+
+    doc_has_highlights = has_highlights
+    if full_column_mode:
+        has_highlights = False
+
     if not has_highlights:
         final_up = 0
         final_rv = 0
@@ -941,6 +1029,8 @@ def count_col2_words_with_options(
         "total_words": int(total_words),
         "has_highlights": bool(has_highlights),
         "excluded_blue_words": int(excluded_blue_words),
+        "unit": "characters" if cn_chars_mode else "words",
+        "doc_has_highlights": bool(doc_has_highlights),
     }
 
 
@@ -1067,6 +1157,7 @@ def format_full_words_count_tag(
     full_words: int,
     prefix: str = "",
     note: str = "",
+    unit: str = "words",
 ) -> str:
     """
     Format word-count tag for unhighlighted full-text manuscripts (`has_highlights=False`):
@@ -1085,8 +1176,8 @@ def format_full_words_count_tag(
         if nb:
             clean_note = f", {nb}"
     if clean_pfx:
-        return f"({clean_pfx} {w} words{clean_note})"
-    return f"({w} words{clean_note})"
+        return f"({clean_pfx} {w} {unit}{clean_note})"
+    return f"({w} {unit}{clean_note})"
 
 
 def format_counted_docx_name(
@@ -1179,6 +1270,8 @@ def analyze_docx_word_count(
     scattered_keyword: str = "",
     update_header_lines: bool = False,
     exclude_blue_font: bool = False,
+    green_as_rv: bool = False,
+    count_mode: str = COUNT_MODE_HIGHLIGHT,
 ) -> dict:
     """
     Count Col 2 English words (UP=yellow, RV=cyan, or full-text when unhighlighted; punctuation excluded)
@@ -1204,6 +1297,9 @@ def analyze_docx_word_count(
         exclude_blue_font=bool(exclude_blue_font),
         up_color=col2_up,
         rv_color=col2_rv,
+        green_as_rv=green_as_rv,
+        count_mode=count_mode,
+        include_shading=True,
     )
     up_words = wc_stats["up_words"]
     rv_words = wc_stats["rv_words"]
@@ -1245,10 +1341,13 @@ def analyze_docx_word_count(
 
     custom_tag: Optional[str] = None
     if not has_highlights:
+        # A full-column count of a highlighted document must not inherit its old `RV` / `UP` label
+        keep_label = wc_stats["unit"] == "words" and not wc_stats["doc_has_highlights"]
         custom_tag = format_full_words_count_tag(
             full_words=full_words,
-            prefix=parsed.get("existing_wc_prefix", ""),
-            note=parsed.get("existing_wc_note", ""),
+            prefix=parsed.get("existing_wc_prefix", "") if keep_label else "",
+            note=parsed.get("existing_wc_note", "") if keep_label else "",
+            unit=wc_stats["unit"],
         )
 
     new_filename = format_counted_docx_name(
@@ -1278,6 +1377,7 @@ def analyze_docx_word_count(
         "total_words": total_words,
         "has_highlights": has_highlights,
         "excluded_blue_words": excluded_blue_words,
+        "unit": wc_stats["unit"],
         "had_word_count": parsed["had_word_count"],
     }
 
@@ -1316,6 +1416,7 @@ def apply_word_count_filename(
                 exclude_blue_font=bool(exclude_blue_font),
                 up_color=col2_up,
                 rv_color=col2_rv,
+                include_shading=True,
             )
             update_top_highlight_instruction_lines(root, has_up=(wc["up_words"] > 0), has_rv=(wc["rv_words"] > 0))
             docx_xml_utils.save_docx_xml(src, dst, root, ns_pairs, comments_root=comments_root)
@@ -1343,6 +1444,7 @@ def apply_word_count_filename(
             exclude_blue_font=bool(exclude_blue_font),
             up_color=col2_up,
             rv_color=col2_rv,
+            include_shading=True,
         )
         update_top_highlight_instruction_lines(root, has_up=(wc["up_words"] > 0), has_rv=(wc["rv_words"] > 0))
         try:

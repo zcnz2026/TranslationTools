@@ -153,7 +153,7 @@ def main() -> None:
         raise RuntimeError("Unexpected PyInstaller bootloader/src/main.c layout")
     patched_main_c = main_c_txt.replace(
         target_anchor,
-        'volatile const wchar_t *_tt_bl_id = L"TranslationTools.MultiLanguageWorkbench.DesktopBootloader.2.3.6";\n'
+        'volatile const wchar_t *_tt_bl_id = L"TranslationTools.MultiLanguageWorkbench.DesktopBootloader.2.3.7";\n'
         "    if (_tt_bl_id == NULL) { return 0; }\n    " + target_anchor,
         1,
     )
@@ -351,16 +351,20 @@ def main() -> None:
     (art_dir / "SHA256SUMS.txt").write_text(sums_txt, encoding="utf-8")
 
     notes_md = (
-        "## 多语种整理工作台（改点与分part稿自动整理工具）v2.3.6 (Windows & macOS 双平台免安装版)\n\n"
+        "## 多语种整理工作台（改点与分part稿自动整理工具）v2.3.7 (Windows & macOS 双平台免安装版)\n\n"
         "### 📥 下载与运行指引（按电脑系统选择对应压缩包）\n"
         "- **Windows 电脑 (`x64`)**：下载 `ScatteredRevisionTool-Windows-x64.zip`，解压后直接双击 `零散改点整理工具.exe` 即可运行。\n"
         "- **Mac 电脑 — Apple M1 / M2 / M3 / M4 芯片 (`arm64`)**：下载 `ScatteredRevisionTool-macOS-arm64.zip`，解压后打开 `零散改点整理工具.app`（建议拖入「应用程序 / Applications」文件夹使用）。\n"
         "- **Mac 电脑 — Intel 芯片机型 (`x64`)**：下载 `ScatteredRevisionTool-macOS-x64.zip`，解压后打开 `零散改点整理工具.app`。\n"
         "- **💡 Mac 首次打开提示**：首次在 Mac 打开若弹出「无法验证开发者 / 未打开」提示，请**按住 `Control` 右键点击 `零散改点整理工具.app` → 选择「打开」**（或在 `系统设置 → 隐私与安全性` 底部点击「仍要打开」，亦可在终端执行一次 `xattr -cr \"零散改点整理工具.app\"`），之后即可正常双击启动与在线自动更新。\n"
-        "- **⚠️ 升级说明**：`v2.3.3` 及以上用户直接在软件左下角一键在线升级即可自动重启至 `v2.3.6`；更早 `v2.3.0–v2.3.2` 用户请先在「系统设置」切回经典界面后一键升级，或下载本版压缩包覆盖。\n\n"
-        "### 🆕 v2.3.6 更新要点\n"
-        "- **修复泰语第 3 列双空格被压成单空格的问题**：修复分 part 整理/合并/拆 part 保存输出（`write_cleaned_docx`）前误把泰语双空格压为单空格的缺陷；新增泰文字符自动识别与 `xml:space=\"preserve\"` 保护，严格保留泰语原稿单空格与双空格，仅将 3 个及以上连续空格收为双空格（同步覆盖表格读取与外文单语稿）。\n"
-        "- **完整继承 v2.3.5 全部升级**：零散改点多路径下拉记忆（`常用 ▾`）、分 part 合并 Footnotes 自动挪至文末、外文单语稿改用第 3 列标题命名、AI 多线程自适应提速（多 Key 最高 8 线程）与新版界面轮询优化、以及 Windows & macOS 安全多开窗口。\n\n"
+        "- **⚠️ 升级说明**：`v2.3.3` 及以上用户直接在软件左下角一键在线升级即可自动重启至 `v2.3.7`；更早 `v2.3.0–v2.3.2` 用户请先在「系统设置」切回经典界面后一键升级，或下载本版压缩包覆盖。\n\n"
+        "### 🆕 v2.3.7 更新要点\n"
+        "- **字数统计**：支持中英两列稿；可选「只算有底色的英文 / 全部英文 / 全部中文（字符数）」，「扣除蓝色的字」对三种都适用；绿底计入 `RV`，黄、青、蓝、绿用突出显示或底纹标记都能识别；表格新增「总字数」。\n"
+        "- **分 part 整理/合并**：修复首行缩进与两端对齐丢失；阿拉伯语等从右到左的语种统一方向、两端对齐与首行缩进（拆 part 同步修复）；泰语段尾双空格也予保留。\n"
+        "- **外文单语稿**：文件名保留原稿序号（如 `1-20`），页边距上下左右 2cm，正文首行缩进 2 字符。\n"
+        "- **讲道稿排查神话**：可接续（或自动接续）生成三语对比定稿；修复「常用」下拉填错位置；操作出错时会弹窗提示。\n"
+        "- **Mac 版启用新版界面**，支持直接拖入文件与文件夹。\n"
+        "- **完整继承 v2.3.6 全部升级**，包括泰语第 3 列句中双空格的保留。\n\n"
         "### ✨ 核心功能模块\n"
         "- **零散改点整理 & 同步标记目标语颜色**：多语种三列 Word（`.docx`）选段对比、自动同步《最新中英底稿》与三语总库、生成英文原生修订痕迹（`<w:ins>`/`<w:del>`）并按精细边界规则同步标记黄（`UP`）/青（`RV`）高亮与字数统计。\n"
         "- **全篇改点整理 & 改点稿查重**：支持按标题列表提取或双文件夹直连逐篇对比，支持四级中文查重与自动过滤无改点篇目。\n"

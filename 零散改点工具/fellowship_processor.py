@@ -1857,6 +1857,18 @@ def collapse_consecutive_spaces_in_paragraph(p: ET.Element, preserve_double_spac
 _THAI_CHAR_RE = re.compile(r"[\u0E00-\u0E7F]")
 
 
+def _ends_with_double_space(p: ET.Element) -> bool:
+    return bool(re.search(r"\S.*[ \u00a0]{2}$", _get_p_text(p), re.S))
+
+
+def _append_double_space(p: ET.Element) -> None:
+    """Put a Thai paragraph's closing double space back after the generic trailing-whitespace cleanup."""
+    texts = [t for t in p.iter(f"{W}t") if t.text]
+    if texts:
+        texts[-1].text = texts[-1].text.rstrip(" ") + "  "
+        texts[-1].attrib[XML_SPACE] = "preserve"
+
+
 def clean_table_trailing_spaces_and_empty_paragraphs(
     tbl: Optional[ET.Element],
     preserve_double_spaces: bool = False,
@@ -1866,7 +1878,7 @@ def clean_table_trailing_spaces_and_empty_paragraphs(
     blank paragraphs), while keeping intentional whole-row blank separator rows (['', '', '']) with 1 clean <w:p> per cell.
 
     Thai (`TH` / `[\\u0E00-\\u0E7F]`) in Col 3 is ALWAYS auto-detected so double spaces (`'  '`) are strictly preserved
-    and only 3+ consecutive spaces are collapsed to `'  '`.
+    and only 3+ consecutive spaces are collapsed to `'  '`; that includes a double space at the end of a paragraph.
     """
     if tbl is None:
         return 0, 0
@@ -1905,9 +1917,12 @@ def clean_table_trailing_spaces_and_empty_paragraphs(
                 continue
             keep_dbl_col = bool((table_has_thai_col3 and ci == 2) or _THAI_CHAR_RE.search(_get_tc_text(tc)))
             for p in ps:
+                keep_tail = keep_dbl_col and _ends_with_double_space(p)
                 c_tr = strip_trailing_spaces_in_paragraph(p)
                 c_in = collapse_consecutive_spaces_in_paragraph(p, preserve_double_spaces=keep_dbl_col)
                 c_tr2 = strip_trailing_spaces_in_paragraph(p) if c_in > 0 else 0
+                if keep_tail:
+                    _append_double_space(p)
                 if (c_tr + c_in + c_tr2) > 0:
                     stripped_p_cnt += 1
 
@@ -5799,6 +5814,219 @@ def _ensure_standard_table_borders(tblPr: ET.Element) -> None:
         tblPr.append(tblBorders)
 
 
+# ---------------- Paragraph Layout: keep first-line indent & justification ----------------
+
+_IND_FIRST_ATTRS = ("firstLine", "firstLineChars")
+_IND_BLOCK_ATTRS = ("left", "leftChars", "start", "startChars", "hanging", "hangingChars")
+
+
+def _ind_val(ind: Optional[ET.Element], names: Sequence[str]) -> bool:
+    if ind is None:
+        return False
+    return any((ind.attrib.get(f"{W}{n}") or "0").strip() not in ("", "0") for n in names)
+
+
+def bake_style_indent_and_alignment(root: ET.Element, styles_root: Optional[ET.Element]) -> int:
+    """
+    Write the `w:ind` / `w:jc` a table paragraph inherits from its own document's styles onto the paragraph itself.
+    Merged parts are saved with Part 1's styles.xml, so anything left in Part 2..N's styles would silently disappear.
+    """
+    if styles_root is None:
+        return 0
+    styles: Dict[str, ET.Element] = {}
+    default_id = ""
+    for st in styles_root.findall(f"{W}style"):
+        if st.attrib.get(f"{W}type") != "paragraph":
+            continue
+        sid = st.attrib.get(f"{W}styleId", "")
+        styles[sid] = st
+        if st.attrib.get(f"{W}default") in ("1", "true"):
+            default_id = sid
+    doc_ppr = styles_root.find(f"{W}docDefaults/{W}pPrDefault/{W}pPr")
+
+    cache: Dict[str, Tuple[Dict[str, str], Optional[str]]] = {}
+
+    def _resolve(sid: str) -> Tuple[Dict[str, str], Optional[str]]:
+        if sid in cache:
+            return cache[sid]
+        chain: List[Optional[ET.Element]] = []
+        cur, seen = sid, set()
+        while cur in styles and cur not in seen:
+            seen.add(cur)
+            chain.append(styles[cur].find(f"{W}pPr"))
+            based = styles[cur].find(f"{W}basedOn")
+            cur = based.attrib.get(f"{W}val", "") if based is not None else ""
+        chain.append(doc_ppr)
+        ind_attrs: Dict[str, str] = {}
+        jc_val: Optional[str] = None
+        for ppr in reversed(chain):
+            if ppr is None:
+                continue
+            ind = ppr.find(f"{W}ind")
+            if ind is not None:
+                ind_attrs.update(ind.attrib)
+            jc = ppr.find(f"{W}jc")
+            if jc is not None:
+                jc_val = jc.attrib.get(f"{W}val") or jc_val
+        cache[sid] = (ind_attrs, jc_val)
+        return cache[sid]
+
+    changed = 0
+    for tbl in root.iter(f"{W}tbl"):
+        for p in tbl.iter(f"{W}p"):
+            ppr = p.find(f"{W}pPr")
+            ps = ppr.find(f"{W}pStyle") if ppr is not None else None
+            sid = ps.attrib.get(f"{W}val", "") if ps is not None else ""
+            ind_attrs, jc_val = _resolve(sid if sid in styles else default_id)
+            # A list paragraph gets its indent from numbering.xml, which outranks the style
+            is_list = ppr is not None and ppr.find(f"{W}numPr") is not None
+            need_ind = bool(ind_attrs) and not is_list
+            need_jc = bool(jc_val) and (ppr is None or ppr.find(f"{W}jc") is None)
+            if not need_ind and not need_jc:
+                continue
+            if ppr is None:
+                ppr = ET.Element(f"{W}pPr")
+                p.insert(0, ppr)
+            if need_ind:
+                ind = _upsert_ppr_child(ppr, "ind")
+                own_first = any(f"{W}{a}" in ind.attrib for a in _IND_FIRST_ATTRS + ("hanging", "hangingChars"))
+                for k, v in ind_attrs.items():
+                    if own_first and _local_attr(k) in _IND_FIRST_ATTRS + ("hanging", "hangingChars"):
+                        continue
+                    ind.attrib.setdefault(k, v)
+            if need_jc:
+                _upsert_ppr_child(ppr, "jc").attrib[f"{W}val"] = str(jc_val)
+            changed += 1
+    return changed
+
+
+def _local_attr(name: str) -> str:
+    return name.rsplit("}", 1)[-1]
+
+
+# Hebrew, Arabic (incl. Persian / Urdu letters), Syriac, Thaana, N'Ko and the Arabic / Hebrew presentation forms
+_RTL_CHAR_RE = re.compile(r"[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc]")
+
+
+def _is_rtl_text(text: str) -> bool:
+    letters = [ch for ch in text if ch.isalpha()]
+    return bool(letters) and sum(bool(_RTL_CHAR_RE.match(ch)) for ch in letters) / len(letters) >= 0.3
+
+
+def _turn_on(el: ET.Element) -> None:
+    el.attrib.pop(f"{W}val", None)
+
+
+def apply_rtl_layout_to_col3(tbl: Optional[ET.Element]) -> int:
+    """
+    Make right-to-left Col 3 text (Arabic, Hebrew, Persian, Urdu) read right to left as a whole and in every run:
+    `w:bidi` on the paragraph, `w:rtl` on its runs, justified unless centered. Runs holding only Latin text stay LTR.
+    """
+    if tbl is None:
+        return 0
+    changed = 0
+    for tr in tbl.findall(f"{W}tr"):
+        tcs = tr.findall(f"{W}tc")
+        if len(tcs) < 3:
+            continue
+        for p in tcs[2].findall(f"{W}p"):
+            if not _is_rtl_text(_get_p_text(p)):
+                continue
+            before = ET.tostring(p)
+            ppr = p.find(f"{W}pPr")
+            if ppr is None:
+                ppr = ET.Element(f"{W}pPr")
+                p.insert(0, ppr)
+            _turn_on(_upsert_ppr_child(ppr, "bidi"))
+            # In a bidi paragraph Word reads jc="right" as the END side, i.e. the left edge, so a paragraph that was
+            # merely right-aligned to imitate RTL has to be justified instead.
+            jc = _upsert_ppr_child(ppr, "jc")
+            if jc.attrib.get(f"{W}val") != "center":
+                jc.attrib[f"{W}val"] = "both"
+            mark = ppr.find(f"{W}rPr")
+            if mark is not None:
+                _turn_on(_upsert_rpr_child(mark, "rtl"))
+            for run in p.iter(f"{W}r"):
+                txt = "".join(t.text or "" for t in run.findall(f"{W}t"))
+                if not txt or (not _RTL_CHAR_RE.search(txt) and any(ch.isalpha() for ch in txt)):
+                    continue
+                rpr = _ensure_rpr(run)
+                # RTL runs are drawn with the complex-script twins of bold / size / font
+                if is_run_bold(run):
+                    _turn_on(_upsert_rpr_child(rpr, "bCs"))
+                sz = rpr.find(f"{W}sz")
+                if sz is not None and rpr.find(f"{W}szCs") is None:
+                    _upsert_rpr_child(rpr, "szCs").attrib[f"{W}val"] = sz.attrib.get(f"{W}val", "24")
+                fonts = rpr.find(f"{W}rFonts")
+                if fonts is not None and not any(_local_attr(k).lower() in ("cs", "cstheme") for k in fonts.attrib):
+                    font = fonts.attrib.get(f"{W}ascii")
+                    if font:
+                        fonts.attrib[f"{W}cs"] = font
+                _turn_on(_upsert_rpr_child(rpr, "rtl"))
+            changed += ET.tostring(p) != before
+    return changed
+
+
+def restore_col3_indent_and_justification(tbl: Optional[ET.Element]) -> int:
+    """
+    Give Col 3 body paragraphs the first-line indent and justification of the matching Col 2 (else Col 1) paragraph
+    when the translator's copy lost them. Centered / right-aligned, list and block-indented paragraphs are left alone.
+    """
+    if tbl is None:
+        return 0
+    changed = 0
+    for tr in tbl.findall(f"{W}tr"):
+        tcs = tr.findall(f"{W}tc")
+        if len(tcs) < 3:
+            continue
+        cols = [
+            [p for p in tc.findall(f"{W}p") if not _is_effectively_empty_paragraph(p)] for tc in tcs[:3]
+        ]
+        for idx, p in enumerate(cols[2]):
+            ppr = p.find(f"{W}pPr")
+            if ppr is not None and ppr.find(f"{W}numPr") is not None:
+                continue
+            jc = ppr.find(f"{W}jc") if ppr is not None else None
+            jc_val = jc.attrib.get(f"{W}val", "") if jc is not None else ""
+            if jc_val in ("center", "right", "end", "distribute"):
+                continue
+            ref_pprs = [
+                ref.find(f"{W}pPr")
+                for col in (cols[1], cols[0])
+                if col
+                for ref in (col[min(idx, len(col) - 1)],)
+            ]
+            ref_pprs = [x for x in ref_pprs if x is not None]
+            ref_jcs = [x.find(f"{W}jc") for x in ref_pprs]
+            ref_jc_vals = [x.attrib.get(f"{W}val", "") for x in ref_jcs if x is not None]
+            if "center" in ref_jc_vals:
+                continue
+            touched = False
+            ind = ppr.find(f"{W}ind") if ppr is not None else None
+            if not _ind_val(ind, _IND_FIRST_ATTRS + _IND_BLOCK_ATTRS):
+                ref_ind = next(
+                    (x.find(f"{W}ind") for x in ref_pprs if _ind_val(x.find(f"{W}ind"), _IND_FIRST_ATTRS)), None
+                )
+                if ref_ind is not None:
+                    if ppr is None:
+                        ppr = ET.Element(f"{W}pPr")
+                        p.insert(0, ppr)
+                    new_ind = _upsert_ppr_child(ppr, "ind")
+                    for a in _IND_FIRST_ATTRS:
+                        v = ref_ind.attrib.get(f"{W}{a}")
+                        if v is not None:
+                            new_ind.attrib[f"{W}{a}"] = v
+                    touched = True
+            if jc_val != "both" and "both" in ref_jc_vals:
+                if ppr is None:
+                    ppr = ET.Element(f"{W}pPr")
+                    p.insert(0, ppr)
+                _upsert_ppr_child(ppr, "jc").attrib[f"{W}val"] = "both"
+                touched = True
+            changed += touched
+    return changed
+
+
 def balance_three_column_widths(
     root: ET.Element,
     tbl: ET.Element,
@@ -6942,6 +7170,25 @@ def _looks_like_title_text(cn: str, en: str, fl: str) -> bool:
     return True
 
 
+_SEQ_PREFIX_RE = re.compile(
+    r"^(?P<seq>\d{1,4}(?:-\d{1,4}){1,2}(?!\d)|\d{1,3}(?=[\s_.．、\-]))(?P<sep>[\s_.．、\-]*)(?=\S)"
+)
+
+
+def extract_leading_sequence_no(filename: str) -> str:
+    """
+    Return the article number in front of the title in a source filename, exactly as written:
+    `中英孟 1-20_宝爱神话是信神的基础_20261217.docx` -> `1-20`, `中英乌_07_什么是…` -> `07`; '' when there is none.
+    """
+    s = Path(filename).stem if filename.lower().endswith(".docx") else filename
+    s = _LEADING_BATCH_NOISE_RE.sub("", s.strip()).strip()
+    s = re.sub(r"^(?:中英[^\s_\-\d]{0,4}|[A-Za-z]{2,4})[_\-\s]+", "", s).strip()
+    m = _SEQ_PREFIX_RE.match(s)
+    if not m or re.match(r"^(?:19|20)\d{2}-", m.group("seq")):
+        return ""
+    return m.group("seq")
+
+
 def extract_monolingual_col3_title(tri_root: ET.Element, fallback_title: str = "") -> str:
     """
     Return the foreign (Col 3) main title from Row 0 of the first table of `tri_root`, e.g.
@@ -6987,11 +7234,13 @@ def build_monolingual_output_name(
     part_num: Optional[int] = None,
     col3_title: str = "",
     max_title_len: int = _MONO_TITLE_MAX_LEN,
+    seq_no: str = "",
 ) -> str:
     """Format target-language monolingual output filename alongside trilingual output.
 
     `BN_সুসমাচার প্রচার করা হল ...-20261224.docx` / `BG_Как човек ... (39)-02-20261225.docx`: prefers the Col 3
     foreign title (`col3_title`), falls back to `base_title`, no `-外文单语稿` suffix, long titles end with `...`.
+    `seq_no` (the source file's article number, e.g. `1-20`) goes in front of the title: `BN_1-20_<外文标题>-日期.docx`.
     """
     code = sanitize_filename_part((lang_code or "XX").strip().upper()).rstrip("_") or "XX"
     if (col3_title or "").strip():
@@ -7000,10 +7249,45 @@ def build_monolingual_output_name(
         clean_title = sanitize_filename_part(clean_title_noise(base_title, is_filename_stem=False) or base_title)
     dt = re.sub(r"[^0-9]", "", date_yyyymmdd or "") or datetime.now().strftime("%Y%m%d")
     part_seg = f"-{part_num:02d}" if part_num is not None else ""
-    overhead = len(code) + 1 + len(part_seg) + 1 + len(dt) + len(".docx")
+    seq_seg = ""
+    if seq_no:
+        # Drop the same number when the title itself already starts with it (`72. Що стоїть…`)
+        clean_title = re.sub(rf"^{re.escape(seq_no)}(?!\d)[\s_.．、\-]*(?=\S)", "", clean_title)
+        seq_seg = f"{seq_no}_"
+    overhead = len(code) + 1 + len(seq_seg) + len(part_seg) + 1 + len(dt) + len(".docx")
     title_budget = max(12, min(max_title_len, _MONO_FILENAME_MAX_LEN - overhead))
     final_title = truncate_title_with_ellipsis(clean_title, title_budget)
-    return f"{code}_{final_title}{part_seg}-{dt}.docx"
+    return f"{code}_{seq_seg}{final_title}{part_seg}-{dt}.docx"
+
+
+_MONO_MARGIN_DXA = "1134"  # 2 cm
+
+
+def _set_mono_body_layout(p: ET.Element) -> None:
+    """First-line indent of 2 characters + justified, unless the paragraph is centered / right-aligned or a list item."""
+    ppr = p.find(f"{W}pPr")
+    if ppr is None:
+        ppr = ET.Element(f"{W}pPr")
+        p.insert(0, ppr)
+    jc = ppr.find(f"{W}jc")
+    if jc is not None and jc.attrib.get(f"{W}val") in ("center", "right", "end"):
+        return
+    if ppr.find(f"{W}numPr") is not None:
+        return
+    sizes = [int(v) for v in (get_run_sz_val(r) for r in p.findall(f"{W}r")) if v and v.isdigit()]
+    half_pt = max(sizes) if sizes else 24
+    ind = _upsert_ppr_child(ppr, "ind")
+    ind.attrib.clear()
+    ind.attrib[f"{W}firstLineChars"] = "200"
+    ind.attrib[f"{W}firstLine"] = str(half_pt * 20)  # 2 characters at this font size
+    _upsert_ppr_child(ppr, "jc").attrib[f"{W}val"] = "both"
+    _sort_ppr_children(ppr)
+
+
+def _is_mono_heading_row(tr: ET.Element, foreign_ps: List[ET.Element]) -> bool:
+    """Short row whose foreign text is entirely bold: a section heading, which stays flush left."""
+    runs = [r for p in foreign_ps for r in p.findall(f"{W}r") if "".join(t.text or "" for t in r.findall(f"{W}t")).strip()]
+    return bool(runs) and all(is_run_bold(r) for r in runs) and _is_section_heading_row(tr)
 
 
 def export_monolingual_col3_docx(
@@ -7030,8 +7314,9 @@ def export_monolingual_col3_docx(
 
     if tbls:
         prev_was_spacer = True
-        for tbl in tbls:
-            for tr in tbl.findall(f"{W}tr"):
+        for tbl_idx, tbl in enumerate(tbls):
+            tbl_rows = tbl.findall(f"{W}tr")
+            for r_idx, tr in enumerate(tbl_rows):
                 tcs = tr.findall(f"{W}tc")
                 if not tcs:
                     continue
@@ -7047,8 +7332,14 @@ def export_monolingual_col3_docx(
                 target_tc = tcs[2] if len(tcs) >= 3 else tcs[-1]
                 cell_ps = target_tc.findall(f"{W}p")
                 non_empty_ps = [p for p in cell_ps if not _is_effectively_empty_paragraph(p)]
+                next_tr = tbl_rows[r_idx + 1] if r_idx + 1 < len(tbl_rows) else None
+                is_heading = (tbl_idx == 0 and r_idx == 0 and _is_main_title_table_row(tr, next_tr)) or (
+                    _is_mono_heading_row(tr, non_empty_ps)
+                )
                 for p_el in non_empty_ps:
                     cp = copy.deepcopy(p_el)
+                    if not is_heading:
+                        _set_mono_body_layout(cp)
                     if is_rtl_lang:
                         ppr = cp.find(f"{W}pPr")
                         if ppr is None:
@@ -7087,7 +7378,7 @@ def export_monolingual_col3_docx(
     pg_mar = sect_pr.find(f"{W}pgMar")
     if pg_mar is None:
         pg_mar = ET.SubElement(sect_pr, f"{W}pgMar")
-    for k, v in (("top", "1440"), ("right", "1440"), ("bottom", "1440"), ("left", "1440"), ("header", "720"), ("footer", "720"), ("gutter", "0")):
+    for k, v in (("top", _MONO_MARGIN_DXA), ("right", _MONO_MARGIN_DXA), ("bottom", _MONO_MARGIN_DXA), ("left", _MONO_MARGIN_DXA), ("header", "720"), ("footer", "720"), ("gutter", "0")):
         pg_mar.attrib[f"{W}{k}"] = v
 
     write_cleaned_docx(src_docx, dst_docx, mono_root, comments_root=None)
@@ -7286,6 +7577,7 @@ def run_fellowship_pipeline(
         with zipfile.ZipFile(src_p, "r") as zf:
             doc_root = _parse_safe_xml_bytes(_read_zip_member_bounded(zf, "word/document.xml"))
             raw_comments_dict = load_fellowship_comments_dict(zf)
+        bake_style_indent_and_alignment(doc_root, docx_xml_utils.load_docx_styles_xml(src_p))
 
         # 1. Unwrap <w:sdt> content controls
         sdt_n = unwrap_all_sdts(doc_root)
@@ -7413,6 +7705,14 @@ def run_fellowship_pipeline(
                     f"{src_p.name}（保留 {retained_cmt_cnt} 条不一致/提示批注，位于第 {retained_rows_1b} 行）"
                 )
 
+        # 10.8 Col 3 first-line indent & justification follow Col 2 / Col 1 when the translator's copy lost them
+        rtl_n = apply_rtl_layout_to_col3(tbl)
+        if rtl_n:
+            log(f"   ↪ 第 3 列已统一为从右到左、两端对齐 {rtl_n} 段")
+        layout_n = restore_col3_indent_and_justification(tbl)
+        if layout_n:
+            log(f"   ↪ 第 3 列已补回首行缩进/两端对齐 {layout_n} 段（与同行英文/中文一致）")
+
         # 11. Final cell empty-paragraph & whitespace sweep + strip staggered gridSpan props & balance 3-column widths
         clean_table_trailing_spaces_and_empty_paragraphs(tbl, preserve_double_spaces=is_thai_doc)
         w_tuple = balance_three_column_widths(doc_root, tbl, lang_typo=doc_lang_typo)
@@ -7517,6 +7817,7 @@ def run_fellowship_pipeline(
                     date_yyyymmdd=dt_str,
                     part_num=item["part_num"],
                     col3_title=item.get("col3_title", ""),
+                    seq_no=extract_leading_sequence_no(item["src_path"].name),
                 )
                 mono_dst = out_dir_p / mono_name
                 export_monolingual_col3_docx(item["src_path"], mono_dst, item["root"], lang_code=it_code)
@@ -7601,12 +7902,15 @@ def run_fellowship_pipeline(
                 grp_col3_title = extract_monolingual_col3_title(merged_root, fallback_title="") or next(
                     (d.get("col3_title", "") for d in grp_docs if d.get("col3_title")), ""
                 )
+                # Parts of one article share its number; a merge of differently numbered articles has no single number
+                grp_seqs = {extract_leading_sequence_no(d["src_path"].name) for d in grp_docs} - {""}
                 mono_name = build_monolingual_output_name(
                     lang_code=grp_code,
                     base_title=first["base_title"],
                     date_yyyymmdd=dt_str,
                     part_num=None,
                     col3_title=grp_col3_title,
+                    seq_no=grp_seqs.pop() if len(grp_seqs) == 1 else "",
                 )
                 mono_dst = out_dir_p / mono_name
                 export_monolingual_col3_docx(first["src_path"], mono_dst, merged_root, lang_code=grp_code)
@@ -7974,6 +8278,10 @@ def split_whole_articles_by_reference_parts(
         with zipfile.ZipFile(wf, "r") as zf_w:
             orig_root = _parse_safe_xml_bytes(_read_zip_member_bounded(zf_w, "word/document.xml"))
             orig_cmts = load_fellowship_comments_dict(zf_w)
+        orig_tbl = orig_root.find(f"{W}body/{W}tbl")
+        if apply_rtl_layout_to_col3(orig_tbl):
+            bake_style_indent_and_alignment(orig_root, docx_xml_utils.load_docx_styles_xml(wf))
+            restore_col3_indent_and_justification(orig_tbl)
 
         for p_idx in range(k_parts):
             u_s, u_e = split_starts[p_idx], split_starts[p_idx + 1]

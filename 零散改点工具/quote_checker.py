@@ -3405,6 +3405,8 @@ def run_doc_quotes_pipeline(
             _log(f"  🟦 已生成单篇中文蓝字文档：{b_out_p.name}（提取 {len(b_rec['zh_blue_items'])} 段）")
 
     _prog(89.0, "正在生成讲道稿神话摘取标色文档...")
+    merged_extracted_path = ""
+    extracted_doc_paths: List[str] = []
     if mode_norm in ("merged", "both"):
         if len(doc_summaries) == 1:
             s_lbl = docx_xml_utils.sanitize_filename_part(doc_summaries[0]["doc_title"], fallback="讲道稿", max_len=80)
@@ -3415,6 +3417,7 @@ def run_doc_quotes_pipeline(
         merged_path = render_extracted_quotes_docx(
             all_unique_records, merged_path, doc_titles=[s["doc_title"] for s in doc_summaries]
         )
+        merged_extracted_path = str(merged_path)
         saved_files.append(str(merged_path))
         _log(f"📘 已生成讲道稿神话摘取汇总文档：{merged_path.name}（共去重摘取 {len(all_unique_records)} 段）")
 
@@ -3430,6 +3433,7 @@ def run_doc_quotes_pipeline(
             s_out_name = f"讲道稿神话摘取_{s_lbl}_{eff_date}.docx"
             s_out_p = docx_xml_utils.safe_join_output_file(per_dir, s_out_name)
             s_out_p = render_extracted_quotes_docx(owned_recs, s_out_p, doc_titles=[s_sum["doc_title"]])
+            extracted_doc_paths.append(str(s_out_p))
             saved_files.append(str(s_out_p))
             _log(f"  📄 已生成单篇摘取文档：{s_out_p.name}（摘取 {len(owned_recs)} 段）")
 
@@ -3454,6 +3458,8 @@ def run_doc_quotes_pipeline(
     return {
         "saved_files": saved_files,
         "blue_text_files": blue_text_files,
+        "merged_extracted_path": merged_extracted_path,
+        "extracted_doc_paths": extracted_doc_paths,
         "report_path": str(rep_path),
         "doc_count": len(doc_summaries),
         "total_quotes_found": total_quotes_found,

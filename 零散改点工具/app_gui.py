@@ -256,7 +256,7 @@ try:
 except ImportError:
     WorkbenchWebBridge = None  # type: ignore[assignment]
 
-RAW_APP_VERSION = "2.3.6"
+RAW_APP_VERSION = "2.3.7"
 APP_VERSION = f"v{RAW_APP_VERSION}"
 check_for_updates = getattr(_updater_mod, "check_for_updates", None)
 download_and_apply_update = getattr(_updater_mod, "download_and_apply_update", None)
@@ -2806,6 +2806,8 @@ class ScatteredRevisionApp:
         self.wc_keyword_var = tk.StringVar(value="")
         self.wc_update_headers_var = tk.BooleanVar(value=False)
         self.wc_exclude_blue_var = tk.BooleanVar(value=False)
+        # "highlight" | "en_full" | "cn_full" (see word_counter.COUNT_MODE_*)
+        self.wc_count_mode_var = tk.StringVar(value="highlight")
         self.wc_save_mode_var = tk.StringVar(value="inplace")
         self.wc_copy_dir_var = tk.StringVar(value="")
         self.wc_summary_var = tk.StringVar(
@@ -2857,6 +2859,26 @@ class ScatteredRevisionApp:
         self.sm_progress_var = tk.DoubleVar(value=0.0)
         self.sm_stage_var = tk.StringVar(value="状态：就绪（输入讲道稿篇目并指定文件夹，或直接拖入讲道稿与中英神话总库后开始排查）")
         self.sm_pct_timer_var = tk.StringVar(value="0%")
+        # Chained Step 3: Scattered Revision directly after sermon quote checking
+        self.sm_chain_sc1_var = tk.BooleanVar(value=False)
+        self.sm_sc1_lib_dir_var = tk.StringVar(value="")
+        self.sm_sc1_output_dir_var = tk.StringVar(value="")
+        self.sm_sc1_lang_var = tk.StringVar(value=AUTO_COMBO_LABEL)
+        self.sm_sc1_keyword_var = tk.StringVar(value="")
+        self.sm_sc1_hl_base_var = tk.StringVar(value="mark_colors")
+        self.sm_sc1_col1_underline_var = tk.BooleanVar(value=True)
+        self.sm_sc1_balance_cols_var = tk.BooleanVar(value=True)
+        self.sm_sc1_dual_outputs_var = tk.BooleanVar(value=True)
+        self.sm_sc1_split_up_rv_var = tk.BooleanVar(value=False)
+        self.sm_sc1_export_raw_var = tk.BooleanVar(value=True)
+        self.sm_sc1_exclude_blue_var = tk.BooleanVar(value=False)
+        self.sm_sc1_enable_dedup_var = tk.BooleanVar(value=False)
+        self.sm_sc1_dedup_dir_var = tk.StringVar(value="")
+        self.sm_last_merged_path: str = ""
+        self.sm_last_extracted_paths: list[str] = []
+        self.sm_chain_status_var = tk.StringVar(
+            value="提示：排查完成后将自动把去重合并的「讲道稿神话摘取*.docx」接入本步骤作为中英原稿（无需手动再选）"
+        )
         self.btn_sm_run = None
         self.btn_sm_refresh_lib = None
 
@@ -2974,6 +2996,7 @@ class ScatteredRevisionApp:
             (getattr(self, "fa_lang_cb", None), self.fa_lang_var),
             (getattr(self, "wc_lang_cb", None), self.wc_lang_var),
             (getattr(self, "fel_lang_cb", None), self.fel_lang_var),
+            (None, self.sm_sc1_lang_var),
         ]
         for cb, var in pairs:
             cur_code = _resolve_combo_code(var.get(), self.languages)
@@ -3221,6 +3244,15 @@ class ScatteredRevisionApp:
                     if saved_fel_pfx:
                         self.fel_tri_prefix_var.set(saved_fel_pfx)
                 self.sm_enable_ai_var.set(bool(cfg.get("sm_enable_ai", True)))
+                self.sm_chain_sc1_var.set(bool(cfg.get("sm_chain_sc1", False)))
+                if str(cfg.get("sm_sc1_hl_base", "")) in ("mark_colors", "revisions_only"):
+                    self.sm_sc1_hl_base_var.set(str(cfg.get("sm_sc1_hl_base")))
+                self.sm_sc1_col1_underline_var.set(bool(cfg.get("sm_sc1_col1_underline", True)))
+                self.sm_sc1_balance_cols_var.set(bool(cfg.get("sm_sc1_balance_cols", True)))
+                self.sm_sc1_dual_outputs_var.set(bool(cfg.get("sm_sc1_dual_outputs", True)))
+                self.sm_sc1_split_up_rv_var.set(bool(cfg.get("sm_sc1_split_up_rv", False)))
+                self.sm_sc1_export_raw_var.set(bool(cfg.get("sm_sc1_export_raw", True)))
+                self.sm_sc1_exclude_blue_var.set(bool(cfg.get("sm_sc1_exclude_blue", False)))
             except Exception:
                 pass
 
@@ -3374,6 +3406,11 @@ class ScatteredRevisionApp:
         "master_path": "核对最新中英底稿",
         "dedup_dir": "关联未入库包查重",
     }
+    # Rows on 讲道稿排查神话 step 3 that share the same history lists: var -> (field, checkbox var)
+    _SM_SC1_HISTORY_TARGETS: dict = {
+        "sm_sc1_lib_dir_var": ("library_dir", ""),
+        "sm_sc1_dedup_dir_var": ("dedup_dir", "sm_sc1_enable_dedup_var"),
+    }
     _SC1_TYPING_GRACE_S = 1.5
 
     def _sc1_history_snapshot(self) -> dict:
@@ -3400,6 +3437,11 @@ class ScatteredRevisionApp:
             return False
         self._sc1_path_history[field] = new
         return True
+
+    def _sc1_remember_path(self, field: str, path) -> None:
+        """Remember a path used outside the main tab's own rows (e.g. 讲道稿排查神话 step 3) and persist it."""
+        if self._sc1_record_path(field, path):
+            self._save_settings()
 
     def _sc1_is_user_typing(self, field: str) -> bool:
         """True while the user is still typing into the field (Tk entry focused / recent Web keystrokes)."""
@@ -3460,6 +3502,25 @@ class ScatteredRevisionApp:
 
     def _sc1_commit_entry(self, field: str, _event=None) -> None:
         self._sc1_note_path_edit(self._SC1_HISTORY_VARS.get(field, ""), committed=True)
+
+    def _sm_sc1_history_pick(self, var_name: str, path: str) -> None:
+        """Fill a 讲道稿排查神话 step 3 row from the shared history (leaves the main tab's rows untouched)."""
+        field, chk_attr = self._SM_SC1_HISTORY_TARGETS[var_name]
+        clean = _clean_history_path(path)
+        if not clean:
+            return
+        getattr(self, var_name).set(clean)
+        if chk_attr:
+            getattr(self, chk_attr).set(True)
+        self._sc1_record_path(field, clean)
+        self._save_settings()
+        if not Path(clean).exists():
+            self._append_log(
+                f"⚠️ 已从常用历史回填「{self._SC1_HISTORY_LABELS.get(field, field)}」，但该路径当前不存在：{clean}（可在下拉菜单中点 × 删除）",
+                target_tab="quote_check",
+            )
+        elif field == "library_dir":
+            self._warm_library_index_async(clean, target_tab="quote_check")
 
     def _sc1_history_pick(self, field: str, path: str) -> None:
         """Fill the row from a remembered path (and auto-tick the row's checkbox for 底稿 / 查重包)."""
@@ -3651,6 +3712,14 @@ class ScatteredRevisionApp:
             "fel_delete_comments": self.fel_delete_comments_var.get(),
             "fel_export_monolingual": self.fel_export_monolingual_var.get(),
             "sm_enable_ai": self.sm_enable_ai_var.get(),
+            "sm_chain_sc1": self.sm_chain_sc1_var.get(),
+            "sm_sc1_hl_base": self.sm_sc1_hl_base_var.get(),
+            "sm_sc1_col1_underline": self.sm_sc1_col1_underline_var.get(),
+            "sm_sc1_balance_cols": self.sm_sc1_balance_cols_var.get(),
+            "sm_sc1_dual_outputs": self.sm_sc1_dual_outputs_var.get(),
+            "sm_sc1_split_up_rv": self.sm_sc1_split_up_rv_var.get(),
+            "sm_sc1_export_raw": self.sm_sc1_export_raw_var.get(),
+            "sm_sc1_exclude_blue": self.sm_sc1_exclude_blue_var.get(),
         }
         for keep_key in (
             "ing_google_oauth_dpapi",
@@ -4293,7 +4362,7 @@ class ScatteredRevisionApp:
             self.wc_keyword_var.set("")
             self.wc_save_mode_var.set("inplace")
             self.wc_copy_dir_var.set("")
-            self.wc_exclude_blue_var.set(False)
+            # wc_count_mode_var / wc_exclude_blue_var are kept, so the next batch is counted the same way
             if getattr(self, "wc_log_text", None) is not None:
                 self._clear_log_widget(self.wc_log_text)
             if hasattr(self, "wc_tree"):
@@ -4330,6 +4399,11 @@ class ScatteredRevisionApp:
             self.sm_output_dir_var.set("")
             self.sm_output_mode_var.set("merged")
             self.sm_date_var.set(today_str)
+            self.sm_last_merged_path = ""
+            self.sm_last_extracted_paths.clear()
+            self.sm_sc1_output_dir_var.set("")
+            self.sm_sc1_keyword_var.set("")
+            self._sm_update_chain_status()
             self._sm_update_summary()
             self.sm_progress_var.set(0.0)
             self.sm_pct_timer_var.set("0%")
@@ -5730,20 +5804,32 @@ class ScatteredRevisionApp:
             command=self._wc_refresh_previews,
         ).pack(side=tk.LEFT)
 
+        row_count = ttk.Frame(cfg_frame)
+        row_count.pack(fill=tk.X, pady=3)
+        ttk.Label(row_count, text="统计内容：").pack(side=tk.LEFT)
+        for txt, val in (
+            ("只算有底色的英文（整列都没底色就全算）", "highlight"),
+            ("全部英文（算单词数）", "en_full"),
+            ("全部中文（算字符数）", "cn_full"),
+        ):
+            ttk.Radiobutton(
+                row_count, text=txt, value=val, variable=self.wc_count_mode_var, command=self._wc_refresh_previews
+            ).pack(side=tk.LEFT, padx=(4, 8))
+
         row_blue = ttk.Frame(cfg_frame)
         row_blue.pack(fill=tk.X, pady=3)
         self.chk_wc_exclude_blue = ttk.Checkbutton(
             row_blue,
-            text="排除第 2 列蓝色字体（含紧贴引号/标点）",
+            text="扣除蓝色的字（连同紧贴的引号、标点）",
             variable=self.wc_exclude_blue_var,
             command=self._wc_on_exclude_blue_toggled,
         )
         self.chk_wc_exclude_blue.pack(side=tk.LEFT)
         ttk.Label(
-            row_blue,
-            text="（勾选后立即重算剩余黄/青英文词数并刷新预览文件名，连带剔除蓝字紧贴引号与句末标点；默认不勾选）",
+            cfg_frame,
+            text="底色规则：黄底算 UP；青底、蓝底、绿底算 RV。这里说的是文字背后的底色，不是字本身的颜色。",
             foreground="#475569",
-        ).pack(side=tk.LEFT, padx=(6, 0))
+        ).pack(anchor=tk.W, pady=(0, 3))
 
         row_mode = ttk.Frame(cfg_frame)
         row_mode.pack(fill=tk.X, pady=(3, 0))
@@ -5778,7 +5864,7 @@ class ScatteredRevisionApp:
         self.wc_log_text = self._create_styled_log_text(wc_log_frame, height=3)
         self.wc_log_text.insert(
             tk.END,
-            "提示：默认统计第 2 列全部黄(UP)/青(RV)英文单词；若勾选上方「排除第 2 列蓝色字体」，将实时显示每份文档排除的蓝字词数。\n",
+            "提示：默认只算有底色的英文；勾选「扣除蓝色的字」后，会显示每份文档扣掉多少蓝字。\n",
             "dim",
         )
 
@@ -5789,12 +5875,13 @@ class ScatteredRevisionApp:
         )
         tbl_box.pack(side=tk.TOP, fill=tk.BOTH, expand=True, pady=(2, 0))
 
-        cols = ("old_name", "lang", "up_words", "rv_words", "new_name", "status")
+        cols = ("old_name", "lang", "up_words", "rv_words", "total_words", "new_name", "status")
         self.wc_tree = ttk.Treeview(tbl_box, columns=cols, show="headings", selectmode="extended", height=7)
         self.wc_tree.heading("old_name", text="原文件名")
         self.wc_tree.heading("lang", text="语言代号")
-        self.wc_tree.heading("up_words", text="UP 单词数 (黄色)")
-        self.wc_tree.heading("rv_words", text="RV 单词数 (青色)")
+        self.wc_tree.heading("up_words", text="UP 单词数")
+        self.wc_tree.heading("rv_words", text="RV 单词数")
+        self.wc_tree.heading("total_words", text="总字数")
         self.wc_tree.heading("new_name", text="计算后目标文件名")
         self.wc_tree.heading("status", text="状态")
 
@@ -5802,6 +5889,7 @@ class ScatteredRevisionApp:
         self.wc_tree.column("lang", width=70, anchor=tk.CENTER)
         self.wc_tree.column("up_words", width=105, anchor=tk.CENTER)
         self.wc_tree.column("rv_words", width=105, anchor=tk.CENTER)
+        self.wc_tree.column("total_words", width=115, anchor=tk.CENTER)
         self.wc_tree.column("new_name", width=320, anchor=tk.W)
         self.wc_tree.column("status", width=120, anchor=tk.CENTER)
 
@@ -9272,7 +9360,7 @@ class ScatteredRevisionApp:
 
     def _wc_on_exclude_blue_toggled(self):
         if self.wc_files:
-            state_lbl = "已开启「排除第 2 列蓝色字体（含紧贴引号/标点）」" if self.wc_exclude_blue_var.get() else "已恢复默认（计入全部第 2 列单词）"
+            state_lbl = "已勾选「扣除蓝色的字」" if self.wc_exclude_blue_var.get() else "已取消「扣除蓝色的字」，蓝字照常计入"
             self._append_log(f"🔄 {state_lbl}，正在实时刷新字数与目标文件名预览...", target_tab="wc")
         self._wc_refresh_previews()
 
@@ -9290,7 +9378,15 @@ class ScatteredRevisionApp:
             scattered_keyword=self.wc_keyword_var.get().strip(),
             update_header_lines=self.wc_update_headers_var.get(),
             exclude_blue_font=bool(self.wc_exclude_blue_var.get()),
+            green_as_rv=True,
+            count_mode=self.wc_count_mode_var.get(),
         )
+
+    def _wc_scope_and_unit(self) -> tuple[str, str]:
+        """(counted column, unit) shown in the summary, log and result popup."""
+        if self.wc_count_mode_var.get() == "cn_full":
+            return "第 1 列中文", "characters"
+        return "英文列", "words"
 
     def _wc_refresh_previews(self):
         self._save_settings()
@@ -9300,7 +9396,7 @@ class ScatteredRevisionApp:
             self._clear_log_widget(self.wc_log_text)
             self.wc_log_text.insert(
                 tk.END,
-                "提示：默认统计第 2 列全部黄(UP)/青(RV)英文单词；若勾选上方「排除第 2 列蓝色字体」，将实时显示每份文档排除的蓝字词数。\n",
+                "提示：默认只算有底色的英文；勾选「扣除蓝色的字」后，会显示每份文档扣掉多少蓝字。\n",
                 "dim",
             )
 
@@ -9312,6 +9408,7 @@ class ScatteredRevisionApp:
         has_any_no_hl = False
         upd_hdr = bool(self.wc_update_headers_var.get())
         excl_blue_on = bool(self.wc_exclude_blue_var.get())
+        scope_lbl, unit = self._wc_scope_and_unit()
 
         if getattr(self, "wc_log_text", None) is not None and self.wc_files:
             self._clear_log_widget(self.wc_log_text)
@@ -9340,12 +9437,14 @@ class ScatteredRevisionApp:
                     sum_rv += int(info["rv_words"])
                     up_disp = f"{info['up_words']} words"
                     rv_disp = f"{info['rv_words']} words"
+                    total_disp = f"{info['total_words']} words"
                 else:
                     has_any_no_hl = True
                     fw = int(info.get("full_words", info.get("total_words", 0)) or 0)
                     sum_full += fw
                     up_disp = "-"
-                    rv_disp = f"全文 {fw} words"
+                    rv_disp = "-"
+                    total_disp = f"{fw} {unit}"
 
                 if excl_blue_on and excl_w > 0:
                     if has_hl:
@@ -9356,7 +9455,7 @@ class ScatteredRevisionApp:
                     else:
                         fw = int(info.get("full_words", info.get("total_words", 0)) or 0)
                         self._append_log(
-                            f"ℹ️ 《{p.name}》已排除第 2 列蓝色字体（含紧贴标点）{excl_w} words → 全文计入 {fw} words",
+                            f"ℹ️ 《{p.name}》已排除{scope_lbl}蓝色字体（含紧贴标点）{excl_w} {unit} → 全文计入 {fw} {unit}",
                             target_tab="wc",
                         )
 
@@ -9385,6 +9484,7 @@ class ScatteredRevisionApp:
                         lang_disp,
                         up_disp,
                         rv_disp,
+                        total_disp,
                         info["new_name"],
                         st,
                     ),
@@ -9395,11 +9495,11 @@ class ScatteredRevisionApp:
                     "",
                     tk.END,
                     iid=str(idx),
-                    values=(p.name, "-", "-", "-", f"解析失败：{clean_ex}", "❌ 错误"),
+                    values=(p.name, "-", "-", "-", "-", f"解析失败：{clean_ex}", "❌ 错误"),
                 )
 
         if has_any_no_hl and not has_any_hl:
-            word_part = f"第 2 列全文合计：{sum_full} words"
+            word_part = f"{scope_lbl}全文合计：{sum_full} {unit}"
         elif has_any_no_hl and has_any_hl:
             word_part = f"第 2 列合计：RV {sum_rv} words, UP {sum_up} words ｜ 全文无高亮：{sum_full} words"
         else:
@@ -9407,9 +9507,9 @@ class ScatteredRevisionApp:
 
         blue_part = ""
         if excl_blue_on and self.wc_files:
-            blue_part = f"  |  🔵 已排除蓝字：{sum_excl_blue} words"
+            blue_part = f"  |  🔵 已排除蓝字：{sum_excl_blue} {unit}"
             if sum_excl_blue == 0:
-                self._append_log("ℹ️ 当前列表文档第 2 列未检测到需要排除的蓝色字体单词。", target_tab="wc")
+                self._append_log(f"ℹ️ 当前列表文档{scope_lbl}未检测到需要排除的蓝色字体。", target_tab="wc")
         elif getattr(self, "wc_log_text", None) is not None and self.wc_files:
             self._append_log(f"✅ 已完成 {len(self.wc_files)} 份文档字数预览（当前未勾选排除蓝色字体）。", target_tab="wc")
 
@@ -9442,6 +9542,7 @@ class ScatteredRevisionApp:
         has_any_no_hl = False
         upd_hdr = bool(self.wc_update_headers_var.get())
         excl_blue_on = bool(self.wc_exclude_blue_var.get())
+        scope_lbl, unit = self._wc_scope_and_unit()
 
         tot_exec = len(self.wc_files)
         if hasattr(self, "wc_progress_var"):
@@ -9467,12 +9568,14 @@ class ScatteredRevisionApp:
                     sum_rv += int(info["rv_words"])
                     up_disp = f"{info['up_words']} words"
                     rv_disp = f"{info['rv_words']} words"
+                    total_disp = f"{info['total_words']} words"
                 else:
                     has_any_no_hl = True
                     fw = int(info.get("full_words", info.get("total_words", 0)) or 0)
                     sum_full += fw
                     up_disp = "-"
-                    rv_disp = f"全文 {fw} words"
+                    rv_disp = "-"
+                    total_disp = f"{fw} {unit}"
 
                 final_p, status_txt = _call_compatible(
                     apply_word_count_filename,
@@ -9484,7 +9587,7 @@ class ScatteredRevisionApp:
                 )
                 if excl_blue_on and excl_w > 0:
                     self._append_log(
-                        f"✅ 《{final_p.name}》已更新（排除第 2 列蓝色字体及紧贴标点 {excl_w} words）",
+                        f"✅ 《{final_p.name}》已更新（排除{scope_lbl}蓝色字体及紧贴标点 {excl_w} {unit}）",
                         target_tab="wc",
                     )
                 if copy_dir is None:
@@ -9509,6 +9612,7 @@ class ScatteredRevisionApp:
                         lang_disp,
                         up_disp,
                         rv_disp,
+                        total_disp,
                         final_p.name,
                         status_txt,
                     ),
@@ -9520,7 +9624,7 @@ class ScatteredRevisionApp:
                     "",
                     tk.END,
                     iid=str(idx),
-                    values=(p.name, "-", "-", "-", clean_ex, "❌ 失败"),
+                    values=(p.name, "-", "-", "-", "-", clean_ex, "❌ 失败"),
                 )
 
         if hasattr(self, "wc_pct_var"):
@@ -9529,12 +9633,12 @@ class ScatteredRevisionApp:
         self._tab_needs_autoclear.add("wc")
         self._save_settings()
         if has_any_no_hl and not has_any_hl:
-            word_part = f"全文合计：{sum_full} words"
+            word_part = f"全文合计：{sum_full} {unit}"
         elif has_any_no_hl and has_any_hl:
             word_part = f"合计：RV {sum_rv} words, UP {sum_up} words ｜ 全文：{sum_full} words"
         else:
             word_part = f"合计：RV {sum_rv} words, UP {sum_up} words"
-        blue_part = f"  |  🔵 已排除蓝字：{sum_excl_blue} words" if (excl_blue_on and sum_excl_blue > 0) else ""
+        blue_part = f"  |  🔵 已排除蓝字：{sum_excl_blue} {unit}" if (excl_blue_on and sum_excl_blue > 0) else ""
         self.wc_summary_var.set(f"处理完成：成功 {ok_cnt}/{len(self.wc_files)} 份  |  {word_part}{blue_part}")
         if err_msgs:
             messagebox.showwarning(
@@ -9544,14 +9648,14 @@ class ScatteredRevisionApp:
         else:
             hdr_note = "\n（已同步更新文档开头高亮说明行）" if upd_hdr else ""
             blue_note = (
-                f"\n（已排除第 2 列蓝色字体及紧贴标点共 {sum_excl_blue} words）"
+                f"\n（已排除{scope_lbl}蓝色字体及紧贴标点共 {sum_excl_blue} {unit}）"
                 if (excl_blue_on and sum_excl_blue > 0)
                 else ""
             )
             messagebox.showinfo(
                 "字数统计与重命名完成",
                 f"已全部处理完成（共 {ok_cnt} 份文档）！\n"
-                f"第 2 列英文统计：{word_part}。{blue_note}{hdr_note}",
+                f"{scope_lbl}统计：{word_part}。{blue_note}{hdr_note}",
             )
 
     # ---------------- System Settings & Shared Methods ----------------
@@ -10823,6 +10927,251 @@ class ScatteredRevisionApp:
                 self.sm_output_dir_var.set(str(d))
                 self._append_log(f"📥 已设定【输出保存目录】：{d}", target_tab="quote_check")
 
+    def _sm_update_chain_status(self):
+        inputs = self._sm_sc1_resolve_inputs()
+        if not inputs:
+            self.sm_chain_status_var.set(
+                "提示：排查完成后将自动把去重合并的「讲道稿神话摘取*.docx」接入本步骤作为中英原稿（无需手动再选）"
+            )
+            return
+        if len(inputs) == 1:
+            self.sm_chain_status_var.set(
+                f"已就绪（合并摘取稿）：{Path(inputs[0]).name}  ｜  填好外文三语总库即可点「接续生成三语对比定稿」"
+            )
+        else:
+            self.sm_chain_status_var.set(
+                f"已就绪（{len(inputs)} 份单篇摘取稿）：{Path(inputs[0]).name} 等  ｜  点击「接续生成三语对比定稿」批量出稿"
+            )
+
+    def _sm_sc1_resolve_inputs(self) -> list[str]:
+        mp = (self.sm_last_merged_path or "").strip()
+        if mp and Path(mp).is_file():
+            return [mp]
+        return [p for p in self.sm_last_extracted_paths if p and Path(p).is_file()]
+
+    def _sm_sc1_browse_lib(self):
+        d = filedialog.askdirectory(title="选择外文三语总库目录（接续零散改点用）")
+        if d:
+            dp = str(Path(d).resolve())
+            self.sm_sc1_lib_dir_var.set(dp)
+            self._sc1_remember_path("library_dir", dp)
+            self._warm_library_index_async(dp, target_tab="quote_check")
+            self._append_log(f"📥 已设定【外文三语总库】：{dp}", target_tab="quote_check")
+
+    def _sm_sc1_refresh_lib(self):
+        self._refresh_library_index_manual(self.sm_sc1_lib_dir_var.get().strip(), target_tab="quote_check")
+
+    def _sm_sc1_browse_out(self):
+        d = filedialog.askdirectory(title="选择三语对比定稿输出目录")
+        if d:
+            dp = str(Path(d).resolve())
+            self.sm_sc1_output_dir_var.set(dp)
+            self._append_log(f"📥 已设定【三语对比定稿输出目录】：{dp}", target_tab="quote_check")
+
+    def _sm_sc1_open_out(self):
+        raw = self.sm_sc1_output_dir_var.get().strip()
+        if not raw:
+            base = self.sm_output_dir_var.get().strip()
+            if base:
+                cand = Path(base).resolve() / "三语对比定稿"
+                raw = str(cand if cand.is_dir() else Path(base).resolve())
+        p = Path(raw).resolve() if raw else None
+        if p and p.exists() and p.is_dir():
+            open_path_in_os(p)
+        else:
+            messagebox.showinfo("提示", "请先运行生成或选择真实存在的输出目录。")
+
+    def _sm_sc1_browse_dedup(self):
+        d = filedialog.askdirectory(title="选择未入库改点包文件夹（查重剔除用）")
+        if d:
+            dp = str(Path(d).resolve())
+            self.sm_sc1_enable_dedup_var.set(True)
+            self.sm_sc1_dedup_dir_var.set(dp)
+            self._sc1_remember_path("dedup_dir", dp)
+            self._append_log(f"📥 已设定【关联未入库包查重】：{dp}", target_tab="quote_check")
+
+    def _on_drop_sm_sc1_lib_dir(self, paths: list[Path]):
+        if not paths:
+            return
+        p = paths[0].resolve()
+        target = p if p.is_dir() else p.parent
+        if target.is_dir():
+            self.sm_sc1_lib_dir_var.set(str(target))
+            self._sc1_remember_path("library_dir", str(target))
+            self._warm_library_index_async(str(target), target_tab="quote_check")
+            self._append_log(f"📥 已设定【外文三语总库】：{target}", target_tab="quote_check")
+
+    def _on_drop_sm_sc1_out_dir(self, paths: list[Path]):
+        if not paths:
+            return
+        p = paths[0].resolve()
+        target = p if p.is_dir() else p.parent
+        if target.is_dir():
+            self.sm_sc1_output_dir_var.set(str(target))
+            self._append_log(f"📥 已设定【三语对比定稿输出目录】：{target}", target_tab="quote_check")
+
+    def _on_drop_sm_sc1_dedup_dir(self, paths: list[Path]):
+        if not paths:
+            return
+        p = paths[0].resolve()
+        target = p if p.is_dir() else p.parent
+        if target.is_dir():
+            self.sm_sc1_enable_dedup_var.set(True)
+            self.sm_sc1_dedup_dir_var.set(str(target))
+            self._sc1_remember_path("dedup_dir", str(target))
+            self._append_log(f"📥 已设定【关联未入库包查重】：{target}", target_tab="quote_check")
+
+    def _sm_send_to_sc1(self):
+        inputs = self._sm_sc1_resolve_inputs()
+        if not inputs:
+            messagebox.showinfo("提示", "尚未生成可载入的「讲道稿神话摘取」文档，请先运行排查神话。")
+            return
+        self.input_docx_var.set(inputs[0] if len(inputs) == 1 else " ; ".join(inputs))
+        if self.sm_sc1_lib_dir_var.get().strip():
+            self.library_dir_var.set(self.sm_sc1_lib_dir_var.get().strip())
+        out_raw = self.sm_sc1_output_dir_var.get().strip()
+        if out_raw:
+            self.output_dir_var.set(out_raw)
+        elif self.sm_output_dir_var.get().strip():
+            self.output_dir_var.set(str(Path(self.sm_output_dir_var.get().strip()).resolve() / "三语对比定稿"))
+        if self.sm_sc1_lang_var.get().strip():
+            self.lang_var.set(self.sm_sc1_lang_var.get().strip())
+        self.sc1_keyword_var.set(self.sm_sc1_keyword_var.get().strip())
+        self.sc1_hl_base_var.set(self.sm_sc1_hl_base_var.get() or "mark_colors")
+        self.sc1_col1_underline_var.set(bool(self.sm_sc1_col1_underline_var.get()))
+        self.sc1_balance_cols_var.set(bool(self.sm_sc1_balance_cols_var.get()))
+        self.dual_outputs_var.set(bool(self.sm_sc1_dual_outputs_var.get()))
+        self.sc1_split_up_rv_var.set(bool(self.sm_sc1_split_up_rv_var.get()))
+        self.sc1_export_raw_var.set(bool(self.sm_sc1_export_raw_var.get()))
+        self.sc1_exclude_blue_var.set(bool(self.sm_sc1_exclude_blue_var.get()))
+        self.sc1_enable_dedup_var.set(bool(self.sm_sc1_enable_dedup_var.get()))
+        self.sc1_dedup_dir_var.set(self.sm_sc1_dedup_dir_var.get().strip())
+        self._switch_tab("main")
+        self._append_log(
+            f"📥 已从「讲道稿排查神话」载入 {len(inputs)} 份去重合并摘取稿到零散改点整理。",
+            target_tab="main",
+        )
+
+    def _sm_execute_chain_sc1_sync(
+        self,
+        sc1_inputs: list[str],
+        sc1_lib: str,
+        sc1_out: str,
+        *,
+        prog_start: float = 0.0,
+        prog_span: float = 100.0,
+    ) -> dict:
+        if run_oneclick_pipeline is None:
+            raise RuntimeError("未找到 pipeline.run_oneclick_pipeline，请检查程序文件完整性。")
+        Path(sc1_out).mkdir(parents=True, exist_ok=True)
+        want_ai = bool(self.sm_enable_ai_var.get())
+        keys = self._get_all_keys_list()
+        model = self._get_model_id()
+        api_mode = self._get_api_mode_code()
+        rot_mode = self._get_rotation_mode_code()
+        hl_base = self.sm_sc1_hl_base_var.get() or "mark_colors"
+        highlight_colors = hl_base != "revisions_only"
+        col1_underline = bool(self.sm_sc1_col1_underline_var.get())
+        highlight_mode = "revisions_only" if not highlight_colors else ("all_three" if col1_underline else "col23_only")
+        effective_enable_ai = bool(highlight_colors and want_ai and keys)
+        pool = get_shared_key_pool(keys, rotation_mode=rot_mode) if effective_enable_ai else ""
+        lang = _resolve_combo_code(self.sm_sc1_lang_var.get(), self.languages) or "AUTO"
+        if lang and lang != "AUTO":
+            self.log_queue.put(("record_recent_lang", str(lang)))
+        sc_kw = self.sm_sc1_keyword_var.get().strip()
+        dedup_dir = self.sm_sc1_dedup_dir_var.get().strip() if self.sm_sc1_enable_dedup_var.get() else ""
+        yellow_gap_words = self._get_yellow_gap_words()
+        dt_str = self.sm_date_var.get().strip()
+
+        def _scaled_prog(pct: float, msg: str):
+            p = prog_start + (max(0.0, min(100.0, float(pct))) / 100.0) * prog_span
+            self._progress(p, f"[接续零散改点] {msg}")
+
+        self._log("-" * 64, target_tab="quote_check")
+        self._log(
+            f"⚡ [步骤 3：接续零散改点] 输入：{len(sc1_inputs)} 份（{Path(sc1_inputs[0]).name}）｜ 外文总库：{Path(sc1_lib).name} ｜ 语种：{lang}",
+            target_tab="quote_check",
+        )
+        res = _call_compatible(
+            run_oneclick_pipeline,
+            input_docx=sc1_inputs[0] if len(sc1_inputs) == 1 else sc1_inputs,
+            library_dir=sc1_lib,
+            output_dir=sc1_out,
+            api_key=pool,
+            model=model,
+            api_mode=api_mode,
+            rotation_mode=rot_mode,
+            lang=lang,
+            doc_name="",
+            dual_outputs=bool(self.sm_sc1_dual_outputs_var.get()),
+            enable_ai=effective_enable_ai,
+            naming_mode="scattered",
+            scattered_keyword=sc_kw,
+            balance_columns=bool(self.sm_sc1_balance_cols_var.get()),
+            dedup_pkg_dir=dedup_dir,
+            date_str=dt_str,
+            highlight_colors=highlight_colors,
+            highlight_mode=highlight_mode,
+            yellow_gap_words=yellow_gap_words,
+            export_raw_trilingual=bool(self.sm_sc1_export_raw_var.get()),
+            split_up_rv=bool(self.sm_sc1_split_up_rv_var.get()),
+            exclude_blue_font=bool(self.sm_sc1_exclude_blue_var.get()),
+            log_fn=lambda m: self._log(m, target_tab="quote_check"),
+            progress_fn=_scaled_prog,
+        )
+        det_lang = res.get("lang_code") or lang
+        if det_lang and str(det_lang).upper() not in ("AUTO", "XX"):
+            self.log_queue.put(("record_recent_lang", str(det_lang)))
+        return res
+
+    def _on_run_sm_chain_sc1(self):
+        sc1_inputs = self._sm_sc1_resolve_inputs()
+        if not sc1_inputs:
+            messagebox.showwarning("提示", "尚未找到待接续的「讲道稿神话摘取*.docx」，请先运行排查神话。")
+            return
+        sc1_lib = self.sm_sc1_lib_dir_var.get().strip()
+        if not sc1_lib or not Path(sc1_lib).exists():
+            messagebox.showwarning("提示", "请先在步骤 3 选择真实存在的【外文三语总库】目录。")
+            return
+        if self.sm_sc1_enable_dedup_var.get():
+            dd_dir = self.sm_sc1_dedup_dir_var.get().strip()
+            if not dd_dir or not Path(dd_dir).is_dir():
+                messagebox.showwarning("提示", "已勾选【关联未入库包查重】，请选择真实存在的未入库改点包文件夹。")
+                return
+        sc1_out = self.sm_sc1_output_dir_var.get().strip()
+        if not sc1_out:
+            base_out = self.sm_output_dir_var.get().strip() or str(Path(sc1_inputs[0]).parent)
+            sc1_out = str(Path(base_out).resolve() / "三语对比定稿")
+            self.sm_sc1_output_dir_var.set(sc1_out)
+        self._sc1_remember_path("library_dir", sc1_lib)
+        if self.sm_sc1_enable_dedup_var.get():
+            self._sc1_remember_path("dedup_dir", self.sm_sc1_dedup_dir_var.get().strip())
+
+        self._set_running(True, final_stage="正在接续执行零散改点生成三语对比定稿...", tab_key="quote_check")
+        keys = self._get_all_keys_list()
+
+        def worker():
+            try:
+                res2 = self._sm_execute_chain_sc1_sync(sc1_inputs, sc1_lib, sc1_out, prog_start=0.0, prog_span=100.0)
+                saved2 = list(res2.get("saved_files") or [])
+                up_w = res2.get("up_words")
+                rv_w = res2.get("rv_words")
+                dup_cnt = int(res2.get("duplicate_count") or res2.get("dedup_removed_count") or 0)
+                word_tag = f"（UP {up_w} 词 / RV {rv_w} 词）" if (up_w is not None and rv_w is not None) else ""
+                dup_tag = f" ｜ 自动剔重 {dup_cnt} 段" if dup_cnt else ""
+                summary = f"三语对比定稿生成完成！导出 {len(saved2)} 份文件{word_tag}{dup_tag}"
+                files_str = "\n".join(saved2[:14]) + (f"\n...（其余 {len(saved2) - 14} 份见输出目录）" if len(saved2) > 14 else "")
+                self._log(f"🎉 {summary}", target_tab="quote_check")
+                self.log_queue.put(("done", (True, summary, "quote_check")))
+                self.log_queue.put(("popup_info", ("接续零散改点完成", f"{summary}\n\n输出目录：{sc1_out}\n\n已生成文件：\n{files_str}")))
+            except Exception as ex:
+                err_msg = _format_exception_concise(ex, keys=keys)
+                self._log(f"❌ 接续零散改点出错：{err_msg}", target_tab="quote_check")
+                self.log_queue.put(("done", (False, f"接续零散改点出错：{err_msg}", "quote_check")))
+                self.log_queue.put(("popup_error", ("接续零散改点出错", err_msg)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def _on_run_quote_checker(self):
         if not callable(run_doc_quotes_pipeline):
             messagebox.showerror("组件未就绪", "未找到 quote_checker.run_doc_quotes_pipeline 模块。")
@@ -10834,6 +11183,9 @@ class ScatteredRevisionApp:
         out_dir = self.sm_output_dir_var.get().strip()
         out_mode = self.sm_output_mode_var.get() or "merged"
         dt_str = self.sm_date_var.get().strip()
+        chain_sc1 = bool(self.sm_chain_sc1_var.get())
+        sc1_lib = self.sm_sc1_lib_dir_var.get().strip()
+        sc1_out = self.sm_sc1_output_dir_var.get().strip()
 
         if not titles and not direct_files and not search_dir:
             messagebox.showwarning("提示", "请先粘贴【讲道稿篇目名单】并选择【讲道稿所在文件夹】，或直接拖入/选择讲道稿文档。")
@@ -10844,10 +11196,25 @@ class ScatteredRevisionApp:
         if not lib_dir or not Path(lib_dir).exists():
             messagebox.showwarning("提示", "请选择真实存在的【中英总库目录】（两列中英 Word 总库）。")
             return
+        if chain_sc1:
+            if not sc1_lib or not Path(sc1_lib).exists():
+                messagebox.showwarning("提示", "已开启【自动接续零散改点】，请在步骤 3 选择真实存在的【外文三语总库】目录。")
+                return
+            if self.sm_sc1_enable_dedup_var.get():
+                dd_dir = self.sm_sc1_dedup_dir_var.get().strip()
+                if not dd_dir or not Path(dd_dir).is_dir():
+                    messagebox.showwarning("提示", "已勾选【关联未入库包查重】，请选择真实存在的未入库改点包文件夹。")
+                    return
+            self._sc1_remember_path("library_dir", sc1_lib)
+            if self.sm_sc1_enable_dedup_var.get():
+                self._sc1_remember_path("dedup_dir", self.sm_sc1_dedup_dir_var.get().strip())
         if not out_dir:
             base_ref = Path(search_dir) if search_dir else (Path(direct_files[0]).parent if direct_files else Path(lib_dir).parent)
             out_dir = str(base_ref / "讲道稿排查神话输出")
             self.sm_output_dir_var.set(out_dir)
+        if chain_sc1 and not sc1_out:
+            sc1_out = str(Path(out_dir).resolve() / "三语对比定稿")
+            self.sm_sc1_output_dir_var.set(sc1_out)
 
         mode_label_map = {
             "merged": "汇总为一个总文档",
@@ -10866,13 +11233,20 @@ class ScatteredRevisionApp:
             if effective_enable_ai
             else ("未填 API Key，自动高精度本地对齐" if want_ai else "本地对齐模式")
         )
+        chain_tag = " ｜ 完成后自动接续零散改点" if chain_sc1 else ""
 
         self._set_running(True, final_stage="正在启动讲道稿排查神话...", tab_key="quote_check")
         self._log("=" * 64, target_tab="quote_check")
         self._log(
-            f"⚡ 启动【讲道稿排查神话】 ｜ 篇目名单：{len(titles)} 个 ｜ 直接选入：{len(direct_files)} 份 ｜ 模式：{mode_label_map.get(out_mode, out_mode)} ｜ {ai_tag}",
+            f"⚡ 启动【讲道稿排查神话】 ｜ 篇目名单：{len(titles)} 个 ｜ 直接选入：{len(direct_files)} 份 ｜ 模式：{mode_label_map.get(out_mode, out_mode)} ｜ {ai_tag}{chain_tag}",
             target_tab="quote_check",
         )
+
+        def _sm_prog(pct: float, msg: str):
+            if chain_sc1:
+                self._progress(max(0.0, min(100.0, float(pct))) * 0.5, f"[排查神话] {msg}")
+            else:
+                self._progress(pct, msg)
 
         def worker():
             try:
@@ -10891,25 +11265,27 @@ class ScatteredRevisionApp:
                     rotation_mode=rot_mode,
                     enable_ai=effective_enable_ai,
                     log_fn=lambda m: self._log(m, target_tab="quote_check"),
-                    progress_fn=self._progress,
+                    progress_fn=_sm_prog,
                 )
                 saved = list(res.get("saved_files") or [])
+                merged_p = str(res.get("merged_extracted_path") or "")
+                ext_list = [str(x) for x in (res.get("extracted_doc_paths") or []) if x]
+                if not merged_p and not ext_list:
+                    rep_p = str(res.get("report_path") or "")
+                    blue_set = {str(x) for x in (res.get("blue_text_files") or [])}
+                    ext_list = [p for p in saved if p != rep_p and p not in blue_set and str(p).lower().endswith(".docx")]
+                self.sm_last_merged_path = merged_p
+                self.sm_last_extracted_paths = ext_list
+                self.root.after(0, self._sm_update_chain_status)
+
                 s_cnt = int(res.get("doc_count") or 0)
-                q_cnt = int(res.get("total_quotes_found") or 0)
                 u_cnt = int(res.get("unique_paras_extracted") or 0)
                 d_cnt = int(res.get("duplicate_paras_count") or 0)
-                intra_cnt = int(res.get("intra_merged_count") or 0)
                 unm_q = int(res.get("unmatched_quotes_count") or 0)
                 cls_q = int(res.get("classic_quotes_count") or 0)
                 ai_adj = int(res.get("ai_adjusted_count") or 0)
                 unm_t = list(res.get("unmatched_titles") or [])
 
-                files_str = "\n".join(saved[:14]) + (f"\n...（其余 {len(saved) - 14} 份见输出目录）" if len(saved) > 14 else "")
-                summary = (
-                    f"排查完成！共排查 {s_cnt} 篇讲道稿，导出中文蓝字稿并去重摘取神话唯一段落 {u_cnt} 段"
-                    f"（不同篇目跨篇重复 {d_cnt} 段"
-                    + (f"，AI 校准边界 {ai_adj} 段）" if effective_enable_ai else "）")
-                )
                 extra = []
                 if cls_q:
                     extra.append(f"📖 已自动过滤圣经经文引文：{cls_q} 处（详见报告）")
@@ -10917,9 +11293,52 @@ class ScatteredRevisionApp:
                     extra.append(f"⚠️ 未找到篇目的讲道稿：{len(unm_t)} 篇（已列入报告）")
                 if unm_q:
                     extra.append(f"⚠️ 未在总库匹配到的片段：{unm_q} 处（已列入报告供核对）")
-                extra_txt = ("\n\n" + "\n".join(extra)) if extra else ""
 
+                summary = (
+                    f"排查完成！共排查 {s_cnt} 篇讲道稿，导出中文蓝字稿并去重摘取神话唯一段落 {u_cnt} 段"
+                    f"（不同篇目跨篇重复 {d_cnt} 段"
+                    + (f"，AI 校准边界 {ai_adj} 段）" if effective_enable_ai else "）")
+                )
                 self._log(f"🎉 {summary}", target_tab="quote_check")
+
+                if chain_sc1:
+                    sc1_inputs = [merged_p] if (merged_p and Path(merged_p).is_file()) else [p for p in ext_list if Path(p).is_file()]
+                    if not sc1_inputs or u_cnt == 0:
+                        warn_txt = "排查神话未摘取到可供对比的有效神话段落，已跳过接续零散改点。"
+                        self._log(f"ℹ️ {warn_txt}", target_tab="quote_check")
+                        extra.append(f"ℹ️ {warn_txt}")
+                        files_str = "\n".join(saved[:14]) + (f"\n...（其余 {len(saved) - 14} 份见输出目录）" if len(saved) > 14 else "")
+                        extra_txt = ("\n\n" + "\n".join(extra)) if extra else ""
+                        self.log_queue.put(("done", (True, summary, "quote_check")))
+                        self.log_queue.put(("popup_info", ("讲道稿排查神话完成", f"{summary}\n\n已生成文件：\n{files_str}{extra_txt}")))
+                        return
+                    res2 = self._sm_execute_chain_sc1_sync(sc1_inputs, sc1_lib, sc1_out, prog_start=50.0, prog_span=50.0)
+                    saved2 = list(res2.get("saved_files") or [])
+                    up_w = res2.get("up_words")
+                    rv_w = res2.get("rv_words")
+                    dup_cnt2 = int(res2.get("duplicate_count") or res2.get("dedup_removed_count") or 0)
+                    word_tag = f"（UP {up_w} 词 / RV {rv_w} 词）" if (up_w is not None and rv_w is not None) else ""
+                    dup_tag = f"，自动剔重 {dup_cnt2} 段" if dup_cnt2 else ""
+                    summary_all = f"{summary}\n已自动接续零散改点生成三语对比定稿：{len(saved2)} 份{word_tag}{dup_tag}"
+                    files_str2 = "\n".join(saved2[:12]) + (f"\n...（其余 {len(saved2) - 12} 份见三语对比定稿目录）" if len(saved2) > 12 else "")
+                    extra_txt = ("\n\n" + "\n".join(extra)) if extra else ""
+                    self._log(f"🎉 一键全流程完成！三语对比定稿已输出至：{sc1_out}", target_tab="quote_check")
+                    self.log_queue.put(("done", (True, f"全流程完成！摘取 {u_cnt} 段并生成 {len(saved2)} 份对比定稿", "quote_check")))
+                    self.log_queue.put(
+                        (
+                            "popup_info",
+                            (
+                                "排查神话 + 三语对比定稿完成",
+                                f"{summary_all}\n\n对比定稿目录：{sc1_out}\n已生成对比定稿：\n{files_str2}{extra_txt}",
+                            ),
+                        )
+                    )
+                    return
+
+                files_str = "\n".join(saved[:14]) + (f"\n...（其余 {len(saved) - 14} 份见输出目录）" if len(saved) > 14 else "")
+                extra_txt = ("\n\n" + "\n".join(extra)) if extra else ""
+                if self._sm_sc1_resolve_inputs():
+                    extra_txt += "\n\n💡 下一步：合并摘取稿已自动就绪，可在页面步骤 3 直接点「接续生成三语对比定稿」！"
                 self.log_queue.put(("done", (True, summary, "quote_check")))
                 self.log_queue.put(
                     (
@@ -10932,9 +11351,9 @@ class ScatteredRevisionApp:
                 )
             except Exception as ex:
                 err_msg = _format_exception_concise(ex, keys=keys)
-                self._log(f"❌ 排查出错：{err_msg}", target_tab="quote_check")
-                self.log_queue.put(("done", (False, f"排查出错：{err_msg}", "quote_check")))
-                self.log_queue.put(("popup_error", ("排查出错", err_msg)))
+                self._log(f"❌ 执行出错：{err_msg}", target_tab="quote_check")
+                self.log_queue.put(("done", (False, f"执行出错：{err_msg}", "quote_check")))
+                self.log_queue.put(("popup_error", ("执行出错", err_msg)))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -11511,8 +11930,8 @@ def _run_frozen_self_test() -> int:
     from ai_client import format_friendly_api_error as _ai_friendly_err
     from ai_client import local_align_col3_spans
 
-    if RAW_APP_VERSION != "2.3.6":
-        raise RuntimeError(f"RAW_APP_VERSION expected '2.3.6', got {RAW_APP_VERSION!r}")
+    if RAW_APP_VERSION != "2.3.7":
+        raise RuntimeError(f"RAW_APP_VERSION expected '2.3.7', got {RAW_APP_VERSION!r}")
 
     is_frozen = bool(getattr(sys, "frozen", False))
     if is_frozen and hasattr(sys, "_MEIPASS"):
@@ -11707,7 +12126,7 @@ def _run_frozen_self_test() -> int:
             raise RuntimeError("pipeline.resolve_sc1_input_docx_list missing in self-test")
 
         upd_ver = str(getattr(_upd_test, "APP_VERSION", "")).lstrip("vV")
-        expected_vers = ("2.3.6",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0", "2.0.1", "2.0.2", "2.0.3", "2.0.4", "2.0.5", "2.0.6", "2.0.7", "2.0.8", "2.0.9", "2.1.0", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.1.9", "2.2.0", "2.2.1", "2.2.2", "2.2.3", "2.2.4", "2.3.0", "2.3.1", "2.3.2", "2.3.3", "2.3.4", "2.3.5", "2.3.6")
+        expected_vers = ("2.3.7",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0", "2.0.1", "2.0.2", "2.0.3", "2.0.4", "2.0.5", "2.0.6", "2.0.7", "2.0.8", "2.0.9", "2.1.0", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.1.9", "2.2.0", "2.2.1", "2.2.2", "2.2.3", "2.2.4", "2.3.0", "2.3.1", "2.3.2", "2.3.3", "2.3.4", "2.3.5", "2.3.6", "2.3.7")
         if upd_ver not in expected_vers:
             raise RuntimeError(f"updater.APP_VERSION mismatch: {getattr(_upd_test, 'APP_VERSION', None)!r}")
         if is_frozen or (base_d / "typeset_registrar.py").is_file():

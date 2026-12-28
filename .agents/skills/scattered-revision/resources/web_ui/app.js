@@ -73,7 +73,7 @@
 
   // ---------------- Live Client State ----------------
   let S = {
-    version: "2.3.6",
+    version: "2.3.7",
     active_tab: "main",
     any_running: false,
     running_flags: {},
@@ -349,14 +349,14 @@
     return `
       <div class="card">
         <div class="card-hdr">
-          <div class="card-title">1. 文件与总库路径 <span class="card-sub">支持一键混拖对比修订稿、外文三语总库文件夹与输出目录</span></div>
+          <div class="card-title">1. 文件与总库路径 <span class="card-sub">支持一键混拖中英原稿、外文三语总库文件夹与输出目录</span></div>
           <span title="开启后：「外文三语总库」「核对最新中英底稿」「关联未入库包查重」三栏用过的路径会自动加入各栏右侧「常用 ▾」下拉菜单（每栏最多 12 条，切换别的语种也不会忘记旧路径），并在批处理结束、切换重跑和下次启动时自动保留当前路径。关闭后启动保持空白、不再新增记录。">
             ${buildCheck("app", "sc1_remember_paths_var", "记住常用路径（总库 / 底稿 / 查重包）")}
           </span>
         </div>
-        ${buildDropZone("sc1_smart", "将「对比修订稿 (.docx / 文件夹) + 外文三语总库目录 + 输出目录」拖入此处自动归位", "sc1_browse_input_file")}
+        ${buildDropZone("sc1_smart", "将「中英原稿 (.docx / 文件夹) + 外文三语总库目录 + 输出目录」拖入此处自动归位", "sc1_browse_input_file")}
         <div class="form-stack">
-          ${buildPathRow({ label: "对比修订稿", required: true, varName: "input_docx_var", zone: "sc1_input", placeholder: "选择或拖入单篇对比修订 .docx 或批量文件夹...", buttons: [{ label: "选文件", cmd: "sc1_browse_input_file" }, { label: "选目录", cmd: "sc1_browse_input_dir" }] })}
+          ${buildPathRow({ label: "中英原稿", required: true, varName: "input_docx_var", zone: "sc1_input", placeholder: "选择或拖入单篇中英原稿 .docx 或批量文件夹...", buttons: [{ label: "选文件", cmd: "sc1_browse_input_file" }, { label: "选目录", cmd: "sc1_browse_input_dir" }] })}
           ${buildPathRow({ label: "外文三语总库", required: true, varName: "library_dir_var", zone: "sc1_lib", historyField: "library_dir", placeholder: "选择或拖入目标语种三语总库目录...", buttons: [{ label: "选择目录", cmd: "sc1_browse_lib" }, { label: "刷新索引", cmd: "sc1_refresh_lib" }] })}
           ${buildPathRow({ label: "定稿输出目录", required: true, varName: "output_dir_var", zone: "sc1_out", placeholder: "选择输出定稿保存目录...", buttons: [{ label: "选择目录", cmd: "sc1_browse_out" }] })}
           ${buildPathRow({ label: "核对最新中英底稿", checkVar: "sc1_sync_master_var", varName: "sc1_master_path_var", zone: "sc1_master", historyField: "master_path", enableIf: "app:sc1_sync_master_var", placeholder: "勾选后选入最新中英底稿文件或目录...", buttons: [{ label: "选文件", cmd: "sc1_browse_master_file" }, { label: "选目录", cmd: "sc1_browse_master_dir" }] })}
@@ -661,13 +661,26 @@
             <button type="button" class="btn btn-sm btn-ghost" onclick="sendAction('wc_clear_all')">清空列表</button>
           </div>
         </div>
-        ${buildDropZone("wc_smart", "拖入三语改点稿 (.docx 或文件夹) 立即统计第 2 列 UP(黄) / RV(青) 英文单词数并预览新文件名", "wc_add_files")}
-        ${buildTable("wc", ["原文件名", "语言代号", "UP 单词数 (黄色)", "RV 单词数 (青色)", "计算后目标文件名", "状态"], "wc_smart", "尚未载入文档，支持直接拖入多个 .docx 或文件夹", "wc_files")}
+        ${buildDropZone("wc_smart", "拖入三语或中英两列稿 (.docx 或文件夹)，按下方「统计内容」立即统计字数并预览新文件名", "wc_add_files")}
+        ${buildTable("wc", ["原文件名", "语言代号", "UP 单词数", "RV 单词数", "总字数", "计算后目标文件名", "状态"], "wc_smart", "尚未载入文档，支持直接拖入多个 .docx 或文件夹", "wc_files")}
         <div class="summary-bar" data-bind-text="app:wc_summary_var"></div>
       </div>
 
       <div class="card">
-        <div class="card-hdr"><div class="card-title">2. 命名规范与保存方式</div></div>
+        <div class="card-hdr"><div class="card-title">2. 统计方式、命名规范与保存方式</div></div>
+        <div class="opts-row">
+          <span class="form-label">统计内容：</span>
+          ${buildRadio("app", "wc_count_mode_var", "highlight", "只算有底色的英文（整列都没底色就全算）")}
+          ${buildRadio("app", "wc_count_mode_var", "en_full", "全部英文（算单词数）")}
+          ${buildRadio("app", "wc_count_mode_var", "cn_full", "全部中文（算字符数）")}
+        </div>
+        <div class="opts-row" style="margin-top:6px;">
+          <span class="form-label">蓝色的字：</span>
+          ${buildCheck("app", "wc_exclude_blue_var", "扣除蓝色的字（连同紧贴的引号、标点）")}
+        </div>
+        <div style="margin:6px 0 8px;padding-bottom:8px;border-bottom:1px solid var(--border);font-size:12px;opacity:.75;">
+          底色规则：黄底算 UP；青底、蓝底、绿底算 RV。这里说的是文字背后的底色，不是字本身的颜色。
+        </div>
         <div style="display:grid;grid-template-columns:1.3fr 0.9fr 1fr;gap:10px;">
           <div style="display:flex;align-items:center;gap:6px;">
             <span class="form-label" style="white-space:nowrap;">目标语种：</span>
@@ -693,7 +706,6 @@
           ${buildCheck("app", "wc_keep_existing_date_var", "保留原文件名中的 8 位日期")}
           ${buildCheck("app", "wc_strip_draft_var", "自动去除“初筛_”前缀")}
           ${buildCheck("app", "wc_update_headers_var", "同步更新文档开头高亮说明行")}
-          ${buildCheck("app", "wc_exclude_blue_var", "排除第 2 列蓝色字体（含紧贴引号/标点）")}
         </div>
         <div class="opts-row" style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border);">
           <span class="form-label">保存方式：</span>
@@ -852,7 +864,9 @@
       </div>
 
       <div class="card">
-        <div class="card-hdr"><div class="card-title">2. 讲道稿搜索目录、中英神话总库与输出方式</div></div>
+        <div class="card-hdr">
+          <div class="card-title">2. 讲道稿搜索目录、中英神话总库与合并去重方式</div>
+        </div>
         <div class="form-stack">
           ${buildPathRow({ label: "讲道稿所在目录", optional: true, varName: "sm_search_dir_var", zone: "sm_search", placeholder: "按篇名自动搜索时填写的讲道稿文件夹...", buttons: [{ label: "选择目录", cmd: "sm_browse_search" }] })}
           ${buildPathRow({ label: "中英神话总库目录", required: true, varName: "sm_lib_dir_var", zone: "sm_lib", buttons: [{ label: "选择目录", cmd: "sm_browse_lib" }, { label: "刷新索引", cmd: "sm_refresh_lib" }] })}
@@ -860,7 +874,7 @@
         </div>
         <div class="opts-row" style="margin-top:8px;">
           <span class="form-label">输出方式：</span>
-          ${buildRadio("app", "sm_output_mode_var", "merged", "汇总为一个总文档（推荐）")}
+          ${buildRadio("app", "sm_output_mode_var", "merged", "汇总为一个总文档（推荐，直接衔接下一步合并出对比稿）")}
           ${buildRadio("app", "sm_output_mode_var", "per_doc", "按讲道稿分别单独输出")}
           ${buildRadio("app", "sm_output_mode_var", "both", "同时输出汇总与单篇文档")}
           <span style="margin-left:auto;display:inline-flex;align-items:center;gap:6px;">
@@ -869,7 +883,49 @@
           </span>
         </div>
         <div class="opts-row">
-          ${buildCheck("app", "sm_enable_ai_var", "使用 AI 精准核对中英段落与标色边界（推荐）")}
+          ${buildCheck("app", "sm_enable_ai_var", "使用 AI 精准核对中英段落与标色边界（推荐，两步共用密钥池）")}
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-hdr">
+          <div class="card-title">3. 接续零散改点：生成三语对比定稿 <span class="card-sub">自动使用上方去重合并后的「讲道稿神话摘取*.docx」，直接输出可交付的对比文档</span></div>
+          <div style="display:flex;gap:6px;">
+            <button type="button" class="btn btn-sm" onclick="sendAction('sm_send_to_sc1')">载入到零散改点页</button>
+            <button type="button" class="btn btn-sm btn-primary" onclick="sendAction('sm_run_chain_sc1')">接续生成三语对比定稿</button>
+          </div>
+        </div>
+        <div class="opts-row" style="margin-bottom:8px;">
+          ${buildCheck("app", "sm_chain_sc1_var", "排查神话完成后自动接续零散改点（勾选后点一次主按钮直接产出三语对比定稿）")}
+        </div>
+        <div class="summary-bar" style="margin-bottom:8px;" data-bind-text="app:sm_chain_status_var"></div>
+        <div class="form-stack">
+          ${buildPathRow({ label: "外文三语总库", required: true, varName: "sm_sc1_lib_dir_var", zone: "sm_sc1_lib", historyField: "library_dir", placeholder: "选择或拖入目标语种三语总库目录（供接续生成三语对比定稿）...", buttons: [{ label: "选择目录", cmd: "sm_sc1_browse_lib" }, { label: "刷新索引", cmd: "sm_sc1_refresh_lib" }] })}
+          ${buildPathRow({ label: "对比定稿输出目录", optional: true, varName: "sm_sc1_output_dir_var", zone: "sm_sc1_out", placeholder: "留空默认输出至「排查结果输出目录/三语对比定稿」...", buttons: [{ label: "选择目录", cmd: "sm_sc1_browse_out" }, { label: "打开目录", cmd: "sm_sc1_open_out" }] })}
+          ${buildPathRow({ label: "关联未入库包查重", checkVar: "sm_sc1_enable_dedup_var", varName: "sm_sc1_dedup_dir_var", zone: "sm_sc1_dedup", historyField: "dedup_dir", enableIf: "app:sm_sc1_enable_dedup_var", placeholder: "勾选后选入未入库改点包文件夹自动剔重...", buttons: [{ label: "选择目录", cmd: "sm_sc1_browse_dedup" }] })}
+        </div>
+        <div style="display:grid;grid-template-columns:1.2fr 1fr;gap:10px;align-items:center;margin-top:8px;">
+          <div style="display:flex;align-items:center;gap:6px;">
+            <span class="form-label" style="white-space:nowrap;">目标语种：</span>
+            ${buildSelect("app", "sm_sc1_lang_var", "lang_combos", "flex:1;")}
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <span class="form-label" style="white-space:nowrap;">in 关键词：</span>
+            <input type="text" class="inp" data-var-scope="app" data-var-name="sm_sc1_keyword_var" placeholder="选填，如 fellowship" />
+          </div>
+        </div>
+        <div class="opts-row" style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border);">
+          <span class="form-label">标色模式：</span>
+          ${buildRadio("app", "sm_sc1_hl_base_var", "mark_colors", "英外标色（英黄/青 ｜ 外浅蓝底纹/浅灰）")}
+          ${buildRadio("app", "sm_sc1_hl_base_var", "revisions_only", "仅输出对比修订")}
+        </div>
+        <div class="opts-grid" style="margin-top:6px;">
+          ${buildCheck("app", "sm_sc1_col1_underline_var", "中文列对应改点标记下划线")}
+          ${buildCheck("app", "sm_sc1_balance_cols_var", "三语列宽自动拉齐")}
+          ${buildCheck("app", "sm_sc1_dual_outputs_var", "同时输出完整留底版与无改点版")}
+          ${buildCheck("app", "sm_sc1_split_up_rv_var", "分开输出改点 (UP) 与重译 (RV) 文档")}
+          ${buildCheck("app", "sm_sc1_export_raw_var", "导出对比前的「提取三语原稿」供核对")}
+          ${buildCheck("app", "sm_sc1_exclude_blue_var", "算字数时排除英文列蓝色字体")}
         </div>
       </div>
 
@@ -1844,8 +1900,9 @@
         inp.disabled = false;
         inp.value = p;
       }
+      const varName = histMenu.varName;
       closeHistoryMenu();
-      window.sendAction("sc1_history_pick", { field: field, path: p });
+      window.sendAction("sc1_history_pick", { field: field, path: p, var: varName });
       patchPageValues();
     }
   }
@@ -2658,6 +2715,44 @@
   }
 
   window.__receiveHostMessage = handleBridgePayload;
+
+  // Native macOS WKWebView drag-and-drop bridge (reuses exact highlight/tooltip/flash behavior)
+  window.__macNativeDrag = {
+    hover(x, y) {
+      if (rowDrag) return;
+      if (!dndActive) {
+        dndActive = true;
+        document.body.classList.add("dnd-active");
+      }
+      const target = document.elementFromPoint(x, y);
+      const zEl = resolveDropZoneEl(target);
+      setDropHighlight(zEl);
+      positionDndTip({ clientX: x, clientY: y }, dropLabelFor(zEl), Boolean(zEl));
+    },
+    leave() {
+      if (!rowDrag) endFileDragUi();
+    },
+    drop(x, y, fileNames) {
+      if (rowDrag) return { zone: "fallback", label: "" };
+      const target = document.elementFromPoint(x, y);
+      const zEl = resolveDropZoneEl(target);
+      const zone = zEl ? zEl.getAttribute("data-drop-zone") : "fallback";
+      const label = dropLabelFor(zEl);
+      endFileDragUi();
+      const ae = document.activeElement;
+      if (ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA") && ae.closest("#pageViewport")) {
+        flushPendingInputs();
+        try { ae.blur(); } catch (_e) { /* ignore */ }
+      }
+      flashDropTarget(zEl);
+      const names = Array.isArray(fileNames) ? fileNames : [];
+      if (names.length) {
+        const preview = names.slice(0, 3).join("、") + (names.length > 3 ? ` 等 ${names.length} 项` : "");
+        showToast("info", `正在加载到：${label}`, preview, { id: "dropToast", timeout: 6000 });
+      }
+      return { zone, label };
+    },
+  };
 
   if (window.chrome && window.chrome.webview) {
     window.chrome.webview.addEventListener("message", (ev) => {

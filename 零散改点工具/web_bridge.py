@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import sys
 import threading
 import time
 import tkinter as tk
@@ -23,6 +24,10 @@ from lang_registry import save_languages
 from security_utils import open_path_in_os, redact_secrets
 import updater
 from web_host import DesktopWebViewHost
+if sys.platform == "darwin":
+    from mac_web_host import MacWebViewHost
+else:
+    MacWebViewHost = None  # type: ignore[assignment,misc]
 from web_ui_bundle import get_inlined_web_ui_html
 from win_dnd import summarize_dropped_paths
 
@@ -33,7 +38,7 @@ class WorkbenchWebBridge:
     def __init__(self, app: Any):
         self.app = app
         self.root: tk.Tk = app.root
-        self.host: Optional[DesktopWebViewHost] = None
+        self.host: Any = None
 
         self._last_snapshot_json: str = ""
         self._last_logs: Dict[str, str] = {}
@@ -49,7 +54,8 @@ class WorkbenchWebBridge:
         html_str = get_inlined_web_ui_html()
         if not html_str:
             return False
-        self.host = DesktopWebViewHost(
+        host_cls = MacWebViewHost if (sys.platform == "darwin" and MacWebViewHost is not None) else DesktopWebViewHost
+        self.host = host_cls(
             root=self.root,
             html_content=html_str,
             on_message=self._on_web_message,
@@ -327,6 +333,7 @@ class WorkbenchWebBridge:
                 "fel_split": self._read_tree_rows(getattr(a, "fel_split_tree", None)),
                 "hi_preview": self._read_tree_rows(getattr(hi, "preview_tree", None)),
                 "sm_direct_count": len(getattr(a, "sm_direct_files", [])),
+                "sm_chain_ready_count": len(a._sm_sc1_resolve_inputs()) if hasattr(a, "_sm_sc1_resolve_inputs") else 0,
             },
             # Backend-authoritative row selection (keeps Web highlight in sync after 上移/下移/拖动排序)
             "selections": {
@@ -600,7 +607,14 @@ class WorkbenchWebBridge:
                 )
             return
         if mtype == "action":
-            self._handle_action(str(msg.get("cmd") or ""), msg)
+            cmd = str(msg.get("cmd") or "")
+            try:
+                self._handle_action(cmd, msg)
+            except Exception as ex:
+                # The WebView hosts swallow callback errors; surface them so a click never fails silently.
+                err_txt = redact_secrets(f"{type(ex).__name__}: {ex}")
+                self._append_active_tab_log(f"❌ 操作执行失败（{cmd}）：{err_txt}")
+                messagebox.showerror("操作执行失败", err_txt)
             self.push_full_state()
             return
 
@@ -764,6 +778,9 @@ class WorkbenchWebBridge:
             "sm_search": a._on_drop_sm_search_dir,
             "sm_lib": a._on_drop_sm_lib_dir,
             "sm_out": a._on_drop_sm_output_dir,
+            "sm_sc1_lib": a._on_drop_sm_sc1_lib_dir,
+            "sm_sc1_out": a._on_drop_sm_sc1_out_dir,
+            "sm_sc1_dedup": a._on_drop_sm_sc1_dedup_dir,
             "ts_smart": a._handle_typeset_drop,
             "ts_before": a._on_drop_ts_before_dir,
             "ts_after": a._on_drop_ts_after_dir,
@@ -992,6 +1009,13 @@ class WorkbenchWebBridge:
             "sm_browse_out": a._sm_browse_output_dir,
             "sm_open_out": a._sm_open_output_dir,
             "sm_run": a._on_run_quote_checker,
+            "sm_sc1_browse_lib": a._sm_sc1_browse_lib,
+            "sm_sc1_refresh_lib": a._sm_sc1_refresh_lib,
+            "sm_sc1_browse_out": a._sm_sc1_browse_out,
+            "sm_sc1_open_out": a._sm_sc1_open_out,
+            "sm_sc1_browse_dedup": a._sm_sc1_browse_dedup,
+            "sm_run_chain_sc1": a._on_run_sm_chain_sc1,
+            "sm_send_to_sc1": a._sm_send_to_sc1,
             # Tab 8: Typeset Registrar
             "ts_browse_smart": a._ts_browse_smart_or_before,
             "ts_browse_before": a._ts_browse_before_dir,
@@ -1146,7 +1170,11 @@ class WorkbenchWebBridge:
             field = str(msg.get("field") or "")
             path_val = str(msg.get("path") or "")
             if cmd == "sc1_history_pick" and callable(getattr(a, "_sc1_history_pick", None)):
-                a._sc1_history_pick(field, path_val)
+                var_name = str(msg.get("var") or "")
+                if var_name in getattr(a, "_SM_SC1_HISTORY_TARGETS", {}):
+                    a._sm_sc1_history_pick(var_name, path_val)
+                else:
+                    a._sc1_history_pick(field, path_val)
             elif cmd == "sc1_history_remove" and callable(getattr(a, "_sc1_history_remove", None)):
                 a._sc1_history_remove(field, path_val)
             elif cmd == "sc1_history_clear" and callable(getattr(a, "_sc1_history_clear", None)):
