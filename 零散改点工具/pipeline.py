@@ -1038,6 +1038,13 @@ def run_step1_pipeline(
         if log_fn:
             log_fn("▶ [第一步 2/3] 已关闭高亮颜色标记，跳过黄/青颜色分级与 AI 调用（仅输出对比修订痕迹）...")
         decisions = {}
+    elif not force_full_diff and not manifest.get("bilingual_2col"):
+        # 零散改点：逐句按固定规则定色（见 docx_xml_utils.half_rule_sentence_action），不调用 AI
+        decisions = {}
+        if progress_fn:
+            progress_fn(80.0, f"第一步 (2/3)：按“至少一半没改标黄”规则判定 {edited_cnt} 处改动句...")
+        if log_fn:
+            log_fn(f"▶ [第一步 2/3] 逐句判定 {edited_cnt} 处改动句：一句里至少一半的词没改标黄(UP)，超过一半改了标青(RV)...")
     else:
         if enable_ai and not has_keys and log_fn:
             log_fn("  ℹ️ 未填写 API Key，本次自动使用内置规则评估黄(UP)/青(RV)分级...")

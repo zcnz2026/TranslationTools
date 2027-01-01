@@ -262,7 +262,7 @@ try:
 except ImportError:
     WorkbenchWebBridge = None  # type: ignore[assignment]
 
-RAW_APP_VERSION = "2.4.0"
+RAW_APP_VERSION = "2.4.1"
 APP_VERSION = f"v{RAW_APP_VERSION}"
 check_for_updates = getattr(_updater_mod, "check_for_updates", None)
 download_and_apply_update = getattr(_updater_mod, "download_and_apply_update", None)
@@ -11934,8 +11934,8 @@ def _run_frozen_self_test() -> int:
     from ai_client import format_friendly_api_error as _ai_friendly_err
     from ai_client import local_align_col3_spans
 
-    if RAW_APP_VERSION != "2.4.0":
-        raise RuntimeError(f"RAW_APP_VERSION expected '2.4.0', got {RAW_APP_VERSION!r}")
+    if RAW_APP_VERSION != "2.4.1":
+        raise RuntimeError(f"RAW_APP_VERSION expected '2.4.1', got {RAW_APP_VERSION!r}")
 
     is_frozen = bool(getattr(sys, "frozen", False))
     if is_frozen and hasattr(sys, "_MEIPASS"):
@@ -12130,7 +12130,7 @@ def _run_frozen_self_test() -> int:
             raise RuntimeError("pipeline.resolve_sc1_input_docx_list missing in self-test")
 
         upd_ver = str(getattr(_upd_test, "APP_VERSION", "")).lstrip("vV")
-        expected_vers = ("2.4.0",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0", "2.0.1", "2.0.2", "2.0.3", "2.0.4", "2.0.5", "2.0.6", "2.0.7", "2.0.8", "2.0.9", "2.1.0", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.1.9", "2.2.0", "2.2.1", "2.2.2", "2.2.3", "2.2.4", "2.3.0", "2.3.1", "2.3.2", "2.3.3", "2.3.4", "2.3.5", "2.3.6", "2.3.7", "2.4.0")
+        expected_vers = ("2.4.1",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0", "2.0.1", "2.0.2", "2.0.3", "2.0.4", "2.0.5", "2.0.6", "2.0.7", "2.0.8", "2.0.9", "2.1.0", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.1.9", "2.2.0", "2.2.1", "2.2.2", "2.2.3", "2.2.4", "2.3.0", "2.3.1", "2.3.2", "2.3.3", "2.3.4", "2.3.5", "2.3.6", "2.3.7", "2.4.0", "2.4.1")
         if upd_ver not in expected_vers:
             raise RuntimeError(f"updater.APP_VERSION mismatch: {getattr(_upd_test, 'APP_VERSION', None)!r}")
         if is_frozen or (base_d / "typeset_registrar.py").is_file():
@@ -12314,6 +12314,21 @@ def _run_frozen_self_test() -> int:
             raise RuntimeError("hymn_rev_tab_ui.HymnRevisionTabPanel missing in self-test")
         if not callable(getattr(_hbi_test, "run_hymn_base_ingestion_pipeline", None)):
             raise RuntimeError("hymn_base_ingester.run_hymn_base_ingestion_pipeline missing in self-test")
+        _hbi_test.self_test()
+        for _hr_eq, _hr_ins, _hr_exp in ((25, 14, "yellow"), (2, 2, "yellow"), (7, 9, "cyan"), (0, 0, "yellow")):
+            if docx_xml_utils.half_rule_sentence_action({"has_edit": True, "eq_words": _hr_eq, "ins_words": _hr_ins}) != _hr_exp:
+                raise RuntimeError("half_rule_sentence_action self-test failed")
+        _py_ops = docx_xml_utils.diff_tokens(
+            "Who is it? (They have perceptiveness.) Perceptiveness is crucial, no matter what method or tone of voice I use here, I do so.",
+            "Who is it? (They have perceptiveness.) Having perceptiveness is crucial, no matter what method or what tone of voice I use here, I do so.",
+        )
+        _py_hl = "".join(t for k, t, h in docx_xml_utils.compute_precision_yellow(_py_ops, max_gap_words=0) if h and k != "del")
+        if "They have" in _py_hl or "or what tone of voice I use here," not in _py_hl:
+            raise RuntimeError(f"compute_precision_yellow clause self-test failed: {_py_hl!r}")
+        if not step1_extract_and_diff._footnote_pair_score("a. The name Zheng is old.", "a. The name Zheng is ancient.") or (
+            step1_extract_and_diff._footnote_pair_score("Footnotes:", "a. The name Zheng is old.")
+        ):
+            raise RuntimeError("footnote pairing self-test failed")
         if getattr(_hbi_ui_test, "HymnBaseIngestTabPanel", None) is None:
             raise RuntimeError("hymn_ingest_tab_ui.HymnBaseIngestTabPanel missing in self-test")
         # Regression self-test for hymn base header detection (language codes, Row 2 headers, unhidden Col A..G prose dumps)

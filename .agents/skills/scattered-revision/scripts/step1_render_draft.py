@@ -38,6 +38,7 @@ from docx_xml_utils import (
     get_cell_template_ppr,
     get_clean_col2_base_rpr,
     get_first_run_rpr,
+    half_rule_sentence_action,
     insert_rpr_child_ordered,
     insert_tcpr_child_ordered,
     is_pure_pronoun_tag_op,
@@ -55,6 +56,8 @@ from docx_xml_utils import (
     remove_rows_and_prune_empty_tables,
     remove_rpr_child,
     save_docx_xml,
+    segment_diff_into_sentences,
+    sentence_unit_stats,
     should_promote_cn_region_to_cyan,
     should_promote_region_to_cyan,
     split_text_by_style_and_fill_spans,
@@ -428,6 +431,9 @@ def main():
     bilingual_2col = bool(manifest.get("bilingual_2col"))
     any_doc_shading = bool(manifest.get("any_doc_shading"))
     force_full_diff = bool(manifest.get("force_full_diff"))
+    # 零散改点 (English Col 2): each sentence is coloured alone by `half_rule_sentence_action`.
+    # 全篇改点 (`force_full_diff`) and the Chinese 2-column mode keep the density rules + decisions.
+    half_rule = (not force_full_diff) and (not bilingual_2col)
     src_cache = {}  # Path -> (list_of_trs, comments_map_dict, styles_root)
     up_texts = []
     rv_texts = []
@@ -610,6 +616,9 @@ def main():
                     if not s.get("has_edit"):
                         actions.append("none")
                         continue
+                    if half_rule:
+                        actions.append(half_rule_sentence_action(s))
+                        continue
                     act = decisions.get(s["sent_id"], s["suggested_action"])
                     if s.get("has_edit"):
                         s_ratio = float(s.get("change_ratio", 0.0))
@@ -640,7 +649,7 @@ def main():
 
                 # Promote contiguous dense multi-sentence runs (Rule 3) & whole-paragraph rewrites (Rule 4)
                 # Strictly preserve 'none' on unedited sentences and fused unshaded sentences!
-                if use_hl:
+                if use_hl and not half_rule:
                     if bilingual_2col:
                         actions = promote_dense_cn_sentence_runs_to_cyan(sents, actions)
                         if should_promote_cn_region_to_cyan(sents, actions):
@@ -846,13 +855,48 @@ def main():
                     fb_ops, src_en_chk, src_styles_chk, orig_inp_en_chk, orig_inp_styles_chk
                 )
                 fb_fills = extract_ops_char_fills(fb_ops, orig_inp_fills_chk)
-                fb_toks = compute_precision_yellow(fb_ops, max_gap_words=max_gap_words) if use_hl else [(k, t, None) for k, t in fb_ops]
+                if not use_hl:
+                    fb_toks = [(k, t, None) for k, t in fb_ops]
+                elif half_rule:
+                    # Same per-sentence colours as the normal path, so a redraw never turns RV into UP
+                    fb_toks = []
+                    fb_runs = []  # [(is_cyan, ops)]
+                    for fb_s_ops in segment_diff_into_sentences(fb_ops):
+                        fb_cyan = half_rule_sentence_action(sentence_unit_stats(fb_s_ops)) == "cyan"
+                        if fb_runs and fb_runs[-1][0] == fb_cyan:
+                            fb_runs[-1][1].extend(fb_s_ops)
+                        else:
+                            fb_runs.append((fb_cyan, list(fb_s_ops)))
+                    for fb_cyan, fb_r_ops in fb_runs:
+                        fb_toks.extend(
+                            apply_full_sentence_highlight(fb_r_ops, rv_color)
+                            if fb_cyan
+                            else compute_precision_yellow(fb_r_ops, max_gap_words=max_gap_words)
+                        )
+                else:
+                    fb_toks = compute_precision_yellow(fb_ops, max_gap_words=max_gap_words)
+
+                # Deleted words carry no shading of their own: they count as quoted when the nearest kept text
+                # on either side is shaded (otherwise they would be left without a colour).
+                fb_del_quoted = [False] * len(fb_ops)
+                for fb_rng in (range(len(fb_ops)), range(len(fb_ops) - 1, -1, -1)):
+                    fb_near = False
+                    for fb_i in fb_rng:
+                        if fb_ops[fb_i][0] == "del":
+                            fb_del_quoted[fb_i] = fb_del_quoted[fb_i] or fb_near
+                        elif fb_ops[fb_i][1].strip():
+                            fb_near = bool(fb_fills[fb_i])
+
                 fb_stream = []
-                for (k_fb, t_fb, hl_fb), sp_fb, fl_fb in zip(fb_toks, fb_styles, fb_fills):
-                    hl_m_fb = up_color if (use_hl and hl_fb == "yellow") else None
+                for (k_fb, t_fb, hl_fb), sp_fb, fl_fb, dq_fb in zip(fb_toks, fb_styles, fb_fills, fb_del_quoted):
+                    hl_m_fb = up_color if (use_hl and hl_fb == "yellow") else (rv_color if hl_fb == rv_color else None)
                     eff_fl_fb = [] if k_fb == "del" else (fl_fb if fl_fb is not None else [])
                     for sub_t, inl_st, sub_shd in split_text_by_style_and_fill_spans(t_fb, sp_fb, eff_fl_fb, None):
-                        eff_hl_fb = hl_m_fb if (not any_doc_shading or force_full_diff or sub_shd is not None) else None
+                        eff_hl_fb = (
+                            hl_m_fb
+                            if (not any_doc_shading or force_full_diff or sub_shd is not None or (k_fb == "del" and dq_fb))
+                            else None
+                        )
                         fb_stream.append((k_fb, sub_t, eff_hl_fb, sub_shd, inl_st))
                 fb_p_streams = [[]]
                 for kind, txt, hl, shd, inl_st in fb_stream:

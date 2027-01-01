@@ -21,7 +21,7 @@ except ImportError:
 
 import code_patch
 
-APP_VERSION = "2.4.0"
+APP_VERSION = "2.4.1"
 
 ZIP_ASSET_NAME = "ScatteredRevisionTool-Windows-x64.zip"
 MAC_ARM64_ZIP_ASSET_NAME = "ScatteredRevisionTool-macOS-arm64.zip"

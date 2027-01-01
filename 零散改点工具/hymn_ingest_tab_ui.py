@@ -648,7 +648,9 @@ class HymnBaseIngestTabPanel:
                         f"诗歌改底稿入库完成！\n"
                         f"解析诗歌：{res['entries_count']} 首 | 读取表格：{res['fetched_sheets_count']} 个\n"
                         f"更新篇目：{len(res['updated_files'])} 篇（外文 {res['foreign_applied']} 处 / 英文 {res['en_applied']} 处）\n"
-                        f"改前不一致拦截：{res['conflicts_count']} 处（原总库零改动，详见《改前不一致异常报告.xlsx》）"
+                        f"未改，需处理：{res['conflicts_count']} 处 | 已改，请核对：{len(res['review'])} 处\n"
+                        f"其他出现位置（没有改）：{len(res['others'])} 处 | 已改过，跳过：{len(res['done'])} 处\n"
+                        f"总库原文件没有改动，详见《{Path(res['conflict_report_xlsx']).name}》"
                     )
                     messagebox.showinfo("诗歌改底稿入库完成", msg)
 

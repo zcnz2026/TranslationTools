@@ -74,7 +74,7 @@
 
   // ---------------- Live Client State ----------------
   let S = {
-    version: "2.4.0",
+    version: "2.4.1",
     active_tab: "main",
     any_running: false,
     running_flags: {},

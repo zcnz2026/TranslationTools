@@ -3242,6 +3242,25 @@ def _extract_shaded_text_normalized(text: str, fills: list) -> str:
     return _norm_ws_for_selfcheck(" ".join(chunks))
 
 
+def _extend_fills_over_adjacent_punct(text: str, fills: list) -> list:
+    """Treat unshaded punctuation that directly touches a shaded character as shaded (self-check only), so a
+    sentence-final `.` the editor forgot to shade is not reported as a text mismatch."""
+    out = list(fills or [])
+    n = min(len(text or ""), len(out))
+
+    def _shaded(f) -> bool:
+        return f is not None and f != "NONE_FULL"
+
+    def _is_punct(c: str) -> bool:
+        return not c.isalnum() and not c.isspace()
+
+    for order, step in ((range(1, n), -1), (range(n - 2, -1, -1), 1)):
+        for i in order:
+            if not _shaded(out[i]) and _is_punct(text[i]) and _shaded(out[i + step]):
+                out[i] = out[i + step]
+    return out
+
+
 def verify_rendered_col2_cell_consistency(
     rendered_tc2: ET.Element,
     inp_en: str,
@@ -3273,7 +3292,10 @@ def verify_rendered_col2_cell_consistency(
         acc_txt, acc_fills = extract_char_shading(acc_tc)
         got_shd = _extract_shaded_text_normalized(acc_txt, acc_fills)
         exp_shd = _extract_shaded_text_normalized(inp_en, inp_fills)
-        accept_ok = (got_shd == exp_shd)
+        accept_ok = (got_shd == exp_shd) or (
+            _extract_shaded_text_normalized(acc_txt, _extend_fills_over_adjacent_punct(acc_txt, acc_fills))
+            == _extract_shaded_text_normalized(inp_en, _extend_fills_over_adjacent_punct(inp_en, inp_fills))
+        )
         if not accept_ok:
             errors.append("接受修订后有底色英文与最新英文底稿不一致")
     elif any_doc_shading and (not force_full_diff) and bool(inp_fills) and all(f is None for f in inp_fills):
@@ -5220,6 +5242,30 @@ _RV_FUNC_STOPWORDS = frozenset({
 })
 
 
+def _bracket_closes_finished_sentence(ops: list, idx: int) -> bool:
+    """
+    True when `ops[idx]` is an unchanged closing bracket that ends a complete bracketed sentence, e.g.
+    `(They need to have perceptiveness.) Having perceptiveness is ...`: sentence-ending punctuation sits right
+    before the bracket and the next new word does not start in lower case. `He came (why?) and left` is False.
+    """
+    if not (0 < idx < len(ops)) or ops[idx][0] != "eq" or ops[idx][1] not in CLOSE_BRACKETS:
+        return False
+    p = idx - 1
+    while p >= 0 and (ops[p][0] == "del" or ops[p][1].isspace() or ops[p][1] in ("”", "’", '"', "'")):
+        p -= 1
+    if p < 0 or not ops[p][1] or ops[p][1][-1] not in SENT_END_CHARS:
+        return False
+    for k, t in ops[idx + 1 :]:
+        if k == "del":
+            continue
+        for ch in t:
+            if ch == "\n":
+                return True
+            if ch.isalnum():
+                return not ch.islower()
+    return True
+
+
 def segment_diff_into_sentences(ops: list) -> list:
     """
     Split a region's diff op stream into synchronized sentence units.
@@ -5251,6 +5297,10 @@ def segment_diff_into_sentences(ops: list) -> list:
                 cur.append(ops[i])
                 if ops[i][1] == "”" and quote_depth > 0:
                     quote_depth -= 1
+            # `(Whole sentence.)`: the closing bracket belongs to this sentence, not to the next one
+            if i + 1 < n and _bracket_closes_finished_sentence(ops, i + 1):
+                i += 1
+                cur.append(ops[i])
             if quote_depth == 0:
                 split_here = True
         elif kind == "ins" and len(cur) >= 2 and cur[-2][0] == "del":
@@ -5396,6 +5446,21 @@ def is_strict_rv_sentence(stats: dict) -> bool:
     if new_w >= 18 and hunks >= 5 and changed_w >= 8 and ratio >= 0.25:
         return True
     return False
+
+
+def half_rule_sentence_action(stats: dict) -> str:
+    """
+    零散改点整理 (English Col 2) per-sentence colour rule:
+      - at least half of the new sentence's words are unchanged -> "yellow" (UP)
+      - more than half of them are changed                      -> "cyan"   (RV)
+    A sentence whose words were only deleted has nothing to retranslate -> "yellow".
+    Each sentence is judged alone: neither neighbouring sentences nor the AI may override it.
+    """
+    if not stats.get("has_edit"):
+        return "none"
+    eq_w = int(stats.get("eq_words", 0))
+    ins_w = int(stats.get("ins_words", 0))
+    return "yellow" if eq_w >= ins_w else "cyan"
 
 
 def promote_dense_sentence_runs_to_cyan(sents: list, actions: list = None) -> list:
@@ -5763,6 +5828,8 @@ def compute_precision_yellow(ops: list, max_gap_words: int = 3) -> list:
                 if "\n" in pt:
                     break
                 if pt in CLOSE_BRACKETS:
+                    if paren_depth == 0 and _bracket_closes_finished_sentence(ops, L - 1):
+                        break  # a finished `(... .)` before the edit is not part of the edited clause
                     paren_depth += 1
                 elif pt in OPEN_BRACKETS:
                     if paren_depth > 0:
@@ -5864,6 +5931,14 @@ def compute_precision_yellow(ops: list, max_gap_words: int = 3) -> list:
                 if all(k == "eq" for k, _ in tail_slice):
                     tail_words = _extract_words_lower("".join(t for _, t in tail_slice))
                     head_new_w = _count_ops_words(ops[best_L : last_we_e + 1])
+                    # `or {+what+} tone of voice I use ...,`: a head of 1-3 words opened by and/or/but is no clause
+                    # of its own, so keep the whole small clause instead of cutting at the pivot word.
+                    head_words_2b = _extract_words_lower(
+                        "".join(t for k, t in ops[best_L : last_we_e + 1] if k != "del")
+                    )
+                    short_conj_head = bool(
+                        head_words_2b and head_words_2b[0] in SUBCLAUSE_CONJ and head_new_w < 4
+                    )
                     last_ci = max(in_range_wes, key=lambda c: c["end"]) if in_range_wes else ci
                     last_ins_words = _extract_words_lower(last_ci["ins_txt"])
                     last_del_words = _extract_words_lower(last_ci["del_txt"])
@@ -5871,7 +5946,9 @@ def compute_precision_yellow(ops: list, max_gap_words: int = 3) -> list:
                         (bool(last_ins_words) and last_ins_words[-1] in CLAUSE_PIVOT_WORDS)
                         or (bool(last_del_words) and last_del_words[-1] in CLAUSE_PIVOT_WORDS)
                     )
-                    if ended_at_pivot and head_new_w >= 2 and len(tail_words) >= 4:
+                    if short_conj_head:
+                        pass
+                    elif ended_at_pivot and head_new_w >= 2 and len(tail_words) >= 4:
                         best_R = last_we_e
                     elif tail_words and tail_words[0] in CLAUSE_PIVOT_WORDS and head_new_w >= 2 and len(tail_words) >= 5:
                         # Pivot word is the first unchanged token right after the edited matrix clause

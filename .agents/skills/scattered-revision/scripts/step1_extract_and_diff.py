@@ -26,6 +26,7 @@ from docx_xml_utils import (
     extract_preexisting_pronoun_tag_spans,
     get_cell_plain_text,
     inject_preexisting_pronoun_tag_ops,
+    half_rule_sentence_action,
     is_strict_rv_cn_sentence,
     is_strict_rv_sentence,
     load_config,
@@ -1237,6 +1238,83 @@ def search_library_row_5stage(
     return None, 0.0, ""
 
 
+_FOOTNOTE_CN_LABELS = {"", "脚注", "注", "注释", "注解"}
+_FOOTNOTE_LABEL_RE = re.compile(r"^\s*([A-Za-z]|\d{1,3})\s*[.)、．]\s*")
+
+
+def _is_footnote_row_text(cn: str, en: str) -> bool:
+    """Footnote rows (`Footnotes:` / `a. ...` / `1. ...`) have English text but an empty Chinese cell."""
+    return bool(en.strip()) and normalize_cn(cn) in _FOOTNOTE_CN_LABELS
+
+
+def _footnote_pair_score(inp_en: str, lib_en: str) -> float:
+    """0 = not the same footnote. Same label (`a.`) lowers the similarity needed, it never suffices alone."""
+    a = re.sub(r"\s+", " ", inp_en).strip().lower()
+    b = re.sub(r"\s+", " ", lib_en).strip().lower()
+    if not a or not b:
+        return 0.0
+    ma, mb = _FOOTNOTE_LABEL_RE.match(a), _FOOTNOTE_LABEL_RE.match(b)
+    if bool(ma) != bool(mb):
+        return 0.0
+    if not ma:
+        # Header row: `Footnotes:` / `Footnote:`
+        ha, hb = a.rstrip(" :：").rstrip("s"), b.rstrip(" :：").rstrip("s")
+        return 2.0 if ha == hb else 0.0
+    wa = re.findall(r"\w+", a[ma.end():])
+    wb = re.findall(r"\w+", b[mb.end():])
+    sim = difflib.SequenceMatcher(None, wa, wb, autojunk=False).ratio()
+    same_label = ma.group(1) == mb.group(1)
+    if sim < (0.35 if same_label else 0.60):
+        return 0.0
+    return sim + (0.15 if same_label else 0.0)
+
+
+def _match_footnote_rows(recs: List[dict], anchor: Tuple[Path, int], live_trs: List[ET.Element]) -> int:
+    """
+    Pair consecutive footnote rows `recs` with the footnote block that follows `anchor` (the library row matched by
+    the body paragraph above them). Only that block is used: the same `a.` also exists under other articles.
+    Returns how many rows were paired.
+    """
+    src_file, anchor_idx = anchor
+    block: List[Tuple[int, List[ET.Element], str]] = []
+    for idx in range(anchor_idx + 1, len(live_trs)):
+        tcs = live_trs[idx].findall("w:tc", NS)
+        if len(tcs) < 3:
+            if block:
+                break
+            continue
+        en = get_cell_plain_text(tcs[1])
+        if _is_footnote_row_text(get_cell_plain_text(tcs[0]), en):
+            block.append((idx, tcs, en))
+        elif block:
+            break
+    pairs = sorted(
+        (
+            (score, -abs(i - j), i, j)
+            for i, rec in enumerate(recs)
+            for j, (_, _, lib_en) in enumerate(block)
+            for score in (_footnote_pair_score(rec["inp_en"], lib_en),)
+            if score > 0
+        ),
+        reverse=True,
+    )
+    used_i: Set[int] = set()
+    used_j: Set[int] = set()
+    for _, _, i, j in pairs:
+        if i in used_i or j in used_j:
+            continue
+        used_i.add(i)
+        used_j.add(j)
+        recs[i].update(
+            src_file=src_file,
+            s_row_idx=block[j][0],
+            live_tcs=block[j][1],
+            match_conf=1.0,
+            match_stage="footnote_row",
+        )
+    return len(used_i)
+
+
 def _has_word_lock_file(src_file: Path) -> bool:
     if (src_file.parent / f"~${src_file.name}").exists():
         return True
@@ -1440,6 +1518,7 @@ def main():
     matched_lib_paths: List[Path] = []
     live_src_cache: Dict[Path, List[ET.Element]] = {}
     warned_open_files: Set[Path] = set()
+    last_body_anchor: Optional[Tuple[Path, int]] = None  # library row matched by the latest body paragraph
     min_cols_req = 2 if bilingual_2col else 3
     tgt_col_idx = 1 if bilingual_2col else 2
 
@@ -1579,6 +1658,24 @@ def main():
                             rec["live_tcs"] = None
                             rec["match_conf"] = 0.0
                             rec["match_stage"] = ""
+
+            # Pass 1.5C: Footnote rows have no Chinese, so the Chinese search above never finds them.
+            # Pair each run of them with the footnote block below the body row matched just before.
+            if not bilingual_2col:
+                fn_run: List[dict] = []
+                anchor_in_table = False
+                for rec in [*tbl_row_records, None]:
+                    if rec is not None and rec["live_tcs"] is None and _is_footnote_row_text(rec["inp_cn"], rec["inp_en"]):
+                        fn_run.append(rec)
+                        continue
+                    if fn_run and last_body_anchor is not None:
+                        _match_footnote_rows(fn_run, last_body_anchor, live_src_cache[last_body_anchor[0]])
+                    fn_run = []
+                    if rec is not None and rec["live_tcs"] is not None:
+                        last_body_anchor = (rec["src_file"], rec["s_row_idx"])
+                        anchor_in_table = True
+                    elif rec is not None and not anchor_in_table:
+                        last_body_anchor = None  # new article, nothing matched yet: never borrow the previous one's notes
 
             # Pass 2: Build diff regions (or full-cell cyan RV when target language is missing / row is newly added)
             for rec in tbl_row_records:
@@ -1891,6 +1988,8 @@ def main():
                                 )
                                 if not stats["has_edit"] or not sent_has_shd:
                                     suggested = "none"
+                                elif not args.force_full_diff:
+                                    suggested = half_rule_sentence_action(stats)
                                 elif is_strict_rv_sentence(stats):
                                     suggested = "cyan"
                                 else:
@@ -1912,16 +2011,18 @@ def main():
 
                             # Promote contiguous dense multi-sentence blocks & heavily rewritten whole paragraphs
                             # NEVER promote unedited sentences (`not has_edit`) or fused unshaded sentences to cyan!
-                            init_acts = [si["suggested_action"] for si in sent_items]
-                            prom_acts = promote_dense_sentence_runs_to_cyan(sent_items, init_acts)
-                            if should_promote_region_to_cyan(sent_items, prom_acts):
-                                prom_acts = [
-                                    "cyan"
-                                    if ((si.get("has_edit") or si.get("force_rv_missing_target")) and not si.get("is_fused_unshaded"))
-                                    else "none"
-                                    for si in sent_items
-                                ]
-                            prom_acts = bridge_single_unedited_sentence_in_cyan(sent_items, prom_acts, is_cn=False)
+                            # (零散改点 judges every sentence alone, so promotion only runs for 全篇改点.)
+                            prom_acts = [si["suggested_action"] for si in sent_items]
+                            if args.force_full_diff:
+                                prom_acts = promote_dense_sentence_runs_to_cyan(sent_items, prom_acts)
+                                if should_promote_region_to_cyan(sent_items, prom_acts):
+                                    prom_acts = [
+                                        "cyan"
+                                        if ((si.get("has_edit") or si.get("force_rv_missing_target")) and not si.get("is_fused_unshaded"))
+                                        else "none"
+                                        for si in sent_items
+                                    ]
+                                prom_acts = bridge_single_unedited_sentence_in_cyan(sent_items, prom_acts, is_cn=False)
                             for si, pa in zip(sent_items, prom_acts):
                                 si["suggested_action"] = "none" if si.get("is_fused_unshaded") else pa
 

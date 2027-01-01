@@ -11,9 +11,9 @@ Strict safety & fidelity guarantees:
      - Pass 2: English Col 2 (`英文改前` -> `英文改后`), when English edit columns exist
      Preserves Thai double spaces (`is_thai_target`), inline styles, blue quotes, red text,
      and existing shadings via `library_ingester.surgical_update_cell_text`.
-  5. Mandatory "改前不一致" conflict interception: never silently overwrites or drops mismatched
-     edits; logs full details (hymn title, article, row, sheet 改前/改后, current library text,
-     best match snippet & similarity) to both `.xlsx` and `.docx` reports.
+  5. 拿得准才改：中文对得上、位置唯一才替换；新增内容、短词对不上、同一段出现多次、几处都对得上时不改，
+     全部写进报告。总库已经是「改后」时跳过，不会重复替换。
+  6. 报告按「未改，需处理 / 已改，请核对 / 其他出现位置 / 已改过，跳过」分类。
 """
 
 import copy
@@ -23,6 +23,7 @@ import difflib
 from pathlib import Path
 import re
 import sys
+import unicodedata
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 import urllib.error
 import urllib.parse
@@ -330,6 +331,8 @@ class HymnSheetParseResult:
     ignored_hidden_cols: List[int] = field(default_factory=list)
     all_rows_count: int = 0
     edit_rows: List[HymnEditRow] = field(default_factory=list)
+    insert_rows: List[HymnEditRow] = field(default_factory=list)  # 改前为空、改后有字（has_* 表示哪一列是新增）
+    blank_after_count: int = 0  # 改前有字、改后留空的行数（按「不用改」处理）
     is_thai: bool = False
     detected_article_hints: List[str] = field(default_factory=list)
 
@@ -347,6 +350,27 @@ class ConflictRecord:
     best_match_snippet: str
     similarity: float
     reason: str
+
+
+@dataclass
+class _LibRow:
+    """三语总库里的一行（只读文本）。"""
+    path: Path
+    row_idx: int
+    cn: str
+    cn_key: str
+    en: str
+    foreign: str
+
+
+@dataclass
+class _EditDecision:
+    """一处改点（某一列）的定位结果。status: apply / done / pending"""
+    status: str
+    row: Optional[_LibRow] = None
+    span: Optional[Tuple[int, int]] = None
+    review: str = ""
+    reason: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -1615,6 +1639,12 @@ def parse_hymn_revision_sheet(
         return clean_cell_spaces(row[ci], preserve_double_spaces=preserve_dbl)
 
     edit_rows: List[HymnEditRow] = []
+    insert_rows: List[HymnEditRow] = []
+    blank_after_count = 0
+    has_f_cols = col_map.get("foreign_before") is not None and col_map.get("foreign_after") is not None
+    has_e_cols = col_map.get("en_after") is not None and (
+        col_map.get("en_before") is not None or col_map.get("en_ref") is not None
+    )
     for r_i in range(hdr_idx + 1, len(raw_rows)):
         row = raw_rows[r_i]
         cn_v = _cell(row, "cn", preserve_dbl=False)
@@ -1625,7 +1655,28 @@ def parse_hymn_revision_sheet(
 
         has_f_edit = bool(f_b and f_a and f_b != f_a)
         has_e_edit = bool(en_b and en_a and en_b != en_a)
+        f_insert = bool(has_f_cols and f_a and not f_b)
+        e_insert = bool(has_e_cols and en_a and not en_b)
+        if f_insert or e_insert:
+            insert_rows.append(
+                HymnEditRow(
+                    row_number=r_i + 1,
+                    cn=cn_v,
+                    en_before=en_b,
+                    en_after=en_a,
+                    foreign_before=f_b,
+                    foreign_after=f_a,
+                    has_foreign_edit=f_insert,
+                    has_en_edit=e_insert,
+                    sheet_name=sh_name,
+                    source=source,
+                )
+            )
         if not has_f_edit and not has_e_edit:
+            if not f_insert and not e_insert and (
+                (has_f_cols and f_b and not f_a) or (has_e_cols and en_b and not en_a)
+            ):
+                blank_after_count += 1
             continue
 
         edit_rows.append(
@@ -1651,6 +1702,8 @@ def parse_hymn_revision_sheet(
         ignored_hidden_cols=sorted(hidden_cols),
         all_rows_count=max(0, len(raw_rows) - hdr_idx - 1),
         edit_rows=edit_rows,
+        insert_rows=insert_rows,
+        blank_after_count=blank_after_count,
         is_thai=is_thai,
         detected_article_hints=detected_hints,
     )
@@ -1660,66 +1713,74 @@ def parse_hymn_revision_sheet(
 # 4. Exact-or-Whitespace Span Matching & Conflict Diagnostics
 # ---------------------------------------------------------------------------
 
-def _collapse_ws_with_map(text: str) -> Tuple[str, List[int]]:
-    """Collapse `[ \\t\\r\\n]+` to single `' '` while mapping every collapsed char index back to `text`."""
-    out_chars: List[str] = []
-    idx_map: List[int] = []
-    in_ws = False
-    for idx, ch in enumerate(text):
-        if ch in (" ", "\t", "\r", "\n"):
-            if not out_chars:
-                continue
-            if not in_ws:
-                out_chars.append(" ")
-                idx_map.append(idx)
-                in_ws = True
-        else:
-            out_chars.append(ch)
-            idx_map.append(idx)
-            in_ws = False
-    while out_chars and out_chars[-1] == " ":
-        out_chars.pop()
-        idx_map.pop()
-    return "".join(out_chars), idx_map
+# 词与词之间不加空格（或助词直接连写）的文字，无法做整词判断，只能靠中文核对
+_NO_WORD_BOUNDARY_RE = re.compile(
+    r"[\u0E00-\u0EFF\u0F00-\u109F\u1100-\u11FF\u1780-\u17FF\u3040-\u30FF\u3130-\u318F\u3400-\u9FFF\uAA60-\uAA7F\uAC00-\uD7AF]"
+)
 
 
-def locate_exact_match_span(
+def _is_word_char(ch: str) -> bool:
+    return ch.isalnum() or unicodedata.category(ch).startswith("M")
+
+
+def _cuts_word(left: str, right: str) -> bool:
+    """`left`、`right` 是相邻两个字符：从它们中间切开，会不会把一个单词切断。"""
+    if not (_is_word_char(left) and _is_word_char(right)):
+        return False
+    return not (_NO_WORD_BOUNDARY_RE.match(left) or _NO_WORD_BOUNDARY_RE.match(right))
+
+
+def find_occurrences(
     haystack: str,
     needle: str,
     is_thai: bool = False,
-) -> Optional[Tuple[int, int]]:
+    whole_word: bool = True,
+) -> List[Tuple[int, int]]:
     """
-    Strictly locate `needle` inside `haystack`:
-      1. Exact substring match (after normalizing `\\r\\n` -> `\\n` and `\\u00A0` -> `' '`).
-      2. For non-Thai only, whitespace-collapsed match (`' '` vs `'\\n'` or `'  '`), ONLY if every
-         non-whitespace character is 100% identical!
-    Returns `(start, end)` indices in `haystack`, or `None` if mismatched (`改前不一致`).
+    找出 `needle` 在 `haystack` 里的所有位置。除空格、换行外必须逐字一致；
+    泰语的双空格表示断句，所以泰语连空格数量也必须一致。
     """
-    if not haystack or not needle:
-        return None
-    h_norm = haystack.replace("\r\n", "\n").replace("\r", "\n").replace("\u00A0", " ")
-    n_norm = needle.replace("\r\n", "\n").replace("\r", "\n").replace("\u00A0", " ").strip()
-    if not n_norm:
-        return None
-
-    pos = h_norm.find(n_norm)
-    if pos >= 0:
-        return pos, pos + len(n_norm)
-
+    n_norm = (needle or "").replace("\r\n", "\n").replace("\r", "\n").replace("\u00A0", " ").strip()
+    if not haystack or not n_norm:
+        return []
     if is_thai:
-        # Thai double spaces are sentence stops — never equate double vs single spaces
-        return None
+        pat = "".join("[ \u00A0]" if ch == " " else re.escape(ch) for ch in n_norm)
+    else:
+        pat = r"[ \t\r\n\u00A0]+".join(re.escape(tok) for tok in re.split(r"[ \t\n]+", n_norm) if tok)
+    rx = re.compile(pat)
+    out: List[Tuple[int, int]] = []
+    pos = 0
+    while True:
+        m = rx.search(haystack, pos)
+        if m is None:
+            return out
+        st, en = m.span()
+        pos = st + 1
+        if whole_word and (
+            (st > 0 and _cuts_word(haystack[st - 1], haystack[st]))
+            or (en < len(haystack) and _cuts_word(haystack[en - 1], haystack[en]))
+        ):
+            continue
+        out.append((st, en))
 
-    h_col, h_map = _collapse_ws_with_map(h_norm)
-    n_col, _ = _collapse_ws_with_map(n_norm)
-    if not n_col:
-        return None
-    c_pos = h_col.find(n_col)
-    if c_pos >= 0:
-        orig_start = h_map[c_pos]
-        orig_end = h_map[c_pos + len(n_col) - 1] + 1
-        return orig_start, orig_end
-    return None
+
+def _side_state(text: str, before: str, after: str, is_thai: bool) -> Tuple[List[Tuple[int, int]], bool]:
+    """
+    返回（真正还没改的「改前」位置, 是否已有「改后」文字）。
+    「改后」里包含「改前」时（A 改成 A B），落在「改后」里面的「改前」不算还没改。
+    """
+    befores = find_occurrences(text, before, is_thai=is_thai)
+    afters = find_occurrences(text, after, is_thai=is_thai)
+    todo = [(b0, b1) for b0, b1 in befores if not any(a0 <= b0 and b1 <= a1 for a0, a1 in afters)]
+    return todo, bool(afters)
+
+
+def _is_distinctive(text: str) -> bool:
+    """文字够长、够完整，单凭它自己就能认出是哪一句。"""
+    t = (text or "").strip()
+    if _NO_WORD_BOUNDARY_RE.search(t):
+        return len(re.sub(r"\s+", "", t)) >= 12
+    return len(t) >= 15 and len(t.split()) >= 4
 
 
 def compute_best_match_snippet(needle: str, haystack: str) -> Tuple[str, float]:
@@ -1808,79 +1869,240 @@ def _resolve_candidate_library_files(
     return out
 
 
+class _LibraryText:
+    """按需读取总库各文件的三列文字并缓存；`row_idx` 与回写时 `.//w:tbl/w:tr` 的顺序一致。"""
+
+    def __init__(self, lib_index: Any, skip_dirs: Sequence[Path] = ()):
+        self.failed: Dict[Path, str] = {}
+        self._cache: Dict[Path, List[_LibRow]] = {}
+        files_map = getattr(lib_index, "files_map", None) or {}
+        self.files: List[Path] = []
+        for rel_p in files_map:
+            fp = lib_index.resolve_file_path(rel_p).resolve()
+            if fp not in self.files and not any(d in fp.parents for d in skip_dirs):
+                self.files.append(fp)
+        self._allowed = set(self.files)
+
+    def rows(self, path: Path) -> List[_LibRow]:
+        if path not in self._allowed:
+            return []
+        if path in self._cache:
+            return self._cache[path]
+        out: List[_LibRow] = []
+        try:
+            root, _, _ = docx_xml_utils.load_docx_xml(path)
+            for r_i, tr in enumerate(root.findall(".//w:tbl/w:tr", NS)):
+                tcs = tr.findall("w:tc", NS)
+                if len(tcs) < 3:
+                    continue
+                c1, c2, c3 = (docx_xml_utils.get_cell_plain_text(tc) for tc in tcs[:3])
+                if c1.strip() or c2.strip() or c3.strip():
+                    out.append(_LibRow(path, r_i, c1, library_index.normalize_cn_loose(c1), c2, c3))
+        except Exception as ex:
+            self.failed[path] = str(ex).splitlines()[0][:160] if str(ex) else type(ex).__name__
+        self._cache[path] = out
+        return out
+
+    def load_all(self, progress: Optional[Callable[[int, int], None]] = None) -> None:
+        for i, fp in enumerate(self.files):
+            self.rows(fp)
+            if progress and (i % 20 == 0 or i + 1 == len(self.files)):
+                progress(i + 1, len(self.files))
+
+    def all_rows(self) -> List[_LibRow]:
+        return [r for fp in self.files for r in self.rows(fp)]
+
+
+def _cn_strong(cn_key: str, row: _LibRow) -> bool:
+    """表格中文和总库中文对得上：一方完整包含另一方（忽略标点、空格和繁简）。"""
+    if not cn_key or not row.cn_key:
+        return False
+    if cn_key == row.cn_key:
+        return True
+    # 太短的中文（如「爱神」）到处都有，只认整格相同
+    return (len(cn_key) >= 4 and cn_key in row.cn_key) or (len(row.cn_key) >= 6 and row.cn_key in cn_key)
+
+
+def _cn_similarity(cn_key: str, row: _LibRow) -> float:
+    if len(cn_key) < 4 or len(row.cn_key) < 4:
+        return 0.0
+    if len(row.cn_key) <= int(len(cn_key) * 1.4):
+        return difflib.SequenceMatcher(None, cn_key, row.cn_key, autojunk=False).ratio()
+    return max(
+        difflib.SequenceMatcher(None, cn_key, library_index.normalize_cn_loose(part), autojunk=False).ratio()
+        for part in [row.cn, *re.split(r"[。！？；，、：!?;,:\n]+", row.cn)]
+    )
+
+
+def _describe_rows(rows: Sequence[_LibRow], limit: int = 5) -> str:
+    txt = "；".join(f"{r.path.name} 第 {r.row_idx + 1} 行" for r in rows[:limit])
+    return txt + (f"；等共 {len(rows)} 处" if len(rows) > limit else "")
+
+
+def _decide_edit(
+    er: HymnEditRow,
+    side: str,
+    tiers: Sequence[Set[Path]],
+    lib_rows: Sequence[_LibRow],
+    is_thai: bool,
+) -> _EditDecision:
+    """
+    决定一处改点（side = "foreign" / "en"）改总库的哪一行。
+    顺序：中文对得上的行（表格给出的篇目优先）→ 中文大致相近的行 → 全库只有一处的完整句子。
+    分不出来就返回 pending，不猜。
+    """
+    thai = is_thai and side == "foreign"
+    before, after = (er.foreign_before, er.foreign_after) if side == "foreign" else (er.en_before, er.en_after)
+    other = er.en_before if side == "foreign" else er.foreign_before
+    other_thai = is_thai and side == "en"
+    cn_key = library_index.normalize_cn_loose(er.cn)
+
+    def _text(r: _LibRow) -> str:
+        return r.foreign if side == "foreign" else r.en
+
+    def _other_ok(r: _LibRow) -> bool:
+        return _is_distinctive(other) and bool(
+            find_occurrences(r.en if side == "foreign" else r.foreign, other, is_thai=other_thai)
+        )
+
+    states = [(r, *_side_state(_text(r), before, after, thai)) for r in lib_rows]
+    todo_rows = [(r, spans) for r, spans, _ in states if spans]
+    done_rows = [r for r, spans, done in states if done and not spans]
+
+    def _apply(r: _LibRow, spans: List[Tuple[int, int]], review: str = "") -> _EditDecision:
+        if len(spans) > 1:
+            return _EditDecision(
+                "pending", r,
+                reason=f"「改前」在这一段里出现 {len(spans)} 次，无法确定改哪一处，未改动",
+            )
+        return _EditDecision("apply", r, spans[0], review=review)
+
+    def _done(r: _LibRow) -> _EditDecision:
+        if _is_distinctive(after) or _text(r).strip() == after.strip():
+            return _EditDecision("done", r, reason="总库里已经是「改后」的文字")
+        return _EditDecision("pending", r, reason="找不到「改前」；段落里有「改后」的文字，可能已经改过，请核对")
+
+    # 1. 中文对得上
+    strong_todo = [(r, sp) for r, sp in todo_rows if _cn_strong(cn_key, r)]
+    strong_done = [r for r in done_rows if _cn_strong(cn_key, r)]
+    for tier in tiers:
+        cands = [(r, sp) for r, sp in strong_todo if r.path in tier]
+        if len(cands) > 1:
+            cands = [c for c in cands if _other_ok(c[0])] or cands
+        if len(cands) > 1 and len(cn_key) >= 6:
+            # 中文完全相同的行，优先于只是包含这句中文的行
+            cands = [c for c in cands if c[0].cn_key == cn_key] or cands
+        if len(cands) == 1:
+            return _apply(*cands[0])
+        if cands:
+            return _EditDecision(
+                "pending", cands[0][0],
+                reason="中文和「改前」都对得上的段落不止一处，无法确定改哪一处，未改动："
+                + _describe_rows([r for r, _ in cands]),
+            )
+        done = [r for r in strong_done if r.path in tier]
+        if done:
+            return _done(done[0])
+
+    # 2. 中文大致相近
+    if cn_key and todo_rows:
+        for tier in tiers:
+            scored = [(_cn_similarity(cn_key, r), r, sp) for r, sp in todo_rows if r.path in tier]
+            scored = sorted((x for x in scored if x[0] >= 0.65), key=lambda x: -x[0])
+            if scored and (len(scored) == 1 or scored[0][0] - scored[1][0] >= 0.1):
+                sim, r, sp = scored[0]
+                return _apply(r, sp, review=f"中文只是相近（相似度 {sim * 100:.0f}%），请核对是不是这一句")
+            if scored:
+                return _EditDecision(
+                    "pending", scored[0][1],
+                    reason="有几段中文都相近，无法确定改哪一处，未改动：" + _describe_rows([x[1] for x in scored]),
+                )
+
+    # 3. 中文帮不上忙：只认完整的句子，而且必须只有一处
+    why = "中文对不上" if cn_key else "表格没有中文，无法核对"
+    if todo_rows:
+        pool = todo_rows
+        if len(pool) > 1 and not cn_key:
+            for tier in tiers:
+                in_tier = [(r, sp) for r, sp in todo_rows if r.path in tier]
+                if in_tier:
+                    pool = in_tier
+                    break
+        both = [(r, sp) for r, sp in pool if _other_ok(r)]
+        if len(both) == 1:
+            return _apply(*both[0], review=f"{why}，按英文和外文都一致找到这一处，请核对")
+        if len(pool) == 1 and _is_distinctive(before):
+            return _apply(*pool[0], review=f"{why}，按「改前」整句找到这一处，请核对")
+        rows = [r for r, _ in pool]
+        short = "「改前」太短，" if not _is_distinctive(before) else ""
+        return _EditDecision("pending", rows[0], reason=f"{short}{why}，未改动。含有「改前」的段落：{_describe_rows(rows)}")
+    if done_rows and _is_distinctive(after):
+        return _done(done_rows[0])
+    return _EditDecision("pending")
+
+
+def _align_sides(
+    er: HymnEditRow,
+    decs: Dict[str, _EditDecision],
+    is_thai: bool,
+) -> None:
+    """英文、外文同属一行：一边已确定位置、另一边拿不准时，到同一行里再找一次。"""
+    if len(decs) != 2:
+        return
+    for side, other in (("foreign", "en"), ("en", "foreign")):
+        d, ref = decs[side], decs[other]
+        if ref.status not in ("apply", "done") or ref.review or ref.row is None:
+            continue
+        if d.status != "pending" and not d.review:
+            continue
+        if side == "foreign":
+            text, before, after, thai = ref.row.foreign, er.foreign_before, er.foreign_after, is_thai
+        else:
+            text, before, after, thai = ref.row.en, er.en_before, er.en_after, False
+        spans, has_after = _side_state(text, before, after, thai)
+        if len(spans) == 1:
+            decs[side] = _EditDecision("apply", ref.row, spans[0])
+        elif len(spans) > 1:
+            decs[side] = _EditDecision(
+                "pending", ref.row, reason=f"「改前」在这一段里出现 {len(spans)} 次，无法确定改哪一处，未改动"
+            )
+        elif has_after and _is_distinctive(after):
+            decs[side] = _EditDecision("done", ref.row, reason="总库里已经是「改后」的文字")
+
+
 def _scan_doc_rows_for_edit(
+    lib_text: _LibraryText,
     doc_path: Path,
     er: HymnEditRow,
     is_thai: bool,
 ) -> Optional[Tuple[int, float, str]]:
-    """
-    Scan all >=3-col non-empty rows in `doc_path` to find the best matching row for `er`.
-    Returns `(row_idx, score, match_basis)` or `None`.
-    """
-    try:
-        root, _, _ = docx_xml_utils.load_docx_xml(doc_path)
-    except Exception:
-        return None
-    trs = root.findall(".//w:tbl/w:tr", NS)
-    best_idx = -1
-    best_score = 0.0
-    best_basis = ""
-
-    cn_key = re.sub(r"[\s\u3000]+", "", er.cn or "")
-    for r_i, tr in enumerate(trs):
-        tcs = tr.findall("w:tc", NS)
-        if len(tcs) < 3:
-            continue
-        c1 = docx_xml_utils.get_cell_plain_text(tcs[0])
-        c2 = docx_xml_utils.get_cell_plain_text(tcs[1])
-        c3 = docx_xml_utils.get_cell_plain_text(tcs[2])
-        if not c1.strip() and not c2.strip() and not c3.strip():
-            continue
-
-        # Exact match on foreign_before or en_before gets top priority
-        has_exact_f = bool(er.foreign_before and locate_exact_match_span(c3, er.foreign_before, is_thai=is_thai) is not None)
-        has_exact_e = bool(er.en_before and locate_exact_match_span(c2, er.en_before, is_thai=False) is not None)
-        if has_exact_f and has_exact_e:
-            return r_i, 3.0, "exact_foreign_en"
-        if has_exact_f:
-            return r_i, 2.5, "exact_foreign"
-        if has_exact_e:
-            return r_i, 2.2, "exact_en"
-
-        score = 0.0
-        basis = ""
-        c1_key = re.sub(r"[\s\u3000]+", "", c1 or "")
-        if cn_key and c1_key and len(c1_key) >= 4:
-            if cn_key in c1_key or (len(c1_key) >= 6 and c1_key in cn_key):
-                score = 1.6
-                basis = "cn_substring"
-            else:
-                _, cn_sim = compute_best_match_snippet(cn_key, c1_key)
-                if cn_sim >= 0.65:
-                    score = cn_sim
-                    basis = "cn_fuzzy"
-        if er.foreign_before and c3.strip():
-            _, f_sim = compute_best_match_snippet(er.foreign_before, c3)
-            if f_sim >= 0.55 and f_sim > score:
-                score = f_sim
-                basis = "foreign_fuzzy"
-        if er.en_before and c2.strip():
-            _, e_sim = compute_best_match_snippet(er.en_before, c2)
-            if e_sim >= 0.55 and e_sim > score:
-                score = e_sim
-                basis = "en_fuzzy"
-
-        if score > best_score:
-            best_score = score
-            best_idx = r_i
-            best_basis = basis
-
-    if best_idx >= 0 and best_score >= 0.55:
-        return best_idx, best_score, best_basis
-    return None
+    """「改前」找不到时，在一个文件里找最接近的一行，供异常报告对照。返回 (row_idx, score, basis) 或 None。"""
+    best: Optional[Tuple[int, float, str]] = None
+    cn_key = library_index.normalize_cn_loose(er.cn)
+    for r in lib_text.rows(doc_path):
+        if er.foreign_before and find_occurrences(r.foreign, er.foreign_before, is_thai=is_thai):
+            return r.row_idx, 2.5, "exact_foreign"
+        score, basis = 0.0, ""
+        if _cn_strong(cn_key, r) and len(r.cn_key) >= 4:
+            score, basis = 1.6, "cn_substring"
+        elif _is_distinctive(er.en_before) and find_occurrences(r.en, er.en_before):
+            score, basis = 1.55, "exact_en"
+        else:
+            cn_sim = _cn_similarity(cn_key, r)
+            if cn_sim >= 0.65:
+                score, basis = cn_sim, "cn_fuzzy"
+            for needle, hay, lbl in ((er.foreign_before, r.foreign, "foreign_fuzzy"), (er.en_before, r.en, "en_fuzzy")):
+                if needle and hay.strip():
+                    _, sim = compute_best_match_snippet(needle, hay)
+                    if sim >= 0.55 and sim > score:
+                        score, basis = sim, lbl
+        if score >= 0.55 and (best is None or score > best[1]):
+            best = (r.row_idx, score, basis)
+    return best
 
 
-def _locate_edit_row_in_library(
+def _locate_closest_row(
+    lib_text: _LibraryText,
     er: HymnEditRow,
     candidate_files: Sequence[Path],
     article_hint: str,
@@ -1888,14 +2110,15 @@ def _locate_edit_row_in_library(
     is_thai: bool,
 ) -> Tuple[Optional[Path], int, str]:
     """
-    Locate `(lib_file_path, row_idx_in_doc_trs, match_stage)` for `er`:
+    Find the closest row `(lib_file_path, row_idx_in_doc_trs, match_stage)` for an `er` whose 改前 is not in the
+    library (used by the conflict report only, never for writing):
       1. Try candidate files resolved from `K` column (`article_hint`) first (accepting strong/exact hits).
       2. Fall back to full-library 5-stage index search (`cn` + `en_before`).
       3. Last-resort soft candidate match from `K` hint so conflict report still shows closest text.
     """
     best_k_soft: Optional[Tuple[Path, int, float, str]] = None
     for cand_p in candidate_files:
-        hit = _scan_doc_rows_for_edit(cand_p, er, is_thai=is_thai)
+        hit = _scan_doc_rows_for_edit(lib_text, cand_p, er, is_thai=is_thai)
         if hit is not None:
             r_idx, score, basis = hit
             if score >= 1.5 or basis.startswith("exact"):
@@ -1918,7 +2141,7 @@ def _locate_edit_row_in_library(
             lp = lib_index.resolve_file_path(m_row["rel_path"]).resolve()
             if lp.is_file():
                 lib_r_idx = int(m_row.get("row_idx", -1))
-                hit_verify = _scan_doc_rows_for_edit(lp, er, is_thai=is_thai)
+                hit_verify = _scan_doc_rows_for_edit(lib_text, lp, er, is_thai=is_thai)
                 if hit_verify is not None and hit_verify[1] >= 1.5:
                     return lp, hit_verify[0], f"index_{stage}"
                 if best_k_soft is not None and best_k_soft[2] >= 0.78:
@@ -1952,7 +2175,7 @@ def _locate_edit_row_in_library(
             lp = lib_index.resolve_file_path(rel_p).resolve()
             if not lp.is_file():
                 continue
-            hit_sub = _scan_doc_rows_for_edit(lp, er, is_thai=is_thai)
+            hit_sub = _scan_doc_rows_for_edit(lib_text, lp, er, is_thai=is_thai)
             if hit_sub is not None:
                 if hit_sub[1] >= 2.2 or hit_sub[2].startswith("exact"):
                     return lp, hit_sub[0], f"clause_sub:{hit_sub[2]}"
@@ -2016,31 +2239,46 @@ def _build_xlsx_sheet_xml(
     return "".join(lines).encode("utf-8")
 
 
+# 报告分类：(工作表名, 没有内容时的说明)
+_REPORT_SHEETS: Tuple[Tuple[str, str, str], ...] = (
+    ("pending", "未改，需处理", "没有需要人工处理的改点。"),
+    ("review", "已改，请核对", "没有需要核对的改点。"),
+    ("others", "其他出现位置", "没有在别处发现同样的「改前」。"),
+    ("done", "已改过，跳过", "没有已经改过的改点。"),
+)
+
+
 def write_conflict_report_xlsx(
     xlsx_path: Path,
     conflicts: Sequence[ConflictRecord],
     summary_rows: Sequence[Tuple[str, str]],
+    review: Sequence[ConflictRecord] = (),
+    others: Sequence[ConflictRecord] = (),
+    done: Sequence[ConflictRecord] = (),
 ) -> Path:
-    """Write pure-stdlib OOXML `改前不一致异常报告.xlsx` with full conflict diagnostics & summary stats."""
+    """Write pure-stdlib OOXML `改前不一致异常报告.xlsx`: one sheet per category plus summary stats."""
     xlsx_path.parent.mkdir(parents=True, exist_ok=True)
     headers = (
         "序号",
         "诗歌题目",
-        "涉及原文篇目",
+        "总库篇目 / 位置",
         "表格/工作表",
         "表格行号",
         "修改列",
         "表格改前",
         "表格改后",
         "总库当前文本",
-        "最佳匹配片段",
+        "最接近的片段",
         "相似度",
-        "异常原因",
+        "说明",
     )
-    s1_rows: List[Tuple[Sequence[str], int]] = [(headers, 1)]
-    if conflicts:
-        for idx, cf in enumerate(conflicts, start=1):
-            s1_rows.append(
+    widths = (7.0, 26.0, 28.0, 20.0, 10.0, 14.0, 40.0, 40.0, 44.0, 38.0, 10.0, 36.0)
+    groups = {"pending": conflicts, "review": review, "others": others, "done": done}
+    sheets: List[Tuple[str, bytes]] = []
+    for key, sheet_title, empty_note in _REPORT_SHEETS:
+        rows: List[Tuple[Sequence[str], int]] = [(headers, 1)]
+        for idx, cf in enumerate(groups[key], start=1):
+            rows.append(
                 (
                     (
                         str(idx),
@@ -2053,23 +2291,19 @@ def write_conflict_report_xlsx(
                         cf.sheet_after,
                         cf.library_current,
                         cf.best_match_snippet,
-                        f"{cf.similarity * 100:.1f}%",
+                        f"{cf.similarity * 100:.1f}%" if cf.best_match_snippet else "-",
                         cf.reason,
                     ),
                     0,
                 )
             )
-    else:
-        s1_rows.append(
-            (("1", "全部通过", "-", "-", "-", "-", "-", "-", "-", "-", "100.0%", "未发生改前不一致冲突，所有有效改点均已安全入库。"), 2)
-        )
+        if len(rows) == 1:
+            rows.append((("-",) * 11 + (empty_note,), 2))
+        sheets.append((sheet_title, _build_xlsx_sheet_xml(rows, col_widths=widths)))
 
-    s2_rows: List[Tuple[Sequence[str], int]] = [(("统计项", "结果 / 说明"), 1)]
-    for k, v in summary_rows:
-        s2_rows.append(((k, v), 0))
-
-    s1_bytes = _build_xlsx_sheet_xml(s1_rows, col_widths=(7.0, 26.0, 28.0, 20.0, 10.0, 14.0, 40.0, 40.0, 44.0, 38.0, 10.0, 28.0))
-    s2_bytes = _build_xlsx_sheet_xml(s2_rows, col_widths=(32.0, 72.0))
+    s_rows: List[Tuple[Sequence[str], int]] = [(("统计项", "结果 / 说明"), 1)]
+    s_rows.extend(((k, v), 0) for k, v in summary_rows)
+    sheets.append(("入库汇总统计", _build_xlsx_sheet_xml(s_rows, col_widths=(32.0, 72.0))))
 
     ct_xml = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
@@ -2077,9 +2311,11 @@ def write_conflict_report_xlsx(
         '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
         '<Default Extension="xml" ContentType="application/xml"/>'
         '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
-        '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
-        '<Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
-        '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+        + "".join(
+            f'<Override PartName="/xl/worksheets/sheet{i}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+            for i in range(1, len(sheets) + 1)
+        )
+        +         '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
         "</Types>"
     ).encode("utf-8")
     root_rels = (
@@ -2093,16 +2329,20 @@ def write_conflict_report_xlsx(
         '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
         'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
         "<sheets>"
-        '<sheet name="改前不一致异常明细" sheetId="1" r:id="rId1"/>'
-        '<sheet name="入库汇总统计" sheetId="2" r:id="rId2"/>'
-        "</sheets></workbook>"
+        + "".join(
+            f'<sheet name="{_xml_escape_cell(nm)}" sheetId="{i}" r:id="rId{i}"/>'
+            for i, (nm, _) in enumerate(sheets, start=1)
+        )
+        + "</sheets></workbook>"
     ).encode("utf-8")
     wb_rels = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
-        '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>'
-        '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+        + "".join(
+            f'<Relationship Id="rId{i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{i}.xml"/>'
+            for i in range(1, len(sheets) + 1)
+        )
+        + f'<Relationship Id="rId{len(sheets) + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
         "</Relationships>"
     ).encode("utf-8")
     styles_xml = (
@@ -2132,8 +2372,8 @@ def write_conflict_report_xlsx(
                 zf.writestr("xl/workbook.xml", wb_xml)
                 zf.writestr("xl/_rels/workbook.xml.rels", wb_rels)
                 zf.writestr("xl/styles.xml", styles_xml)
-                zf.writestr("xl/worksheets/sheet1.xml", s1_bytes)
-                zf.writestr("xl/worksheets/sheet2.xml", s2_bytes)
+                for i, (_, sheet_bytes) in enumerate(sheets, start=1):
+                    zf.writestr(f"xl/worksheets/sheet{i}.xml", sheet_bytes)
             return target_p
         except PermissionError:
             target_p = xlsx_path.with_name(f"{xlsx_path.stem}_新{attempt if attempt > 1 else ''}{xlsx_path.suffix}")
@@ -2145,23 +2385,38 @@ def write_conflict_report_docx(
     conflicts: Sequence[ConflictRecord],
     summary_lines: Sequence[str],
     applied_logs: Sequence[Sequence[str]],
+    review: Sequence[ConflictRecord] = (),
+    others: Sequence[ConflictRecord] = (),
+    done: Sequence[ConflictRecord] = (),
 ) -> Path:
     """Write `改前不一致异常报告.docx` using `library_ingester._write_simple_report_docx`."""
-    rows_data: List[List[str]] = []
-    for idx, cf in enumerate(conflicts, start=1):
-        rows_data.append([
-            f"{idx}. {cf.hymn_title}\n篇目：{cf.article}",
-            f"{cf.sheet_name}\n第 {cf.row_number} 行\n({cf.column_side})" if cf.row_number > 0 else f"{cf.sheet_name}\n({cf.column_side})",
-            cf.sheet_before,
-            cf.sheet_after,
-            cf.library_current,
-            f"相似度：{cf.similarity * 100:.1f}%\n最佳片段：{cf.best_match_snippet}\n原因：{cf.reason}",
-        ])
+    headers = ["诗歌题目 / 总库位置", "表格位置 / 修改列", "表格改前", "表格改后", "总库当前文本", "说明"]
+    widths = [2200, 1700, 2700, 2700, 2770, 2500]
 
+    def _rows(items: Sequence[ConflictRecord]) -> List[List[str]]:
+        out: List[List[str]] = []
+        for idx, cf in enumerate(items, start=1):
+            note = cf.reason
+            if cf.best_match_snippet:
+                note += f"\n最接近的片段（相似度 {cf.similarity * 100:.1f}%）：{cf.best_match_snippet}"
+            out.append([
+                f"{idx}. {cf.hymn_title}\n{cf.article}",
+                f"{cf.sheet_name}\n第 {cf.row_number} 行\n({cf.column_side})" if cf.row_number > 0 else f"{cf.sheet_name}\n({cf.column_side})",
+                cf.sheet_before,
+                cf.sheet_after,
+                cf.library_current,
+                note,
+            ])
+        return out
+
+    numerals = iter("二三四五六")
     extra_sections = []
+    for title, items in (("已改，请核对", review), ("其他出现位置", others), ("已改过，跳过", done)):
+        if items:
+            extra_sections.append((f"{next(numerals)}、{title}（共 {len(items)} 条）", headers, _rows(items), widths))
     if applied_logs:
         extra_sections.append((
-            f"二、成功入库改点明细（共 {len(applied_logs)} 条）",
+            f"{next(numerals)}、成功入库改点明细（共 {len(applied_logs)} 条）",
             ["诗歌题目", "总库篇目", "表行 / 列", "入库说明"],
             list(applied_logs),
             [3000, 3800, 2200, 5570],
@@ -2170,10 +2425,10 @@ def write_conflict_report_docx(
     return _write_simple_report_docx(
         out_path=docx_path,
         title="诗歌改底稿入库 — 改前不一致异常报告",
-        summary_lines=summary_lines,
-        headers=["诗歌题目 / 涉及篇目", "位置 / 修改列", "表格改前", "表格改后", "总库当前文本", "最佳匹配片段与相似度"],
-        rows_data=rows_data or [["全部通过", "-", "-", "-", "-", "未发现改前不一致冲突，所有有效改点已安全入库。"]],
-        col_widths=[2200, 1700, 2700, 2700, 2770, 2500],
+        summary_lines=[*summary_lines, f"一、未改，需处理（共 {len(conflicts)} 条）"],
+        headers=headers,
+        rows_data=_rows(conflicts) or [["-", "-", "-", "-", "-", "没有需要人工处理的改点。"]],
+        col_widths=widths,
         extra_sections=extra_sections,
     )
 
@@ -2227,6 +2482,18 @@ def run_hymn_base_ingestion_pipeline(
 
     ensure_library_index(str(lib_p), log_fn=log_fn)
     lib_index = library_index.get_library_index(lib_p)
+    # 输出目录若放在总库里，上次的输出不能当成总库内容
+    lib_text = _LibraryText(lib_index, skip_dirs=[out_d / d for d in ("改前", "改后", "修订稿")])
+
+    def _load_prog(n_done: int, n_all: int) -> None:
+        if progress_fn:
+            progress_fn(5.0 + 20.0 * n_done / max(1, n_all), f"正在读取三语总库全文 [{n_done}/{n_all}]...")
+
+    lib_text.load_all(_load_prog)
+    lib_rows = lib_text.all_rows()
+    for bad_p, bad_msg in lib_text.failed.items():
+        if log_fn:
+            log_fn(f"  ⚠️ 总库文件读不了，这次没有检查：{bad_p.name}（{bad_msg}）")
     is_thai_lib = is_thai_target(lang_code, str(lib_p))
 
     before_dir = out_d / "改前"
@@ -2236,15 +2503,46 @@ def run_hymn_base_ingestion_pipeline(
     after_dir.mkdir(parents=True, exist_ok=True)
     rev_dir.mkdir(parents=True, exist_ok=True)
 
-    conflicts: List[ConflictRecord] = []
+    conflicts: List[ConflictRecord] = []  # 未改，需处理
+    review: List[ConflictRecord] = []  # 已改，请核对
+    others: List[ConflictRecord] = []  # 同样的「改前」还出现在哪里（没有改）
+    done: List[ConflictRecord] = []  # 总库已经是「改后」
     applied_logs: List[List[str]] = []
-    # Map resolved library Path -> list of queued edit tasks
-    doc_tasks: Dict[Path, List[Dict[str, Any]]] = {}
+    # {总库文件: {(行, "foreign"/"en"): [改点, ...]}}
+    doc_tasks: Dict[Path, Dict[Tuple[int, str], List[Dict[str, Any]]]] = {}
+    located: List[Dict[str, Any]] = []
     fetched_sheets_count = 0
     total_edit_rows = 0
+    insert_count = 0
+    blank_after_total = 0
+
+    def _record(
+        ent: HymnSummaryEntry,
+        er: HymnEditRow,
+        side: str,
+        row: Optional[_LibRow],
+        reason: str,
+        show_closest: bool = False,
+    ) -> ConflictRecord:
+        before, after = (er.foreign_before, er.foreign_after) if side == "foreign" else (er.en_before, er.en_after)
+        cur = "" if row is None else (row.foreign if side == "foreign" else row.en)
+        snip, sim = compute_best_match_snippet(before, cur) if (show_closest and cur and before) else ("", 0.0)
+        return ConflictRecord(
+            hymn_title=ent.hymn_title,
+            article=f"{row.path.name} 第 {row.row_idx + 1} 行" if row else (ent.article_hint or "未匹配"),
+            row_number=er.row_number,
+            column_side="外文(第3列)" if side == "foreign" else "英文(第2列)",
+            sheet_name=er.sheet_name,
+            sheet_before=before,
+            sheet_after=after,
+            library_current=cur,
+            best_match_snippet=snip,
+            similarity=sim,
+            reason=reason,
+        )
 
     for idx_e, ent in enumerate(entries):
-        pct = 8.0 + (idx_e / max(1, len(entries))) * 45.0
+        pct = 25.0 + (idx_e / max(1, len(entries))) * 30.0
         if progress_fn:
             progress_fn(pct, f"正在读取诗歌改底稿 [{idx_e + 1}/{len(entries)}]：{ent.hymn_title}")
         if log_fn:
@@ -2298,78 +2596,122 @@ def run_hymn_base_ingestion_pipeline(
         eff_article_hint = ent.article_hint or (parsed_sheet.detected_article_hints[0] if parsed_sheet.detected_article_hints else "")
         eff_thai = is_thai_lib or parsed_sheet.is_thai
 
+        cand_set = set(cand_files)
+        tier_hint = set(_resolve_candidate_library_files(ent.article_hint, lib_index)) if ent.article_hint else set()
+        tiers = [t for t in (tier_hint, cand_set, set(lib_text.files)) if t]
+
+        blank_after_total += parsed_sheet.blank_after_count
+        if parsed_sheet.blank_after_count and log_fn:
+            log_fn(f"  ℹ️ 有 {parsed_sheet.blank_after_count} 行「改后」留空，按「不用改」处理")
+
+        for er in parsed_sheet.insert_rows:
+            cn_key = library_index.normalize_cn_loose(er.cn)
+            near = next((r for t in tiers for r in lib_rows if r.path in t and _cn_strong(cn_key, r)), None)
+            for side, active in (("foreign", er.has_foreign_edit), ("en", er.has_en_edit)):
+                if not active:
+                    continue
+                insert_count += 1
+                after = er.foreign_after if side == "foreign" else er.en_after
+                cur = "" if near is None else (near.foreign if side == "foreign" else near.en)
+                if find_occurrences(cur, after, is_thai=eff_thai and side == "foreign") and _is_distinctive(after):
+                    done.append(_record(ent, er, side, near, "「改前」为空；总库里已经有「改后」的文字"))
+                    continue
+                conflicts.append(_record(
+                    ent, er, side, near,
+                    "新增内容（「改前」为空），表格没写明插在哪里，未改动"
+                    + ("；总库里这句中文在左边所列位置" if near else ""),
+                ))
+
         for er in parsed_sheet.edit_rows:
             total_edit_rows += 1
-            lib_file, row_idx, match_stage = _locate_edit_row_in_library(
-                er=er,
-                candidate_files=cand_files,
-                article_hint=eff_article_hint,
-                lib_index=lib_index,
-                is_thai=eff_thai,
-            )
-            if lib_file is not None and lib_file not in cand_files:
-                cand_files = [lib_file, *cand_files]
-            if lib_file is None or row_idx < 0:
-                if er.has_foreign_edit:
-                    conflicts.append(
-                        ConflictRecord(
-                            hymn_title=ent.hymn_title,
-                            article=ent.article_hint or "未匹配",
-                            row_number=er.row_number,
-                            column_side="外文(第3列) / 篇目未匹配",
-                            sheet_name=er.sheet_name,
-                            sheet_before=er.foreign_before,
-                            sheet_after=er.foreign_after,
-                            library_current="",
-                            best_match_snippet="",
-                            similarity=0.0,
-                            reason="未在三语总库中定位到对应篇目或中文/外文段落",
-                        )
+            decs: Dict[str, _EditDecision] = {}
+            for side, active in (("foreign", er.has_foreign_edit), ("en", er.has_en_edit)):
+                if active:
+                    decs[side] = _decide_edit(er, side, tiers, lib_rows, eff_thai)
+            _align_sides(er, decs, eff_thai)
+
+            closest: Optional[_LibRow] = None
+            if any(d.status == "pending" and d.row is None for d in decs.values()):
+                known = next((d.row for d in decs.values() if d.status in ("apply", "done")), None)
+                if known is not None:
+                    closest = known
+                else:
+                    c_file, c_idx, _ = _locate_closest_row(
+                        lib_text, er=er, candidate_files=cand_files, article_hint=eff_article_hint,
+                        lib_index=lib_index, is_thai=eff_thai,
                     )
-                if er.has_en_edit:
-                    conflicts.append(
-                        ConflictRecord(
-                            hymn_title=ent.hymn_title,
-                            article=ent.article_hint or "未匹配",
-                            row_number=er.row_number,
-                            column_side="英文(第2列) / 篇目未匹配",
-                            sheet_name=er.sheet_name,
-                            sheet_before=er.en_before,
-                            sheet_after=er.en_after,
-                            library_current="",
-                            best_match_snippet="",
-                            similarity=0.0,
-                            reason="未在三语总库中定位到对应篇目或中文/英文段落",
-                        )
-                    )
+                    if c_file is not None:
+                        closest = next((r for r in lib_text.rows(c_file) if r.row_idx == c_idx), None)
+
+            for side, d in decs.items():
+                side_cn = "外文" if side == "foreign" else "英文"
+                if d.status == "apply" and d.row is not None:
+                    task = {"entry": ent, "edit_row": er, "row": d.row, "span": d.span, "review": d.review,
+                            "is_thai": eff_thai and side == "foreign", "side": side}
+                    doc_tasks.setdefault(d.row.path, {}).setdefault((d.row.row_idx, side), []).append(task)
+                    located.append(task)
+                    continue
+                if d.status == "done":
+                    done.append(_record(ent, er, side, d.row, d.reason))
+                    located.append({"entry": ent, "edit_row": er, "row": d.row, "side": side,
+                                    "is_thai": eff_thai and side == "foreign"})
+                    continue
+                row = d.row or closest
+                reason = d.reason
+                if not reason and row is None:
+                    reason = "总库里没有找到这一句的中文、英文或外文"
+                elif not reason:
+                    before = er.foreign_before if side == "foreign" else er.en_before
+                    cur = row.foreign if side == "foreign" else row.en
+                    if find_occurrences(cur, before, is_thai=eff_thai and side == "foreign", whole_word=False):
+                        reason = "「改前」只出现在别的单词中间，未改动"
+                    else:
+                        reason = f"表格「{side_cn}改前」和总库当前文本不一致，未改动"
+                conflicts.append(_record(ent, er, side, row, reason, show_closest=True))
                 if log_fn:
-                    log_fn(f"  ⚠️ 第 {er.row_number} 行未在总库定位到匹配段落，已记入异常报告。")
+                    log_fn(f"  🛑 第 {er.row_number} 行 {side_cn} 未改：{reason[:160]}")
+
+    # 同样的「改前」还出现在哪里：只列出来，不改
+    target_cells = {(t["row"].path, t["row"].row_idx, t["side"]) for t in located}
+    seen_others: Set[Tuple[str, str, str, Path, int]] = set()
+    for t in located:
+        er, side, row = t["edit_row"], t["side"], t["row"]
+        before, after = (er.foreign_before, er.foreign_after) if side == "foreign" else (er.en_before, er.en_after)
+        cn_key = library_index.normalize_cn_loose(er.cn)
+        long_enough = _is_distinctive(before)
+        for r in lib_rows:
+            key = (side, before, after, r.path, r.row_idx)
+            if key in seen_others or (r.path, r.row_idx, side) in target_cells:
                 continue
+            if not long_enough and not _cn_strong(cn_key, r):
+                continue
+            if _side_state(r.foreign if side == "foreign" else r.en, before, after, t["is_thai"])[0]:
+                seen_others.add(key)
+                others.append(_record(
+                    t["entry"], er, side, r,
+                    f"这里也有同样的「改前」，没有改。本次对应的是：{row.path.name} 第 {row.row_idx + 1} 行",
+                ))
 
-            doc_tasks.setdefault(lib_file, []).append({
-                "entry": ent,
-                "edit_row": er,
-                "row_idx": row_idx,
-                "match_stage": match_stage,
-                "is_thai": eff_thai or is_thai_target(lang_code, lib_file.name),
-            })
-
-    # Apply two-pass updates per matched library file
     updated_files: List[str] = []
     before_files: List[str] = []
     revision_files: List[str] = []
-    foreign_applied_cnt = 0
-    en_applied_cnt = 0
+    applied_cnt = {"foreign": 0, "en": 0}
     global_rev_ctr = [3000]
 
     sorted_lib_files = sorted(doc_tasks.keys(), key=lambda p: p.name.lower())
+    used_names: Set[str] = set()
     for f_idx, lib_file in enumerate(sorted_lib_files):
         pct = 55.0 + (f_idx / max(1, len(sorted_lib_files))) * 35.0
         if progress_fn:
-            progress_fn(pct, f"正在双通道安全回写 [{f_idx + 1}/{len(sorted_lib_files)}]：{lib_file.name}")
+            progress_fn(pct, f"正在写出改后稿 [{f_idx + 1}/{len(sorted_lib_files)}]：{lib_file.name}")
 
-        before_copy = docx_xml_utils.safe_join_output_file(before_dir, lib_file.name)
-        after_nm = lib_file.name if lib_file.name.startswith("改后_") else f"改后_{lib_file.name}"
+        # 总库不同子文件夹里有同名文件时，加上文件夹名，避免互相覆盖
+        out_name = lib_file.name
+        if out_name.lower() in used_names:
+            out_name = f"{lib_file.parent.name}_{out_name}"
+        used_names.add(out_name.lower())
+        before_copy = docx_xml_utils.safe_join_output_file(before_dir, out_name)
+        after_nm = out_name if out_name.startswith("改后_") else f"改后_{out_name}"
         after_copy = docx_xml_utils.safe_join_output_file(after_dir, after_nm)
         docx_xml_utils.slim_docx_file(lib_file, before_copy)
         before_files.append(str(before_copy))
@@ -2385,21 +2727,15 @@ def run_hymn_base_ingestion_pipeline(
         touched_rows: List[int] = []
         file_changed = False
 
-        tasks = doc_tasks[lib_file]
-
-        # ---- Pass 1: Foreign Col 3 (外文改前 -> 外文改后) ----
-        for task in tasks:
-            er: HymnEditRow = task["edit_row"]
-            ent: HymnSummaryEntry = task["entry"]
-            r_idx: int = task["row_idx"]
-            thai_flag: bool = task["is_thai"]
-
-            if not (0 <= r_idx < len(trs_after)):
-                continue
-            tcs_a = trs_after[r_idx].findall("w:tc", NS)
+        # 先外文（第 3 列），再英文（第 2 列）
+        for (r_idx, side), tasks in sorted(doc_tasks[lib_file].items(), key=lambda kv: (kv[0][1] != "foreign", kv[0][0])):
+            col = 2 if side == "foreign" else 1
+            tcs_a = trs_after[r_idx].findall("w:tc", NS) if 0 <= r_idx < len(trs_after) else []
             if len(tcs_a) < 3:
+                conflicts.extend(
+                    _record(t["entry"], t["edit_row"], side, t["row"], "写出时找不到这一行，未改动") for t in tasks
+                )
                 continue
-
             if r_idx not in orig_texts_by_row:
                 c2_tmp = copy.deepcopy(tcs_a[1])
                 c3_tmp = copy.deepcopy(tcs_a[2])
@@ -2409,99 +2745,51 @@ def run_hymn_base_ingestion_pipeline(
                     docx_xml_utils.get_cell_plain_text(c2_tmp),
                     docx_xml_utils.get_cell_plain_text(c3_tmp),
                 )
+            accept_all_revisions_in_cell_safe(tcs_a[col])
+            cur = docx_xml_utils.get_cell_plain_text(tcs_a[col])
 
-            if not er.has_foreign_edit:
+            # 所有位置都按原文计算，再从后往前一起替换，前一处改动不会影响后一处
+            chosen: List[Tuple[int, int, str, Dict[str, Any]]] = []
+            for t in tasks:
+                er = t["edit_row"]
+                before, after = (er.foreign_before, er.foreign_after) if side == "foreign" else (er.en_before, er.en_after)
+                span = t["span"]
+                if cur != (t["row"].foreign if side == "foreign" else t["row"].en):
+                    spans, _ = _side_state(cur, before, after, t["is_thai"])
+                    span = spans[0] if len(spans) == 1 else None
+                if span is None:
+                    conflicts.append(_record(t["entry"], er, side, t["row"], "写出时「改前」对不上，未改动", show_closest=True))
+                    continue
+                clash = next((c for c in chosen if span[0] < c[1] and c[0] < span[1]), None)
+                if clash is not None and clash[:3] == (span[0], span[1], after):
+                    done.append(_record(t["entry"], er, side, t["row"], "和表格里另一条改点完全相同，已经改过一次"))
+                elif clash is not None:
+                    conflicts.append(_record(
+                        t["entry"], er, side, t["row"],
+                        f"和表格第 {clash[3]['edit_row'].row_number} 行的改点改的是同一处文字，只执行了那一条，这条未改动",
+                    ))
+                else:
+                    chosen.append((span[0], span[1], after, t))
+
+            new_text = cur
+            for st, en, after, _ in sorted(chosen, key=lambda c: c[0], reverse=True):
+                new_text = new_text[:st] + after + new_text[en:]
+            if not chosen or not surgical_update_cell_text(tcs_a[col], new_text):
                 continue
-
-            accept_all_revisions_in_cell_safe(tcs_a[2])
-            cur_c3 = docx_xml_utils.get_cell_plain_text(tcs_a[2])
-            span3 = locate_exact_match_span(cur_c3, er.foreign_before, is_thai=thai_flag)
-            if span3 is None:
-                snip3, sim3 = compute_best_match_snippet(er.foreign_before, cur_c3)
-                conflicts.append(
-                    ConflictRecord(
-                        hymn_title=ent.hymn_title,
-                        article=lib_file.name,
-                        row_number=er.row_number,
-                        column_side="外文(第3列)",
-                        sheet_name=er.sheet_name,
-                        sheet_before=er.foreign_before,
-                        sheet_after=er.foreign_after,
-                        library_current=cur_c3,
-                        best_match_snippet=snip3,
-                        similarity=sim3,
-                        reason="表格「外文改前」与总库第3列当前文本不一致，已拦截未覆盖",
-                    )
-                )
-                if log_fn:
-                    log_fn(
-                        f"  🛑 [改前不一致拦截-外文] 《{ent.hymn_title}》第 {er.row_number} 行 -> {lib_file.name} "
-                        f"相似度 {sim3 * 100:.1f}%"
-                    )
-                continue
-
-            new_c3 = cur_c3[: span3[0]] + er.foreign_after + cur_c3[span3[1] :]
-            if surgical_update_cell_text(tcs_a[2], new_c3):
-                file_changed = True
-                foreign_applied_cnt += 1
-                if r_idx not in touched_rows:
-                    touched_rows.append(r_idx)
+            file_changed = True
+            if r_idx not in touched_rows:
+                touched_rows.append(r_idx)
+            for _, _, _, t in chosen:
+                er, ent = t["edit_row"], t["entry"]
+                before, after = (er.foreign_before, er.foreign_after) if side == "foreign" else (er.en_before, er.en_after)
+                applied_cnt[side] += 1
+                if t["review"]:
+                    review.append(_record(ent, er, side, t["row"], t["review"]))
                 applied_logs.append([
                     ent.hymn_title,
                     lib_file.name,
-                    f"第 {er.row_number} 行 / 外文(第3列)",
-                    f"已安全替换：{er.foreign_before[:40]} -> {er.foreign_after[:40]}",
-                ])
-
-        # ---- Pass 2: English Col 2 (英文改前 -> 英文改后) ----
-        for task in tasks:
-            er = task["edit_row"]
-            ent = task["entry"]
-            r_idx = task["row_idx"]
-            if not er.has_en_edit or not (0 <= r_idx < len(trs_after)):
-                continue
-            tcs_a = trs_after[r_idx].findall("w:tc", NS)
-            if len(tcs_a) < 3:
-                continue
-
-            accept_all_revisions_in_cell_safe(tcs_a[1])
-            cur_c2 = docx_xml_utils.get_cell_plain_text(tcs_a[1])
-            span2 = locate_exact_match_span(cur_c2, er.en_before, is_thai=False)
-            if span2 is None:
-                snip2, sim2 = compute_best_match_snippet(er.en_before, cur_c2)
-                conflicts.append(
-                    ConflictRecord(
-                        hymn_title=ent.hymn_title,
-                        article=lib_file.name,
-                        row_number=er.row_number,
-                        column_side="英文(第2列)",
-                        sheet_name=er.sheet_name,
-                        sheet_before=er.en_before,
-                        sheet_after=er.en_after,
-                        library_current=cur_c2,
-                        best_match_snippet=snip2,
-                        similarity=sim2,
-                        reason="表格「英文改前」与总库第2列当前文本不一致，已拦截未覆盖",
-                    )
-                )
-                if log_fn:
-                    log_fn(
-                        f"  🛑 [改前不一致拦截-英文] 《{ent.hymn_title}》第 {er.row_number} 行 -> {lib_file.name} "
-                        f"相似度 {sim2 * 100:.1f}%"
-                    )
-                continue
-
-            new_c2 = cur_c2[: span2[0]] + er.en_after + cur_c2[span2[1] :]
-            if surgical_update_cell_text(tcs_a[1], new_c2):
-                file_changed = True
-                en_applied_cnt += 1
-                if r_idx not in touched_rows:
-                    touched_rows.append(r_idx)
-                applied_logs.append([
-                    ent.hymn_title,
-                    lib_file.name,
-                    f"第 {er.row_number} 行 / 英文(第2列)",
-                    f"已安全替换：{er.en_before[:40]} -> {er.en_after[:40]}",
+                    f"第 {er.row_number} 行 / {'外文(第3列)' if side == 'foreign' else '英文(第2列)'}",
+                    f"已替换：{before[:40]} -> {after[:40]}",
                 ])
 
         # Save `改后/` and render OOXML track changes into `修订稿/`
@@ -2522,7 +2810,7 @@ def run_hymn_base_ingestion_pipeline(
                     render_diff_track_changes_into_cell(
                         tcs_r[2], orig_c3, fin_c3, author="诗歌改底稿", rev_id_counter=global_rev_ctr
                     )
-            rev_p = docx_xml_utils.safe_join_output_file(rev_dir, f"修订对比_{lib_file.name}")
+            rev_p = docx_xml_utils.safe_join_output_file(rev_dir, f"修订对比_{out_name}")
             ensure_xml_space_preserve_in_element(root_rev)
             ensure_xml_space_preserve_in_element(cmts_after)
             docx_xml_utils.save_docx_xml(before_copy, rev_p, root_rev, ns_after, comments_root=cmts_after)
@@ -2531,46 +2819,62 @@ def run_hymn_base_ingestion_pipeline(
                 log_fn(f"  ✅ 已输出改后与修订稿：{lib_file.name}（更新 {len(touched_rows)} 段）")
         else:
             if log_fn:
-                log_fn(f"  ℹ️ {lib_file.name} 未发生实际文本变更（已输出只读副本至改前/改后）")
+                log_fn(f"  ℹ️ {lib_file.name} 未发生实际文本变更")
 
     # Export mandatory conflict reports (`.xlsx` + `.docx`)
     if progress_fn:
         progress_fn(93.0, "正在生成《改前不一致异常报告》(.xlsx & .docx)...")
 
+    foreign_applied_cnt, en_applied_cnt = applied_cnt["foreign"], applied_cnt["en"]
     summary_rows_xlsx = [
         ("处理日期", eff_date),
         ("三语总库目录（只读）", str(lib_p)),
         ("解析诗歌条目数", f"{len(entries)} 首"),
         ("成功读取改底稿表格数", f"{fetched_sheets_count} 个"),
-        ("扫描有效改点总行数", f"{total_edit_rows} 行"),
-        ("成功入库 — 外文(第3列)", f"{foreign_applied_cnt} 处"),
-        ("成功入库 — 英文(第2列)", f"{en_applied_cnt} 处"),
-        ("改前不一致/异常拦截数", f"{len(conflicts)} 处"),
+        ("有效改点总行数", f"{total_edit_rows} 行"),
+        ("已改 — 外文(第3列)", f"{foreign_applied_cnt} 处"),
+        ("已改 — 英文(第2列)", f"{en_applied_cnt} 处"),
+        ("未改，需处理", f"{len(conflicts)} 处（其中新增内容共检出 {insert_count} 处）" if insert_count else f"{len(conflicts)} 处"),
+        ("已改，请核对", f"{len(review)} 处"),
+        ("其他出现位置（没有改）", f"{len(others)} 处"),
+        ("已改过，跳过", f"{len(done)} 处"),
+        ("「改后」留空，按不用改处理", f"{blank_after_total} 行"),
         ("实际更新总库篇目数", f"{len(updated_files)} 篇"),
     ]
+    if lib_text.failed:
+        summary_rows_xlsx.append(("读不了、没有检查的总库文件", "；".join(p.name for p in lib_text.failed)))
     conflict_xlsx = write_conflict_report_xlsx(
         docx_xml_utils.safe_join_output_file(out_d, "改前不一致异常报告.xlsx"),
         conflicts=conflicts,
         summary_rows=summary_rows_xlsx,
+        review=review,
+        others=others,
+        done=done,
     )
     conflict_docx = write_conflict_report_docx(
         docx_xml_utils.safe_join_output_file(out_d, "改前不一致异常报告.docx"),
         conflicts=conflicts,
         summary_lines=[f"{k}：{v}" for k, v in summary_rows_xlsx],
         applied_logs=applied_logs,
+        review=review,
+        others=others,
+        done=done,
     )
 
     if progress_fn:
         progress_fn(
             100.0,
-            f"诗歌改底稿入库完成！更新 {len(updated_files)} 篇（外文 {foreign_applied_cnt} / 英文 {en_applied_cnt}），冲突拦截 {len(conflicts)} 处。",
+            f"诗歌改底稿入库完成！更新 {len(updated_files)} 篇（外文 {foreign_applied_cnt} / 英文 {en_applied_cnt}），需处理 {len(conflicts)} 处。",
         )
     if log_fn:
         log_fn(
             f"\n🏁 诗歌改底稿入库完成！\n"
-            f"  • 更新篇目：{len(updated_files)} 篇（外文替换 {foreign_applied_cnt} 处，英文替换 {en_applied_cnt} 处）\n"
-            f"  • 改前不一致拦截：{len(conflicts)} 处\n"
-            f"  • 异常报告：{conflict_xlsx.name} / {conflict_docx.name}"
+            f"  • 更新篇目：{len(updated_files)} 篇（外文 {foreign_applied_cnt} 处，英文 {en_applied_cnt} 处）\n"
+            f"  • 未改，需处理：{len(conflicts)} 处\n"
+            f"  • 已改，请核对：{len(review)} 处\n"
+            f"  • 其他出现位置（没有改）：{len(others)} 处\n"
+            f"  • 已改过，跳过：{len(done)} 处\n"
+            f"  • 报告：{conflict_xlsx.name} / {conflict_docx.name}"
         )
 
     return {
@@ -2581,6 +2885,12 @@ def run_hymn_base_ingestion_pipeline(
         "en_applied": en_applied_cnt,
         "conflicts_count": len(conflicts),
         "conflicts": conflicts,
+        "review": review,
+        "others": others,
+        "done": done,
+        "insert_count": insert_count,
+        "blank_after_count": blank_after_total,
+        "failed_library_files": [str(p) for p in lib_text.failed],
         "updated_files": updated_files,
         "before_files": before_files,
         "revision_files": revision_files,
@@ -2590,3 +2900,34 @@ def run_hymn_base_ingestion_pipeline(
         "conflict_report_xlsx": str(conflict_xlsx),
         "conflict_report_docx": str(conflict_docx),
     }
+
+
+def self_test() -> None:
+    """Deterministic checks of the decide-where-to-edit rules (no files, no network)."""
+
+    def _row(name: str, idx: int, cn: str, foreign: str) -> _LibRow:
+        return _LibRow(
+            path=Path(name), row_idx=idx, cn=cn, cn_key=library_index.normalize_cn_loose(cn), en="", foreign=foreign
+        )
+
+    def _decide(rows: List[_LibRow], cn: str, before: str, after: str) -> _EditDecision:
+        er = HymnEditRow(
+            sheet_name="s", row_number=2, cn=cn, en_before="", en_after="",
+            foreign_before=before, foreign_after=after, has_foreign_edit=True, has_en_edit=False,
+        )
+        return _decide_edit(er, "foreign", [{r.path for r in rows}], rows, False)
+
+    cn_a, cn_b = "主的爱何等深厚长存", "清晨我们起来歌唱赞美"
+    r_a = _row("a.docx", 0, cn_a, "Profondo è l’amore del Signore")
+    r_b = _row("a.docx", 1, cn_b, "Il canto dell’amore sale al mattino")
+    cases = [
+        ("中文对得上", _decide([r_a, r_b], cn_b, "amore", "affetto"), "apply", r_b),
+        ("短词且中文对不上", _decide([r_a, r_b], "另外一句完全不同的话", "amore", "affetto"), "pending", None),
+        ("已改过", _decide([r_a], cn_a, "Profondo è l’affetto del Signore", r_a.foreign), "done", r_a),
+        ("改后包含改前", _decide([r_a], cn_a, "Profondo è l’amore", r_a.foreign), "done", r_a),
+        ("同段出现两次", _decide([_row("a.docx", 0, cn_a, "amore e amore")], cn_a, "amore", "affetto"), "pending", None),
+        ("两处都对得上", _decide([r_a, _row("b.docx", 0, cn_a, r_a.foreign)], cn_a, r_a.foreign, "Nuovo"), "pending", None),
+    ]
+    for name, got, status, row in cases:
+        if got.status != status or (row is not None and got.row is not row):
+            raise RuntimeError(f"hymn_base_ingester self-test failed: {name} -> {got}")
