@@ -51,7 +51,8 @@
         { key: "hymn_rev", title: "诗歌改点" },
         { key: "hymn_ingest", title: "诗歌改底稿" },
         { key: "movie_suite", title: "电影排查与改编稿" },
-        { key: "quality_suite", title: "术语一致性与防卡顿" }
+        { key: "quality_suite", title: "术语一致性与防卡顿" },
+        { key: "foreign_mix", title: "第三列掺杂外文检查" }
       ]
     },
     {
@@ -73,7 +74,7 @@
 
   // ---------------- Live Client State ----------------
   let S = {
-    version: "2.3.7",
+    version: "2.4.0",
     active_tab: "main",
     any_running: false,
     running_flags: {},
@@ -90,7 +91,7 @@
       languages_raw: []
     },
     subtabs: { fel: 0, ingest: 0, movie: 0, quality: 0 },
-    vars: { app: {}, ingest: {}, book_update: {}, hymn_rev: {}, hymn_ingest: {}, movie: {}, quality: {} },
+    vars: { app: {}, ingest: {}, book_update: {}, hymn_rev: {}, hymn_ingest: {}, movie: {}, quality: {}, foreign_mix: {} },
     texts: {},
     tables: { rc: [], dd: [], wc: [], fel: [], fel_split: [], hi_preview: [], sm_direct_count: 0 }
   };
@@ -1337,6 +1338,36 @@
     `;
   }
 
+  function renderForeignMixTab() {
+    return `
+      <div class="card">
+        <div class="card-hdr">
+          <div class="card-title">1. 选择定稿三语稿（中文 / 英文 / 外文）</div>
+          <div style="display:flex;gap:6px;">
+            <button type="button" class="btn btn-sm" onclick="sendAction('fm_add_files')">选择文件(多选)</button>
+            <button type="button" class="btn btn-sm" onclick="sendAction('fm_add_dir')">选择目录</button>
+          </div>
+        </div>
+        ${buildDropZone("fm_smart", "拖入定稿三语稿 .docx 或文件夹，检查第三列里有没有混进中文、英文或其他语种", "fm_add_files")}
+        <textarea class="txt" rows="4" data-text-bind="fm_inputs" data-drop-zone="fm_smart" placeholder="三语稿文件或文件夹路径（每行一个）..."></textarea>
+        <div class="form-stack" style="margin-top:9px;">
+          ${buildPathRow({ scope: "foreign_mix", label: "结果输出目录", optional: true, varName: "out_dir_var", zone: "fm_out", placeholder: "留空则放在稿件旁边的「第三列掺杂外文检查结果」文件夹...", buttons: [{ label: "选择目录", cmd: "fm_pick_out" }] })}
+        </div>
+        <div class="opts-row" style="margin-top:9px;">
+          <span class="form-label">第三列语种：</span>
+          ${buildSelect("foreign_mix", "lang_var", "lang_combos", "width:250px;")}
+          ${buildCheck("foreign_mix", "export_marked_var", "另存一份标出问题的稿件（浅红底色，原稿不改动）")}
+        </div>
+        <div class="opts-row" style="margin-top:9px;">
+          <span class="form-label">不用报的词 <span class="opt-tag">可选</span></span>
+          <input type="text" class="inp" style="flex:1;" data-var-scope="foreign_mix" data-var-name="allow_words_var" placeholder="用逗号隔开，例如：iPhone, IQ, CEO" />
+        </div>
+      </div>
+      ${buildExecCard({ primaryLabel: "开始检查第三列", primaryCmd: "fm_run", openCmd: "fm_open_out", progScope: "foreign_mix", runFlag: "foreign_mix", progVar: "progress_var", stageVar: "stage_var", pctVar: "pct_timer_var" })}
+      ${buildLogCard("foreign_mix")}
+    `;
+  }
+
   function renderSettingsTab() {
     return `
       <div class="card">
@@ -1427,6 +1458,7 @@
     hymn_ingest: renderHymnIngestTab,
     movie_suite: renderMovieSuiteTab,
     quality_suite: renderQualitySuiteTab,
+    foreign_mix: renderForeignMixTab,
     settings: renderSettingsTab
   };
 
@@ -1503,7 +1535,7 @@
     const bannerTxt = document.getElementById("updateBannerText");
     if (banner && bannerTxt) {
       if (upInfo && upInfo.has_update) {
-        bannerTxt.textContent = `发现新版本 v${upInfo.latest_version}（已支持 Ed25519 数字签名校验与自动热替换）`;
+        bannerTxt.textContent = `发现新版本 v${upInfo.latest_version}（点击即可更新）`;
         banner.classList.remove("hidden");
       } else {
         banner.classList.add("hidden");
@@ -2276,18 +2308,18 @@
 
   // 4) Software Update & Ed25519 Signature Verification Modal
   window.openUpdateModal = function () {
-    updateModalState = { phase: "checking", pct: 0, message: "正在连接 GitHub Releases 检查最新版本...", error: "" };
+    updateModalState = { phase: "checking", pct: 0, message: "正在连接谷歌云端检查最新版本...", error: "" };
     showDialogHtml("update", `
       <div class="modal-hdr">
         <h1 id="modalTitle" class="modal-title" style="display:flex;align-items:center;gap:8px;">
           <img src="../app_logo.svg" width="24" height="24" alt="" />
-          <span>软件在线更新与数字签名校验</span>
+          <span>软件在线更新</span>
         </h1>
         <button type="button" class="btn btn-sm" onclick="closeModal()">关闭</button>
       </div>
       <div class="modal-body" id="updateModalBody"></div>
       <div class="modal-foot">
-        <button id="applyUpdateBtn" type="button" class="btn btn-primary hidden" onclick="sendAction('web_apply_update')">立即下载并校验更新</button>
+        <button id="applyUpdateBtn" type="button" class="btn btn-primary hidden" onclick="sendAction('web_apply_update')">立即更新并重启</button>
         <button type="button" class="btn" autofocus onclick="closeModal()">关闭</button>
       </div>
     `, 600);
@@ -2316,11 +2348,11 @@
       statusHtml = `<div style="background:var(--ok-bg);color:var(--ok);padding:10px 12px;border-radius:8px;font-weight:600;">${esc(updateModalState.message)}</div>`;
       if (applyBtn) applyBtn.classList.add("hidden");
     } else if (info && info.has_update) {
-      statusHtml = `<div class="summary-bar" style="margin-top:0;">发现新版本 <strong>v${esc(info.latest_version)}</strong>（当前版本 v${esc(S.version)}）｜ 自动执行 SHA-256 + Ed25519 离线公钥验签</div>
+      statusHtml = `<div class="summary-bar" style="margin-top:0;">发现新版本 <strong>v${esc(info.latest_version)}</strong>（当前版本 v${esc(S.version)}）｜ 更新包签名校验通过</div>
         <div class="log-box selectable-log" style="max-height:240px;white-space:pre-wrap;">${esc(info.release_notes || "包含功能优化与稳定性改进。")}</div>`;
       if (applyBtn) {
         applyBtn.disabled = false;
-        applyBtn.classList.remove("hidden");
+        applyBtn.classList.toggle("hidden", !!info.needs_full_install);
       }
     } else {
       statusHtml = `<div style="background:var(--ok-bg);color:var(--ok);padding:12px 14px;border-radius:9px;font-weight:600;">当前已是最新版本（v${esc(S.version)}），无需更新。</div>`;

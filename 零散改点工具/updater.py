@@ -1,40 +1,32 @@
 import hashlib
-import json
 import os
 from pathlib import Path
 import platform
 import re
 import shutil
 import ssl
-import stat
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from typing import Callable, Optional, Tuple
 import urllib.error
 import urllib.parse
 import urllib.request
-import zipfile
 
 try:
-    from security_utils import create_secure_update_stagedir, ed25519_verify
+    from security_utils import ed25519_verify
 except ImportError:
-    create_secure_update_stagedir = None
     ed25519_verify = None  # type: ignore[assignment]
 
-APP_VERSION = "2.3.7"
-GITHUB_REPO = "zcnz2026/TranslationTools"
+import code_patch
+
+APP_VERSION = "2.4.0"
 
 ZIP_ASSET_NAME = "ScatteredRevisionTool-Windows-x64.zip"
 MAC_ARM64_ZIP_ASSET_NAME = "ScatteredRevisionTool-macOS-arm64.zip"
 MAC_X64_ZIP_ASSET_NAME = "ScatteredRevisionTool-macOS-x64.zip"
-MAC_APP_BUNDLE_NAME = "零散改点整理工具.app"
-SHA256_ASSET_NAME = "SHA256SUMS.txt"
-SHA256_SIG_ASSET_NAME = "SHA256SUMS.txt.sig"
-RELEASE_SIGNING_PUBLIC_KEY_HEX = "c95c66f947f8c0480fdfd49584c6964d481a31dc94ddd827354217f45536cd4a"
-EXE_ENTRY_NAME = "零散改点整理工具.exe"
+RELEASE_SIGNING_PUBLIC_KEY_HEX = code_patch.UPDATE_PUBLIC_KEY_HEX
 HELPER_EXE_SUFFIX = "_update_helper.exe"
 
 
@@ -42,7 +34,7 @@ def get_platform_zip_asset_name(
     sys_platform: Optional[str] = None,
     machine: Optional[str] = None,
 ) -> str:
-    """Return the GitHub Release ZIP asset filename matching the current OS and CPU architecture."""
+    """Return the full-install ZIP filename matching the current OS and CPU architecture."""
     plat = (sys_platform or sys.platform).lower()
     if plat == "darwin":
         arch = (machine or platform.machine() or "").strip().lower()
@@ -51,42 +43,26 @@ def get_platform_zip_asset_name(
         return MAC_X64_ZIP_ASSET_NAME
     return ZIP_ASSET_NAME
 
-MAX_RELEASE_JSON_BYTES = 2 * 1024 * 1024     # 2 MB upper bound for GitHub release metadata
-MAX_UPDATE_ZIP_BYTES = 250 * 1024 * 1024     # 250 MB upper bound for portable ZIP download
-MAX_EXTRACTED_EXE_BYTES = 300 * 1024 * 1024  # 300 MB upper bound for extracted EXE
-
-_ALLOWED_EXACT_HOSTS = frozenset({
-    "github.com",
-    "api.github.com",
-    "githubusercontent.com",
-})
-_ALLOWED_HOST_SUFFIXES = (
-    ".github.com",
-    ".githubusercontent.com",
-)
+_DRIVE_HOST = "drive.usercontent.google.com"
+_ALLOWED_UPDATE_HOSTS = frozenset({"drive.google.com", _DRIVE_HOST})
+_ALLOWED_UPDATE_HOST_SUFFIXES = (".googleusercontent.com",)
 
 _SEMVER_RE = re.compile(
     r"^\s*[vV]?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:\.(\d+))?(?:[-+]([0-9A-Za-z.-]+))?\s*$"
 )
 _SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$")
 
-_ARCHIVE_TEMP_PART_PATTERNS = (
-    re.compile(r"(?i)^temp\d+_.*\.zip$"),
-    re.compile(r"(?i)^rar\$ex"),
-    re.compile(r"(?i)^7z[oe][0-9a-f]+"),
-    re.compile(r"(?i)^bnz\.[0-9a-f]+"),
-    re.compile(r"(?i)^wz[0-9a-f]{4,}$"),
-)
 
-
-def validate_github_https_url(url: str) -> str:
-    """Ensure update URLs strictly use HTTPS and belong to GitHub / GitHubUserContent domains."""
+def validate_update_https_url(url: str) -> str:
+    """Ensure update URLs strictly use HTTPS and belong to Google Drive download hosts."""
     clean = (url or "").strip()
     parsed = urllib.parse.urlsplit(clean)
     host = (parsed.hostname or "").lower().rstrip(".")
     if parsed.scheme != "https" or not host:
-        raise ValueError(f"已拦截非安全的更新地址（仅允许 HTTPS GitHub 官方域名）：{url!r}")
-    if host not in _ALLOWED_EXACT_HOSTS and not any(host.endswith(sfx) for sfx in _ALLOWED_HOST_SUFFIXES):
+        raise ValueError(f"已拦截非安全的更新地址（仅允许 HTTPS）：{url!r}")
+    if host not in _ALLOWED_UPDATE_HOSTS and not host.endswith(_ALLOWED_UPDATE_HOST_SUFFIXES):
+        if host == "accounts.google.com":
+            raise ValueError("云端更新包没有开放“知道链接的人可查看”，请联系发布人。")
         raise ValueError(f"已拦截非受信任的更新域名：{host!r}")
     return clean
 
@@ -208,14 +184,14 @@ def verify_release_sha256sums_signature(
         raise ValueError("更新包 Ed25519 数字签名校验失败（疑似文件被篡改或版本重放），已安全拦截自动更新！")
 
 
-class _SafeGitHubRedirectHandler(urllib.request.HTTPRedirectHandler):
+class _SafeUpdateRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         resolved_url = urllib.parse.urljoin(req.full_url, newurl)
-        validate_github_https_url(resolved_url)
+        validate_update_https_url(resolved_url)
         return super().redirect_request(req, fp, code, msg, headers, resolved_url)
 
 
-def _build_github_opener(use_system_proxy: bool = True) -> urllib.request.OpenerDirector:
+def _build_update_opener(use_system_proxy: bool = True) -> urllib.request.OpenerDirector:
     try:
         from ai_client import create_verified_ssl_context
 
@@ -232,28 +208,28 @@ def _build_github_opener(use_system_proxy: bool = True) -> urllib.request.Opener
     return urllib.request.build_opener(
         proxy_handler,
         urllib.request.HTTPSHandler(context=ctx),
-        _SafeGitHubRedirectHandler(),
+        _SafeUpdateRedirectHandler(),
     )
 
 
 def _open_with_proxy_fallback(req: urllib.request.Request, timeout: float):
-    validate_github_https_url(req.full_url)
+    validate_update_https_url(req.full_url)
     try:
         from ai_client import open_url_with_proxy_resilience
         return open_url_with_proxy_resilience(
             req,
             timeout=timeout,
-            redirect_handler=_SafeGitHubRedirectHandler(),
+            redirect_handler=_SafeUpdateRedirectHandler(),
         )
     except ImportError:
         pass
     try:
-        opener = _build_github_opener(use_system_proxy=True)
+        opener = _build_update_opener(use_system_proxy=True)
         return opener.open(req, timeout=timeout)
     except urllib.error.HTTPError:
         raise
     except urllib.error.URLError:
-        opener_direct = _build_github_opener(use_system_proxy=False)
+        opener_direct = _build_update_opener(use_system_proxy=False)
         return opener_direct.open(req, timeout=timeout)
 
 
@@ -262,147 +238,106 @@ def _user_agent_header(version_str: str = APP_VERSION) -> str:
     return f"ScatteredRevisionTool/{v}"
 
 
-def check_for_updates(current_version: str = APP_VERSION, timeout: float = 8.0) -> dict:
-    """
-    Query GitHub Releases API for the latest published release of `GITHUB_REPO`.
-    """
-    cur_clean = normalize_version_str(current_version or APP_VERSION)
-    api_url = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
-    validate_github_https_url(api_url)
+_last_package: Optional[code_patch.CodePackage] = None
 
+
+def _download_package(
+    progress_fn: Optional[Callable[[float, str], None]] = None,
+    timeout: float = 20.0,
+) -> code_patch.CodePackage:
+    """从谷歌云端下载更新包并验签。"""
+    file_id = code_patch.UPDATE_DRIVE_FILE_ID.strip()
+    if not file_id:
+        raise RuntimeError("更新地址尚未设置，请联系发布人。")
+    query = urllib.parse.urlencode({"id": file_id, "export": "download", "confirm": "t"})
     req = urllib.request.Request(
-        api_url,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "User-Agent": _user_agent_header(APP_VERSION),
-        },
+        f"https://{_DRIVE_HOST}/download?{query}",
+        headers={"User-Agent": _user_agent_header(APP_VERSION), "Cache-Control": "no-cache"},
         method="GET",
     )
-
+    limit = code_patch.MAX_PACKAGE_BYTES
+    buf = bytearray()
     try:
         with _open_with_proxy_fallback(req, timeout=timeout) as resp:
-            raw_bytes = resp.read(MAX_RELEASE_JSON_BYTES + 1)
+            cl = (resp.headers.get("Content-Length") or "").strip()
+            total = int(cl) if cl.isdigit() else 0
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                buf += chunk
+                if len(buf) > limit:
+                    raise ValueError("更新包体积超过上限，已停止更新。")
+                if progress_fn:
+                    frac = min(1.0, len(buf) / total) if total else 0.5
+                    progress_fn(5.0 + frac * 75.0, f"正在下载更新包：{len(buf) / 1048576:.1f} MB...")
     except urllib.error.HTTPError as he:
-        try:
-            he.close()
-        except Exception:
-            pass
-        raise RuntimeError(f"检查更新失败：GitHub 接口返回 HTTP {he.code}。") from he
+        code = he.code
+        he.close()
+        if code in (401, 403, 404):
+            raise RuntimeError(f"无法下载云端更新包（HTTP {code}），文件可能已移动或没有开放查看权限，请联系发布人。") from he
+        raise RuntimeError(f"谷歌云端返回错误（HTTP {code}），请稍后再试。") from he
+    except ValueError:
+        raise
     except Exception as ex:
-        raise RuntimeError(f"检查更新失败：无法连接 GitHub 服务器（{str(ex).splitlines()[0]}）。") from ex
+        reason = (str(ex).splitlines() or [ex.__class__.__name__])[0]
+        raise RuntimeError(f"无法连接谷歌云端（{reason}）。") from ex
 
-    if len(raw_bytes) > MAX_RELEASE_JSON_BYTES:
-        raise RuntimeError("检查更新失败：版本元数据体积超出安全上限。")
+    raw = bytes(buf)
+    if raw[:512].lstrip()[:1] == b"<":
+        raise RuntimeError("谷歌云端返回的是网页而不是更新包，可能是查看权限没开或下载次数过多，请稍后再试或联系发布人。")
+    return code_patch.parse_package(raw)
 
-    data = json.loads(raw_bytes.decode("utf-8"))
-    tag_name = str(data.get("tag_name") or "").strip()
-    latest_clean = normalize_version_str(tag_name) if tag_name else cur_clean
-    release_notes = str(data.get("body") or "").strip()
-    html_url = str(data.get("html_url") or f"https://github.com/{GITHUB_REPO}/releases").strip()
-    if html_url:
-        validate_github_https_url(html_url)
 
-    target_zip_name = get_platform_zip_asset_name()
-    zip_url = ""
-    sha256_url = ""
-    sha256_sig_url = ""
-    for asset in data.get("assets") or []:
-        if not isinstance(asset, dict):
-            continue
-        aname = str(asset.get("name") or "").strip()
-        dl_url = str(asset.get("browser_download_url") or "").strip()
-        if not aname or not dl_url:
-            continue
+def check_for_updates(current_version: str = APP_VERSION, timeout: float = 20.0) -> dict:
+    """下载云端更新包（约 3 MB）、验签，并与当前版本比较。"""
+    global _last_package
+    cur_clean = normalize_version_str(current_version or APP_VERSION)
+    pkg = _download_package(timeout=timeout)
+    has_upd = is_newer_version(pkg.version, cur_clean)
+    _last_package = pkg if has_upd else None
+    notes = str(pkg.manifest.get("notes") or "").strip()
+    needs_full = False
+    if has_upd:
         try:
-            validate_github_https_url(dl_url)
-        except ValueError:
-            continue
-        if aname.lower() == target_zip_name.lower():
-            zip_url = dl_url
-        elif aname.lower() == SHA256_ASSET_NAME.lower():
-            sha256_url = dl_url
-        elif aname.lower() == SHA256_SIG_ASSET_NAME.lower():
-            sha256_sig_url = dl_url
-
-    has_upd = is_newer_version(latest_clean, cur_clean)
+            code_patch.check_compatible(pkg)
+        except code_patch.NeedsFullInstall as ex:
+            needs_full = True
+            notes = f"{ex}请向发布人索取完整安装包。\n\n{notes}"
+        if code_patch.was_rolled_back(pkg.version):
+            notes = f"注意：这个版本上次在本机启动失败，已自动退回。可以再试一次；如果仍然失败，请联系发布人。\n\n{notes}"
     return {
         "has_update": has_upd,
+        "needs_full_install": needs_full,
         "current_version": cur_clean,
-        "latest_version": latest_clean,
-        "release_notes": release_notes,
-        "html_url": html_url,
-        "asset_name": target_zip_name,
-        "zip_url": zip_url,
-        "sha256_url": sha256_url,
-        "sha256_sig_url": sha256_sig_url,
+        "latest_version": pkg.version,
+        "release_notes": notes,
     }
 
 
-def _validate_and_extract_exe_from_zip(zip_path: Path, stage_dir: Path) -> Path:
-    """
-    Validate ZIP entries against Zip Slip & Zip Bomb attacks, and extract ONLY `零散改点整理工具.exe`
-    directly into `stage_dir / EXE_ENTRY_NAME`.
-    """
-    target_info = None
-    total_uncompressed = 0
-
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        for info in zf.infolist():
-            fname = info.filename
-            if "\x00" in fname or fname.startswith(("/", "\\")) or ":" in fname:
-                raise ValueError(f"更新压缩包含有不安全的路径条目：{fname!r}")
-            parts = fname.replace("\\", "/").split("/")
-            if ".." in parts:
-                raise ValueError(f"检测到 Zip Slip 路径穿越风险，已拦截更新包条目：{fname!r}")
-            if info.file_size < 0 or info.file_size > MAX_EXTRACTED_EXE_BYTES:
-                raise ValueError(f"更新压缩包内文件体积异常：{fname!r}")
-            total_uncompressed += info.file_size
-            if total_uncompressed > MAX_EXTRACTED_EXE_BYTES * 2:
-                raise ValueError("更新压缩包解压总大小超出安全上限。")
-
-            if not info.is_dir() and parts[-1] == EXE_ENTRY_NAME:
-                target_info = info
-
-        if target_info is None:
-            raise ValueError(f"更新包中未找到主程序文件：{EXE_ENTRY_NAME}")
-
-        staged_exe = (stage_dir / EXE_ENTRY_NAME).resolve()
-        if staged_exe.parent != stage_dir.resolve():
-            raise ValueError("提取目标路径校验失败。")
-
-        written = 0
-        with zf.open(target_info, "r") as src_fp, open(staged_exe, "wb") as dst_fp:
-            while True:
-                chunk = src_fp.read(256 * 1024)
-                if not chunk:
-                    break
-                written += len(chunk)
-                if written > MAX_EXTRACTED_EXE_BYTES:
-                    raise ValueError("主程序解压体积超出安全上限。")
-                dst_fp.write(chunk)
-
-    with open(staged_exe, "rb") as f_chk:
-        magic = f_chk.read(2)
-    if magic != b"MZ":
-        raise ValueError("提取的更新程序不是合法的 Windows 可执行文件 (PE MZ)。")
-
-    return staged_exe
-
-
-def _check_not_running_inside_archive_temp(target_exe: Path) -> None:
-    """Detect when a user double-clicked the EXE directly inside WinRAR/7-Zip/Explorer ZIP preview."""
-    try:
-        resolved = target_exe.resolve()
-        temp_root = Path(tempfile.gettempdir()).resolve()
-        rel_parts = resolved.relative_to(temp_root).parts
-    except Exception:
-        return
-    for part in rel_parts[:-1]:
-        if any(rx.search(part) for rx in _ARCHIVE_TEMP_PART_PATTERNS):
-            raise ValueError(
-                "检测到您当前是直接在压缩包临时目录中打开的程序！\n"
-                "请先将压缩包完整解压到桌面或普通文件夹后再运行软件，否则更新无法写回原压缩包。"
-            )
+def download_and_apply_update(
+    update_info: dict,
+    progress_fn: Optional[Callable[[float, str], None]] = None,
+    timeout: float = 30.0,
+) -> dict:
+    """安装检查更新时下载并验签过的更新包；重启后生效。"""
+    if not isinstance(update_info, dict):
+        raise ValueError("更新信息格式无效。")
+    wanted = normalize_version_str(str(update_info.get("latest_version") or ""))
+    pkg = _last_package
+    if pkg is None or pkg.version != wanted:
+        pkg = _download_package(progress_fn=progress_fn, timeout=timeout)
+    if not is_newer_version(pkg.version, APP_VERSION):
+        raise ValueError("云端更新包不比当前版本新，无需更新。")
+    if progress_fn:
+        progress_fn(85.0, "签名校验通过，正在保存更新...")
+    if not bool(getattr(sys, "frozen", False)):
+        code_patch.check_compatible(pkg)
+        return {"ready_to_restart": False, "version": pkg.version}
+    code_patch.install_package(pkg)
+    if progress_fn:
+        progress_fn(100.0, "更新完成，正在重启软件...")
+    return {"ready_to_restart": True, "version": pkg.version}
 
 
 def _build_clean_relaunch_env() -> dict:
@@ -506,335 +441,3 @@ def run_finish_update_mode(target_exe_arg: str) -> int:
         close_fds=True,
     )
     return 0
-
-
-def _find_running_macos_app_bundle(exe_path: Path) -> Optional[Path]:
-    """Locate the enclosing `.app` bundle path when running frozen on macOS."""
-    try:
-        resolved = exe_path.resolve()
-    except Exception:
-        resolved = exe_path
-    for p in (resolved, *resolved.parents):
-        if p.name.lower().endswith(".app"):
-            return p
-    return None
-
-
-def _check_macos_app_writable(app_bundle: Path) -> None:
-    s = str(app_bundle)
-    if s.startswith("/Volumes/") or "/AppTranslocation/" in s:
-        raise ValueError(
-            "检测到程序当前在只读磁盘镜像或 macOS 系统隔离临时目录中运行！\n"
-            f"请先将「{MAC_APP_BUNDLE_NAME}」拖入「应用程序 (Applications)」或桌面文件夹后再执行自动更新。"
-        )
-
-
-def _validate_and_extract_macos_app_from_zip(zip_path: Path, stage_dir: Path) -> Path:
-    """Validate macOS ZIP archive safety (including symlink targets) and extract `零散改点整理工具.app`."""
-    total_uncompressed = 0
-    max_bundle_bytes = MAX_EXTRACTED_EXE_BYTES * 3
-    extract_dir = (stage_dir / "mac_extract").resolve()
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        for info in zf.infolist():
-            fname = info.filename
-            if "\x00" in fname or fname.startswith(("/", "\\")) or ":" in fname:
-                raise ValueError(f"更新压缩包含有不安全的路径条目：{fname!r}")
-            norm_rel = fname.replace("\\", "/")
-            parts = norm_rel.split("/")
-            if ".." in parts:
-                raise ValueError(f"检测到 Zip Slip 路径穿越风险，已拦截更新包条目：{fname!r}")
-            if info.file_size < 0 or info.file_size > MAX_EXTRACTED_EXE_BYTES:
-                raise ValueError(f"更新压缩包内文件体积异常：{fname!r}")
-            total_uncompressed += info.file_size
-            if total_uncompressed > max_bundle_bytes:
-                raise ValueError("更新压缩包解压总大小超出安全上限。")
-
-            unix_mode = (info.external_attr >> 16) & 0xFFFF
-            if stat.S_ISLNK(unix_mode):
-                if info.file_size > 4096:
-                    raise ValueError(f"更新压缩包内符号链接目标长度异常：{fname!r}")
-                with zf.open(info, "r") as lfp:
-                    raw_target = lfp.read(4097)
-                if len(raw_target) > 4096 or b"\x00" in raw_target:
-                    raise ValueError(f"更新压缩包内符号链接目标非法：{fname!r}")
-                link_target = raw_target.decode("utf-8", errors="strict").strip()
-                if not link_target or link_target.startswith(("/", "\\")) or ":" in link_target:
-                    raise ValueError(f"检测到指向外部绝对路径的符号链接，已拦截：{fname!r} -> {link_target!r}")
-                entry_parent = Path(*[p for p in parts[:-1] if p and p != "."])
-                norm_target = Path(os.path.normpath(str(extract_dir / entry_parent / link_target)))
-                if norm_target != extract_dir and extract_dir not in norm_target.parents:
-                    raise ValueError(f"检测到符号链接逃逸解压目录风险，已拦截：{fname!r} -> {link_target!r}")
-
-    extract_dir.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        ["/usr/bin/ditto", "-x", "-k", str(zip_path), str(extract_dir)],
-        check=True,
-        timeout=120,
-    )
-
-    for root_w, dirs_w, files_w in os.walk(extract_dir, followlinks=False):
-        for entry_nm in (*dirs_w, *files_w):
-            cand_p = Path(root_w) / entry_nm
-            if cand_p.is_symlink():
-                resolved_t = Path(os.path.normpath(str(cand_p.parent / os.readlink(cand_p))))
-                if resolved_t != extract_dir and extract_dir not in resolved_t.parents:
-                    raise ValueError(f"解压后发现越界符号链接，已中止更新：{cand_p}")
-
-    staged_app = extract_dir / MAC_APP_BUNDLE_NAME
-    if not staged_app.is_dir():
-        found_apps = list(extract_dir.glob(f"*/{MAC_APP_BUNDLE_NAME}")) + list(extract_dir.glob("*.app"))
-        if found_apps:
-            staged_app = found_apps[0]
-    macos_bin_dir = staged_app / "Contents" / "MacOS"
-    if not staged_app.is_dir() or not macos_bin_dir.is_dir():
-        raise ValueError(f"macOS 更新包中未找到合法的应用程序包：{MAC_APP_BUNDLE_NAME}")
-
-    try:
-        subprocess.run(["/usr/bin/xattr", "-cr", str(staged_app)], check=False, timeout=30)
-    except Exception:
-        pass
-    return staged_app
-
-
-def download_and_apply_update(
-    update_info: dict,
-    progress_fn: Optional[Callable[[float, str], None]] = None,
-    timeout: float = 30.0,
-) -> dict:
-    """
-    Download release ZIP, strictly enforce SHA-256 verification against `SHA256SUMS.txt`
-    (fail-closed), and apply native platform self-update (Windows `.exe` helper or macOS `.app` bundle).
-    """
-    if not isinstance(update_info, dict):
-        raise ValueError("更新信息格式无效。")
-
-    is_macos = sys.platform == "darwin"
-    is_frozen = bool(getattr(sys, "frozen", False))
-    if is_frozen:
-        if is_macos:
-            cur_app_chk = _find_running_macos_app_bundle(Path(sys.executable))
-            if cur_app_chk is not None:
-                _check_macos_app_writable(cur_app_chk)
-        else:
-            _check_not_running_inside_archive_temp(Path(sys.executable))
-
-    target_zip_name = str(update_info.get("asset_name") or get_platform_zip_asset_name()).strip()
-    zip_url = str(update_info.get("zip_url") or "").strip()
-    sha256_url = str(update_info.get("sha256_url") or "").strip()
-    sha256_sig_url = str(update_info.get("sha256_sig_url") or "").strip()
-    html_url = str(update_info.get("html_url") or f"https://github.com/{GITHUB_REPO}/releases").strip()
-    latest_ver = normalize_version_str(str(update_info.get("latest_version") or ""))
-
-    if not zip_url:
-        plat_label = "macOS" if is_macos else "Windows"
-        raise ValueError(f"当前新版本 (v{latest_ver}) 尚未包含 {plat_label} 更新包附件 ({target_zip_name})。")
-    if not sha256_url:
-        raise ValueError(f"当前新版本 (v{latest_ver}) 缺少官方安全校验文件 ({SHA256_ASSET_NAME})，已拒绝自动更新。")
-    if RELEASE_SIGNING_PUBLIC_KEY_HEX and not sha256_sig_url:
-        raise ValueError(
-            f"当前新版本 (v{latest_ver}) 缺少官方 Ed25519 数字签名文件 ({SHA256_SIG_ASSET_NAME})，已安全拒绝自动更新。"
-        )
-    validate_github_https_url(zip_url)
-    validate_github_https_url(sha256_url)
-    if sha256_sig_url:
-        validate_github_https_url(sha256_sig_url)
-    if html_url:
-        validate_github_https_url(html_url)
-
-    if callable(create_secure_update_stagedir):
-        stage_dir = create_secure_update_stagedir()
-    else:
-        stage_dir = Path(tempfile.mkdtemp(prefix="scattered_rev_update_")).resolve()
-    zip_path = stage_dir / target_zip_name
-
-    try:
-        if progress_fn:
-            progress_fn(3.0, "正在获取官方 SHA-256 校验清单与 Ed25519 数字签名...")
-        req_sha = urllib.request.Request(
-            sha256_url,
-            headers={"User-Agent": _user_agent_header(APP_VERSION)},
-            method="GET",
-        )
-        with _open_with_proxy_fallback(req_sha, timeout=timeout) as resp_sha:
-            sums_raw = resp_sha.read(65536).decode("utf-8", errors="replace")
-
-        if RELEASE_SIGNING_PUBLIC_KEY_HEX:
-            req_sig = urllib.request.Request(
-                sha256_sig_url,
-                headers={"User-Agent": _user_agent_header(APP_VERSION)},
-                method="GET",
-            )
-            with _open_with_proxy_fallback(req_sig, timeout=timeout) as resp_sig:
-                sig_raw = resp_sig.read(8192).decode("utf-8", errors="replace")
-            verify_release_sha256sums_signature(sums_raw, sig_raw, latest_ver)
-
-        expected_zip_sha = parse_sha256sums(sums_raw, target_zip_name)
-        expected_exe_sha = "" if is_macos else parse_sha256sums(sums_raw, EXE_ENTRY_NAME)
-        if not expected_zip_sha:
-            raise ValueError(f"SHA256SUMS.txt 中未找到更新包 ({target_zip_name}) 的校验值，已安全中止。")
-        if not is_macos and not expected_exe_sha:
-            raise ValueError("SHA256SUMS.txt 中未找到主程序的 SHA-256 校验值，已安全中止。")
-
-        if progress_fn:
-            progress_fn(6.0, f"正在下载更新包 v{latest_ver} ({target_zip_name})...")
-
-        req_zip = urllib.request.Request(
-            zip_url,
-            headers={"User-Agent": _user_agent_header(APP_VERSION)},
-            method="GET",
-        )
-        hasher = hashlib.sha256()
-        downloaded = 0
-        with _open_with_proxy_fallback(req_zip, timeout=timeout) as resp_zip, open(zip_path, "wb") as fp_out:
-            cl_header = resp_zip.headers.get("Content-Length", "").strip()
-            total_bytes = int(cl_header) if cl_header.isdigit() and int(cl_header) > 0 else 0
-            if total_bytes > MAX_UPDATE_ZIP_BYTES:
-                raise ValueError("更新包体积超过安全上限，已中止下载。")
-
-            while True:
-                chunk = resp_zip.read(65536)
-                if not chunk:
-                    break
-                downloaded += len(chunk)
-                if downloaded > MAX_UPDATE_ZIP_BYTES:
-                    raise ValueError("更新包下载体积超过安全上限，已中止。")
-                fp_out.write(chunk)
-                hasher.update(chunk)
-                if progress_fn:
-                    mb_done = downloaded / (1024 * 1024)
-                    if total_bytes > 0:
-                        frac = min(1.0, downloaded / total_bytes)
-                        mb_tot = total_bytes / (1024 * 1024)
-                        progress_fn(
-                            6.0 + frac * 76.0,
-                            f"正在下载更新包：{mb_done:.1f} / {mb_tot:.1f} MB ({frac * 100:.0f}%)...",
-                        )
-                    else:
-                        approx_frac = min(0.95, downloaded / (20 * 1024 * 1024))
-                        progress_fn(6.0 + approx_frac * 76.0, f"正在下载更新包：已下载 {mb_done:.1f} MB...")
-
-        if downloaded == 0:
-            raise ValueError("下载的更新包为空文件。")
-
-        actual_zip_sha = hasher.hexdigest().lower()
-        if progress_fn:
-            progress_fn(85.0, "正在校验更新包完整性与安全性 (SHA-256)...")
-        if actual_zip_sha != expected_zip_sha:
-            raise ValueError(
-                f"更新包 SHA-256 校验失败（期望 {expected_zip_sha[:12]}...，实际 {actual_zip_sha[:12]}...），已中止更新！"
-            )
-
-        if is_macos:
-            if progress_fn:
-                progress_fn(91.0, f"正在解压并验证新版 macOS 应用包 ({MAC_APP_BUNDLE_NAME})...")
-            staged_app = _validate_and_extract_macos_app_from_zip(zip_path, stage_dir)
-            try:
-                zip_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-
-            cur_app = _find_running_macos_app_bundle(Path(sys.executable)) if is_frozen else None
-            if is_frozen and cur_app is not None:
-                _check_macos_app_writable(cur_app)
-                backup_app = cur_app.with_name(cur_app.name + ".old")
-                if progress_fn:
-                    progress_fn(96.0, "正在替换本地应用程序包...")
-                try:
-                    if backup_app.exists():
-                        shutil.rmtree(backup_app, ignore_errors=True)
-                    shutil.move(str(cur_app), str(backup_app))
-                    try:
-                        shutil.move(str(staged_app), str(cur_app))
-                    except Exception:
-                        if backup_app.exists() and not cur_app.exists():
-                            shutil.move(str(backup_app), str(cur_app))
-                        raise
-                    shutil.rmtree(backup_app, ignore_errors=True)
-                except PermissionError as pe:
-                    raise PermissionError(
-                        f"当前应用所在目录（{cur_app.parent}）没有写入权限，无法直接自动替换。\n"
-                        "请将应用移至桌面或具有写入权限的文件夹后重试，或点击「打开 GitHub 发布页」手动下载替换。"
-                    ) from pe
-
-                shutil.rmtree(stage_dir, ignore_errors=True)
-                if progress_fn:
-                    progress_fn(100.0, "更新完成，正在启动新版 macOS 应用程序...")
-                clean_env = _build_clean_relaunch_env()
-                subprocess.Popen(
-                    ["/usr/bin/open", "-n", str(cur_app)],
-                    env=clean_env,
-                    close_fds=True,
-                )
-                return {
-                    "ready_to_restart": True,
-                    "staged_exe": str(cur_app),
-                    "html_url": html_url,
-                }
-
-            if progress_fn:
-                progress_fn(100.0, f"当前为源码运行模式，新版 macOS 应用已提取至：{staged_app}")
-            return {
-                "ready_to_restart": False,
-                "staged_exe": str(staged_app),
-                "html_url": html_url,
-            }
-
-        if progress_fn:
-            progress_fn(91.0, f"正在安全提取新版主程序 ({EXE_ENTRY_NAME})...")
-        staged_exe = _validate_and_extract_exe_from_zip(zip_path, stage_dir)
-
-        actual_exe_sha = compute_file_sha256(staged_exe)
-        if actual_exe_sha != expected_exe_sha:
-            raise ValueError("解压后的主程序 SHA-256 校验不匹配，已安全中止更新！")
-
-        try:
-            zip_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-
-        if is_frozen:
-            target_exe = Path(sys.executable).resolve()
-            helper_exe = target_exe.parent / f"{target_exe.stem}{HELPER_EXE_SUFFIX}"
-            if progress_fn:
-                progress_fn(96.0, "正在写入新版程序并校验完整性...")
-            try:
-                shutil.copy2(staged_exe, helper_exe)
-            except PermissionError as pe:
-                raise PermissionError(
-                    f"当前程序所在目录（{target_exe.parent}）需要管理员写入权限，无法直接写入新版本。\n"
-                    "请将软件文件夹移至桌面或普通磁盘目录后重试，或点击「打开 GitHub 发布页」手动下载覆盖。"
-                ) from pe
-
-            if compute_file_sha256(helper_exe) != expected_exe_sha:
-                helper_exe.unlink(missing_ok=True)
-                raise ValueError("写入本地目录的新版程序 SHA-256 校验异常，已安全中止。")
-
-            shutil.rmtree(stage_dir, ignore_errors=True)
-
-            if progress_fn:
-                progress_fn(99.0, "正在启动新版程序完成自动替换...")
-            clean_env = _build_clean_relaunch_env()
-            subprocess.Popen(
-                [str(helper_exe), "--finish-update", str(target_exe)],
-                cwd=str(target_exe.parent),
-                env=clean_env,
-                close_fds=True,
-            )
-            if progress_fn:
-                progress_fn(100.0, "更新就绪，正在自动重启至新版本...")
-            return {
-                "ready_to_restart": True,
-                "staged_exe": str(helper_exe),
-                "html_url": html_url,
-            }
-
-        if progress_fn:
-            progress_fn(100.0, f"当前为源码运行模式，新版 EXE 已下载提取至：{staged_exe}")
-        return {
-            "ready_to_restart": False,
-            "staged_exe": str(staged_exe),
-            "html_url": html_url,
-        }
-    except Exception:
-        shutil.rmtree(stage_dir, ignore_errors=True)
-        raise

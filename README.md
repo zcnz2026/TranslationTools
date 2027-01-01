@@ -28,7 +28,10 @@ TranslationTools/
     ├── word_counter.py                  # 第 2 列英文单词统计（3 种命名模式、0 词自动省略、同步更新顶部说明行）
     ├── fellowship_processor.py          # 分part稿整理/合并引擎（多文件/单文件多Part合并、蓝/红/粗细同步、语系字体）
     ├── lang_registry.py                 # 多语种常用置顶(★)/最近使用(⏱)排序与《各语系字体》标准字号注册表
-    ├── updater.py                       # GitHub Releases 自动检测更新、SHA-256 校验与保留配置无感热替换重启
+    ├── updater.py                       # 从谷歌云端检查并下载小更新包
+    ├── code_patch.py                    # 小更新包的验签、加载与启动失败自动退回
+    ├── launcher.py                      # 安装包入口（先加载更新包，再启动软件）
+    ├── 更新说明.md                       # 每一版的更新内容，会显示在更新窗口里
     ├── win_dnd.py                       # 原生 Win32 文件与文件夹全局拖拽引擎（纯标准库 ctypes）
     ├── security_utils.py                # Windows DPAPI 加密存储、每次运行独立临时工作目录、脱敏日志与安全防护
     ├── languages.json                   # 外置多语种、常用置顶与标准字体配置文件
@@ -66,7 +69,12 @@ TranslationTools/
 
 ### 0. 免安装直接下载 & 软件内自动更新
 
-直接前往本仓库 [**Releases 页面**](https://github.com/zcnz2026/TranslationTools/releases) 下载 `ScatteredRevisionTool-Windows-x64.zip`，解压后双击 `零散改点整理工具.exe` 即可运行。后续版本可直接点击软件左下角 **「检查软件更新」** 一键完成 SHA-256 校验下载与自动替换重启（本机 API Key 与语种配置完整保留）。
+直接前往本仓库 [**Releases 页面**](https://github.com/zcnz2026/TranslationTools/releases) 下载 `ScatteredRevisionTool-Windows-x64.zip`，解压后双击 `零散改点整理工具.exe` 即可运行。后续版本可直接点击软件左下角 **「检查软件更新」** 从谷歌云端下载约 3 MB 的签名更新包并自动重启（不用登录谷歌，本机 API Key 与语种配置完整保留）。
+
+### 发布更新
+
+- **小更新（平时用）**：改好版本号，在 `零散改点工具/更新说明.md` 写上这一版的内容，运行 `python3 .github/scripts/build_update_package.py build`，再到谷歌云端用「管理版本 → 上传新版本」替换旧更新包。
+- **完整安装包（换 Python 版本、图标或新增系统模块时）**：把 `code_patch.py` 的 `BASE_VERSION` 改成新版本号，不兼容旧安装包时 `BASE_LEVEL` 加 1，运行 `build_update_package.py baseline`，再推送 `v*` 标签由 GitHub 打包。
 
 ### 1. 直接源码运行（仅需 Python 3.10+ 标准库，零第三方运行时依赖）
 

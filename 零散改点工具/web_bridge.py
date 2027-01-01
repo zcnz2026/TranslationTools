@@ -236,6 +236,7 @@ class WorkbenchWebBridge:
         hi = getattr(a, "hymn_ingest_panel", None)
         mv = getattr(a, "movie_panel", None)
         ql = getattr(a, "quality_panel", None)
+        fm = getattr(a, "foreign_mix_panel", None)
 
         lang_combos = a._get_combo_values() if hasattr(a, "_get_combo_values") else []
         bu_groups = ["自动识别 (推荐)"]
@@ -255,6 +256,7 @@ class WorkbenchWebBridge:
             or getattr(hi, "_running", False)
             or getattr(mv, "_running", False)
             or getattr(ql, "_running", False)
+            or getattr(fm, "_running", False)
         )
 
         oauth_info = {"has_json": False, "json_filename": "", "project_id": "", "is_authorized": False, "email": ""}
@@ -280,6 +282,7 @@ class WorkbenchWebBridge:
                 "hymn_ingest": bool(getattr(hi, "_running", False)),
                 "movie": bool(getattr(mv, "_running", False)),
                 "quality": bool(getattr(ql, "_running", False)),
+                "foreign_mix": bool(getattr(fm, "_running", False)),
             },
             "net_health": dict(getattr(a, "_last_net_health", {}) or {}),
             "update_info": getattr(a, "_latest_update_info", None),
@@ -311,6 +314,7 @@ class WorkbenchWebBridge:
                 "hymn_ingest": self._collect_vars_dict(hi),
                 "movie": self._collect_vars_dict(mv),
                 "quality": self._collect_vars_dict(ql),
+                "foreign_mix": self._collect_vars_dict(fm),
             },
             "texts": {
                 "fa_titles": self._read_text(getattr(a, "fa_titles_text", None)),
@@ -324,6 +328,7 @@ class WorkbenchWebBridge:
                 "qa_custom": self._read_text(getattr(ql, "qa_custom_terms_txt", None)),
                 "perf_inputs": self._read_text(getattr(ql, "perf_inputs_txt", None)),
                 "punct_inputs": self._read_text(getattr(ql, "punct_inputs_txt", None)),
+                "fm_inputs": self._read_text(getattr(fm, "inputs_txt", None)),
             },
             "tables": {
                 "rc": self._read_tree_rows(getattr(a, "rc_tree", None)),
@@ -357,6 +362,7 @@ class WorkbenchWebBridge:
         ("hymn_ingest", "hymn_ingest_panel", "log_box"),
         ("movie_suite", "movie_panel", "log_box"),
         ("quality_suite", "quality_panel", "log_box"),
+        ("foreign_mix", "foreign_mix_panel", "log_box"),
     )
     _APP_LOG_KEYS: Tuple[str, ...] = ("main", "recolor", "fa", "dd", "wc", "fel", "quote_check", "typeset")
     _RUN_FLAG_LOG_KEYS: Dict[str, Tuple[str, ...]] = {
@@ -366,6 +372,7 @@ class WorkbenchWebBridge:
         "hymn_ingest": ("hymn_ingest",),
         "movie": ("movie_suite",),
         "quality": ("quality_suite",),
+        "foreign_mix": ("foreign_mix",),
     }
     POLL_MS_RUNNING = 250
     POLL_MS_IDLE = 450
@@ -382,7 +389,7 @@ class WorkbenchWebBridge:
         a = self.app
         if getattr(a, "is_running", False):
             return True
-        for attr in ("ingest_panel", "book_update_panel", "hymn_rev_panel", "hymn_ingest_panel", "movie_panel", "quality_panel"):
+        for attr in ("ingest_panel", "book_update_panel", "hymn_rev_panel", "hymn_ingest_panel", "movie_panel", "quality_panel", "foreign_mix_panel"):
             if getattr(getattr(a, attr, None), "_running", False):
                 return True
         return False
@@ -406,6 +413,7 @@ class WorkbenchWebBridge:
             "hymn_ingest": "hymn_ingest_panel",
             "movie": "movie_panel",
             "quality": "quality_panel",
+            "foreign_mix": "foreign_mix_panel",
         }
         for flag, attr in panel_attr.items():
             if getattr(getattr(a, attr, None), "_running", False):
@@ -530,6 +538,7 @@ class WorkbenchWebBridge:
             "hymn_ingest": getattr(a, "hymn_ingest_panel", None),
             "movie": getattr(a, "movie_panel", None),
             "quality": getattr(a, "quality_panel", None),
+            "foreign_mix": getattr(a, "foreign_mix_panel", None),
         }
         return mapping.get(scope)
 
@@ -709,6 +718,7 @@ class WorkbenchWebBridge:
         hr = getattr(a, "hymn_rev_panel", None)
         hi = getattr(a, "hymn_ingest_panel", None)
         ql = getattr(a, "quality_panel", None)
+        fm = getattr(a, "foreign_mix_panel", None)
 
         if name == "fa_titles":
             self._write_text(getattr(a, "fa_titles_text", None), content)
@@ -736,6 +746,8 @@ class WorkbenchWebBridge:
             self._write_text(ql.perf_inputs_txt, content)
         elif name == "punct_inputs" and ql is not None:
             self._write_text(ql.punct_inputs_txt, content)
+        elif name == "fm_inputs" and fm is not None:
+            self._write_text(fm.inputs_txt, content)
 
     def _build_drop_zone_map(self) -> Dict[str, Callable[[List[Path]], Any]]:
         """Web `data-drop-zone` -> exact existing controller drop handler (built fresh so panels always resolve)."""
@@ -746,6 +758,7 @@ class WorkbenchWebBridge:
         hi = getattr(a, "hymn_ingest_panel", None)
         mv = getattr(a, "movie_panel", None)
         ql = getattr(a, "quality_panel", None)
+        fm = getattr(a, "foreign_mix_panel", None)
 
         # Specific field drop zones
         zmap: Dict[str, Callable[[List[Path]], Any]] = {
@@ -882,6 +895,11 @@ class WorkbenchWebBridge:
                 "punct_smart": lambda ps: ql._drop_paths_into_text(ps, ql.punct_inputs_txt, 2),
                 "punct_out": lambda ps: ql._drop_dir_var(ps, ql.punct_out_dir_var, "标点检查输出目录", 2),
             })
+        if fm is not None:
+            zmap.update({
+                "fm_smart": fm.handle_fallback_drop,
+                "fm_out": fm._drop_out_dir,
+            })
         return zmap
 
     def _handle_file_drop(self, zone: str, paths: List[Path]) -> None:
@@ -936,6 +954,7 @@ class WorkbenchWebBridge:
         hi = getattr(a, "hymn_ingest_panel", None)
         mv = getattr(a, "movie_panel", None)
         ql = getattr(a, "quality_panel", None)
+        fm = getattr(a, "foreign_mix_panel", None)
         # Direct no-arg method table across all 15 tabs
         direct: Dict[str, Optional[Callable[[], Any]]] = {
             # Tab 1: Scattered Revision
@@ -1142,6 +1161,14 @@ class WorkbenchWebBridge:
                 "punct_run": ql._run_punct_regex_qa,
                 "ql_open_out": ql._open_last_output,
             })
+        if fm is not None:
+            direct.update({
+                "fm_add_files": fm._add_files,
+                "fm_add_dir": fm._add_dir,
+                "fm_pick_out": fm._pick_out_dir,
+                "fm_run": fm._run,
+                "fm_open_out": fm._open_last_output,
+            })
         return direct
 
     def _handle_action(self, cmd: str, msg: Dict[str, Any]) -> None:
@@ -1152,6 +1179,7 @@ class WorkbenchWebBridge:
         hi = getattr(a, "hymn_ingest_panel", None)
         mv = getattr(a, "movie_panel", None)
         ql = getattr(a, "quality_panel", None)
+        fm = getattr(a, "foreign_mix_panel", None)
         indices = [int(x) for x in (msg.get("indices") or []) if str(x).isdigit()]
 
         # Global shell actions
@@ -1211,6 +1239,7 @@ class WorkbenchWebBridge:
                 "hymn_ingest": getattr(hi, "log_box", None),
                 "movie_suite": getattr(mv, "log_box", None),
                 "quality_suite": getattr(ql, "log_box", None),
+                "foreign_mix": getattr(fm, "log_box", None),
             }
             self._write_text(lmap.get(tkey), "")
             return
@@ -1517,7 +1546,7 @@ class WorkbenchWebBridge:
         if self._update_busy or self.host is None:
             return
         info = self.app._latest_update_info
-        if not isinstance(info, dict) or not info.get("zip_url"):
+        if not isinstance(info, dict) or not info.get("has_update") or info.get("needs_full_install"):
             self._run_web_update_check()
             return
         any_running_fn = getattr(type(self.app), "_any_task_running", None)
@@ -1570,7 +1599,7 @@ class WorkbenchWebBridge:
                     _post_ui(lambda r=res_d: _send_safe({
                         "type": "update_event",
                         "phase": "staged",
-                        "message": f"已在源码模式下载并校验新版程序：{r.get('staged_exe', '')}",
+                        "message": f"源码运行模式：更新包 v{r.get('version', '')} 校验通过，未安装。",
                     }))
             except Exception as ex:
                 self._update_busy = False

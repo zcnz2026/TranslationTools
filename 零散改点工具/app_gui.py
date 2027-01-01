@@ -11,7 +11,6 @@ import sys
 import threading
 import time
 import traceback
-import webbrowser
 from pathlib import Path
 
 if "--self-test" in sys.argv:
@@ -203,6 +202,13 @@ except ImportError:
 QualitySuiteTabPanel = getattr(_quality_ui_mod, "QualitySuiteTabPanel", None)
 
 try:
+    import foreign_mix_tab_ui as _foreign_mix_ui_mod
+except ImportError:
+    _foreign_mix_ui_mod = None
+
+ForeignMixTabPanel = getattr(_foreign_mix_ui_mod, "ForeignMixTabPanel", None)
+
+try:
     import book_update_tab_ui as _book_upd_ui_mod
 except ImportError:
     _book_upd_ui_mod = None
@@ -256,13 +262,12 @@ try:
 except ImportError:
     WorkbenchWebBridge = None  # type: ignore[assignment]
 
-RAW_APP_VERSION = "2.3.7"
+RAW_APP_VERSION = "2.4.0"
 APP_VERSION = f"v{RAW_APP_VERSION}"
 check_for_updates = getattr(_updater_mod, "check_for_updates", None)
 download_and_apply_update = getattr(_updater_mod, "download_and_apply_update", None)
 cleanup_stale_update_backups = getattr(_updater_mod, "cleanup_stale_update_backups", None)
 run_finish_update_mode = getattr(_updater_mod, "run_finish_update_mode", None)
-GITHUB_RELEASES_URL = "https://github.com/zcnz2026/TranslationTools/releases"
 
 from security_utils import (
     claim_instance_slot,
@@ -2265,7 +2270,7 @@ class AmbiguousArticleDialog(tk.Toplevel):
 
 
 class SoftwareUpdateDialog(tk.Toplevel):
-    """Dialog for checking GitHub Releases, viewing release notes, and one-click SHA256-verified self-updating."""
+    """Dialog for checking the signed update package on Google Drive and installing it in one click."""
 
     def __init__(self, parent: tk.Tk, app: "ScatteredRevisionApp", initial_info: dict | None = None):
         super().__init__(parent)
@@ -2278,7 +2283,7 @@ class SoftwareUpdateDialog(tk.Toplevel):
         self._busy = False
         self._ui_queue: queue.Queue = queue.Queue()
 
-        self.header_var = tk.StringVar(value="正在检查 GitHub 最新版本...")
+        self.header_var = tk.StringVar(value="正在检查最新版本...")
         self.status_var = tk.StringVar(value="准备就绪")
         self.prog_var = tk.DoubleVar(value=0.0)
 
@@ -2324,9 +2329,6 @@ class SoftwareUpdateDialog(tk.Toplevel):
         self.btn_recheck = ttk.Button(btns, text="重新检查", command=self._start_check)
         self.btn_recheck.pack(side=tk.LEFT, padx=(0, 8))
 
-        self.btn_open_web = ttk.Button(btns, text="打开 GitHub 发布页", command=self._open_release_webpage)
-        self.btn_open_web.pack(side=tk.LEFT)
-
         tk.Frame(wrap, bg="#e2e8f0", height=1).pack(side=tk.BOTTOM, fill=tk.X, pady=(10, 10))
 
         prog_box = ttk.Frame(wrap)
@@ -2361,23 +2363,6 @@ class SoftwareUpdateDialog(tk.Toplevel):
         self.notes_text.insert("1.0", (content or "").strip() or "暂无详细版本说明。")
         self.notes_text.configure(state=tk.DISABLED)
 
-    def _open_release_webpage(self):
-        url = GITHUB_RELEASES_URL
-        if isinstance(self.update_info, dict):
-            cand = str(self.update_info.get("html_url") or "").strip()
-            if cand:
-                try:
-                    from updater import validate_github_https_url
-
-                    url = validate_github_https_url(cand)
-                except Exception:
-                    if cand.startswith("https://github.com/"):
-                        url = cand
-        try:
-            webbrowser.open(url)
-        except Exception:
-            pass
-
     def _render_update_info(self, info: dict):
         self.update_info = info
         has_upd = bool(info.get("has_update"))
@@ -2386,17 +2371,21 @@ class SoftwareUpdateDialog(tk.Toplevel):
         if has_upd:
             self.header_var.set(f"发现新版本 v{latest_v}（当前版本：{APP_VERSION}）")
             self.lbl_header.configure(foreground="#1d4ed8")
-            self.status_var.set("更新时将自动校验 SHA-256 签名，并完整保留您本机的 API Key 池与语种设置。")
+            self.status_var.set("更新包已通过签名校验；更新会完整保留您本机的 API Key 池与语种设置。")
             self.prog_var.set(0.0)
             self._set_notes(notes)
-            self.btn_apply.configure(state=tk.NORMAL, text="立即下载更新并自动重启")
+            if info.get("needs_full_install"):
+                self.status_var.set("这次更新需要重新安装完整安装包，不能在线升级。")
+                self.btn_apply.configure(state=tk.DISABLED, text="需要完整安装包")
+            else:
+                self.btn_apply.configure(state=tk.NORMAL, text="立即更新并自动重启")
             self.app._show_update_banner(info)
         else:
             self.header_var.set(f"当前已是最新版本（v{latest_v}）")
             self.lbl_header.configure(foreground="#15803d")
             self.status_var.set("无需更新。")
             self.prog_var.set(100.0)
-            self._set_notes(notes or f"当前运行版本 {APP_VERSION} 已是 GitHub 最新正式版。")
+            self._set_notes(notes or f"当前运行版本 {APP_VERSION} 已是最新正式版。")
             self.btn_apply.configure(state=tk.DISABLED, text="当前已是最新版")
 
     def _start_check(self):
@@ -2405,16 +2394,16 @@ class SoftwareUpdateDialog(tk.Toplevel):
         if not callable(check_for_updates):
             self.header_var.set("更新组件未就绪")
             self.lbl_header.configure(foreground="#b45309")
-            self._set_notes(f"当前环境未加载 updater 模块，请直接前往 GitHub Releases 页面查看：\n{GITHUB_RELEASES_URL}")
+            self._set_notes("当前环境未加载 updater 模块，请联系发布人。")
             return
 
         self._busy = True
         self.btn_recheck.configure(state=tk.DISABLED)
         self.btn_apply.configure(state=tk.DISABLED)
         self.prog_var.set(15.0)
-        self.header_var.set("正在连接 GitHub 检查最新版本...")
+        self.header_var.set("正在连接谷歌云端检查最新版本...")
         self.lbl_header.configure(foreground="#1d4ed8")
-        self.status_var.set("正在请求 GitHub Releases 接口...")
+        self.status_var.set("正在下载并校验更新包（约 3 MB）...")
         self._set_notes("正在获取最新版本信息，请稍候...")
 
         def worker():
@@ -2438,7 +2427,7 @@ class SoftwareUpdateDialog(tk.Toplevel):
             )
             return
         if not callable(download_and_apply_update):
-            messagebox.showerror("组件缺失", "未找到 download_and_apply_update 函数，请点击左侧按钮前往网页下载。", parent=self)
+            messagebox.showerror("组件缺失", "更新组件缺失，请联系发布人获取完整安装包。", parent=self)
             return
 
         self._busy = True
@@ -2480,12 +2469,12 @@ class SoftwareUpdateDialog(tk.Toplevel):
                     self._busy = False
                     self.btn_recheck.configure(state=tk.NORMAL)
                     self.prog_var.set(0.0)
-                    self.header_var.set("检查更新失败（可点击下方按钮在浏览器查看）")
+                    self.header_var.set("检查更新失败")
                     self.lbl_header.configure(foreground="#b91c1c")
                     self.status_var.set(str(payload))
                     self._set_notes(
-                        f"无法连接 GitHub 检查更新：{payload}\n\n"
-                        f"您可以检查网络连接后点击「重新检查」，或点击「打开 GitHub 发布页」手动下载最新版：\n{GITHUB_RELEASES_URL}"
+                        f"{payload}\n\n"
+                        "请检查网络（需要能访问谷歌）后点击「重新检查」。"
                     )
                 elif kind == "dl_prog":
                     pct, msg = payload
@@ -2501,24 +2490,17 @@ class SoftwareUpdateDialog(tk.Toplevel):
                         self.after(200, self.app._exit_for_update_restart)
                         return
                     else:
-                        staged = str(res.get("staged_exe") or "")
                         self.btn_recheck.configure(state=tk.NORMAL)
-                        self.status_var.set("已在源码模式下完成新版 EXE 下载校验。")
-                        messagebox.showinfo(
-                            "下载完成（源码运行模式）",
-                            "当前以 Python 源码方式运行，已为您下载并校验最新独立版 EXE：\n\n"
-                            f"{staged or GITHUB_RELEASES_URL}\n\n"
-                            "（独立打包 .exe 运行时点击更新将自动热替换并重启）",
-                            parent=self,
-                        )
+                        self.status_var.set("源码运行模式：更新包校验通过，未安装。")
+                        messagebox.showinfo("校验完成", "当前以源码方式运行，更新包已校验通过，但不会安装。", parent=self)
                 elif kind == "dl_err":
                     self._busy = False
                     self.btn_recheck.configure(state=tk.NORMAL)
-                    self.btn_apply.configure(state=tk.NORMAL, text="立即下载更新并自动重启")
+                    self.btn_apply.configure(state=tk.NORMAL, text="立即更新并自动重启")
                     self.status_var.set(f"自动更新失败：{payload}")
                     messagebox.showerror(
                         "自动更新失败",
-                        f"{payload}\n\n您可点击「打开 GitHub 发布页」通过浏览器下载最新压缩包。",
+                        f"{payload}\n\n当前版本不受影响，可稍后再试。",
                         parent=self,
                     )
         finally:
@@ -2542,6 +2524,7 @@ class ScatteredRevisionApp:
         "hymn_ingest": "诗歌改底稿",
         "movie_suite": "电影排查与改编稿  ·  6A / 6B / 9A / 9B",
         "quality_suite": "术语一致性与防卡顿",
+        "foreign_mix": "第三列掺杂外文检查",
         "settings": "系统设置",
     }
 
@@ -3006,6 +2989,7 @@ class ScatteredRevisionApp:
         for _p_attr, _m_name in (
             ("hymn_rev_panel", "refresh_lang_combo"),
             ("quality_panel", "_refresh_lang_combo"),
+            ("foreign_mix_panel", "refresh_lang_combo"),
             ("book_update_panel", "refresh_lang_combo"),
         ):
             _p_obj = getattr(self, _p_attr, None)
@@ -3735,6 +3719,7 @@ class ScatteredRevisionApp:
             "hymn_ingest_panel",
             "movie_panel",
             "quality_panel",
+            "foreign_mix_panel",
             "book_update_panel",
         ):
             _panel_obj = getattr(self, _panel_attr, None)
@@ -3940,6 +3925,7 @@ class ScatteredRevisionApp:
         self.nav_btn_hymn_ingest = self._create_sidebar_tab(key="hymn_ingest", title="诗歌改底稿", group_key="media")
         self.nav_btn_movie_suite = self._create_sidebar_tab(key="movie_suite", title="电影排查与改编稿", group_key="media")
         self.nav_btn_quality_suite = self._create_sidebar_tab(key="quality_suite", title="术语一致性与防卡顿", group_key="media")
+        self.nav_btn_foreign_mix = self._create_sidebar_tab(key="foreign_mix", title="第三列掺杂外文检查", group_key="media")
 
         self._create_sidebar_group_header("全局配置", group_key="config", first=False)
         self.nav_btn_settings = self._create_sidebar_tab(key="settings", title="系统设置", group_key="config")
@@ -4108,6 +4094,7 @@ class ScatteredRevisionApp:
         self.tab_hymn_ingest = ttk.Frame(self.content_area)
         self.tab_movie_suite = ttk.Frame(self.content_area)
         self.tab_quality_suite = ttk.Frame(self.content_area)
+        self.tab_foreign_mix = ttk.Frame(self.content_area)
         self.tab_settings = ttk.Frame(self.content_area)
 
         for tf in (
@@ -4125,6 +4112,7 @@ class ScatteredRevisionApp:
             self.tab_hymn_ingest,
             self.tab_movie_suite,
             self.tab_quality_suite,
+            self.tab_foreign_mix,
             self.tab_settings,
         ):
             tf.grid(row=2, column=0, sticky=tk.NSEW)
@@ -4148,6 +4136,9 @@ class ScatteredRevisionApp:
         self.movie_panel = MovieSuiteTabPanel(self, self.tab_movie_suite) if MovieSuiteTabPanel is not None else None
         self.quality_panel = (
             QualitySuiteTabPanel(self, self.tab_quality_suite) if QualitySuiteTabPanel is not None else None
+        )
+        self.foreign_mix_panel = (
+            ForeignMixTabPanel(self, self.tab_foreign_mix) if ForeignMixTabPanel is not None else None
         )
         self._build_tab6_settings(self.tab_settings)
 
@@ -4434,6 +4425,9 @@ class ScatteredRevisionApp:
         elif tab_key == "quality_suite":
             if getattr(self, "quality_panel", None) is not None:
                 self.quality_panel.reset_state()
+        elif tab_key == "foreign_mix":
+            if getattr(self, "foreign_mix_panel", None) is not None:
+                self.foreign_mix_panel.reset_state()
         elif tab_key == "book_update":
             if getattr(self, "book_update_panel", None) is not None:
                 self.book_update_panel.reset_state()
@@ -4459,6 +4453,7 @@ class ScatteredRevisionApp:
                 ("hymn_ingest", "hymn_ingest_panel"),
                 ("movie_suite", "movie_panel"),
                 ("quality_suite", "quality_panel"),
+                ("foreign_mix", "foreign_mix_panel"),
                 ("book_update", "book_update_panel"),
             ):
                 if (prev_key == _pk or key == _pk) and getattr(self, _pa, None) is not None:
@@ -4490,6 +4485,7 @@ class ScatteredRevisionApp:
             "hymn_ingest": self.tab_hymn_ingest,
             "movie_suite": self.tab_movie_suite,
             "quality_suite": self.tab_quality_suite,
+            "foreign_mix": self.tab_foreign_mix,
             "settings": self.tab_settings,
         }
         for k, frame in tab_map.items():
@@ -4517,7 +4513,7 @@ class ScatteredRevisionApp:
         v_str = str(info.get("latest_version") or "").lstrip("vV")
         if not v_str:
             return
-        self.update_banner_lbl.configure(text=f"发现新版本 v{v_str}（支持一键校验 SHA-256 自动更新）")
+        self.update_banner_lbl.configure(text=f"发现新版本 v{v_str}（点击即可更新）")
         self.update_banner.grid(row=1, column=0, sticky=tk.EW, pady=(0, 8))
 
     def _start_auto_update_check_async(self):
@@ -7007,6 +7003,7 @@ class ScatteredRevisionApp:
             ("hymn_ingest", self.nav_btn_hymn_ingest, getattr(self, "hymn_ingest_panel", None)),
             ("movie_suite", self.nav_btn_movie_suite, getattr(self, "movie_panel", None)),
             ("quality_suite", self.nav_btn_quality_suite, getattr(self, "quality_panel", None)),
+            ("foreign_mix", self.nav_btn_foreign_mix, getattr(self, "foreign_mix_panel", None)),
         ):
             if _pa is not None:
                 self.dnd.register_target(
@@ -7141,6 +7138,9 @@ class ScatteredRevisionApp:
         elif self.active_tab_key == "quality_suite":
             if getattr(self, "quality_panel", None) is not None:
                 self.quality_panel.handle_fallback_drop(paths)
+        elif self.active_tab_key == "foreign_mix":
+            if getattr(self, "foreign_mix_panel", None) is not None:
+                self.foreign_mix_panel.handle_fallback_drop(paths)
         elif self.active_tab_key == "settings":
             return
         else:
@@ -9848,6 +9848,7 @@ class ScatteredRevisionApp:
                 "hymn_ingest_panel",
                 "movie_panel",
                 "quality_panel",
+                "foreign_mix_panel",
                 "book_update_panel",
             )
         )
@@ -9912,6 +9913,7 @@ class ScatteredRevisionApp:
             "hymn_ingest",
             "movie_suite",
             "quality_suite",
+            "foreign_mix",
         ):
             self._reset_tab_state(tk_reset)
         cleared_items.append(f"全部板块输入路径与文档列表 ({had_files} 份)")
@@ -10039,6 +10041,7 @@ class ScatteredRevisionApp:
         "hymn_ingest": "hymn_ingest_panel",
         "movie_suite": "movie_panel",
         "quality_suite": "quality_panel",
+        "foreign_mix": "foreign_mix_panel",
     }
     POPUP_MAX_LINES = 6
     POPUP_MAX_CHARS = 420
@@ -11916,6 +11919,7 @@ class ScatteredRevisionApp:
 
     def _exit_for_update_restart(self):
         self._on_close()
+        launch_new_workbench_instance()
         sys.exit(0)
 
 
@@ -11930,8 +11934,8 @@ def _run_frozen_self_test() -> int:
     from ai_client import format_friendly_api_error as _ai_friendly_err
     from ai_client import local_align_col3_spans
 
-    if RAW_APP_VERSION != "2.3.7":
-        raise RuntimeError(f"RAW_APP_VERSION expected '2.3.7', got {RAW_APP_VERSION!r}")
+    if RAW_APP_VERSION != "2.4.0":
+        raise RuntimeError(f"RAW_APP_VERSION expected '2.4.0', got {RAW_APP_VERSION!r}")
 
     is_frozen = bool(getattr(sys, "frozen", False))
     if is_frozen and hasattr(sys, "_MEIPASS"):
@@ -12126,7 +12130,7 @@ def _run_frozen_self_test() -> int:
             raise RuntimeError("pipeline.resolve_sc1_input_docx_list missing in self-test")
 
         upd_ver = str(getattr(_upd_test, "APP_VERSION", "")).lstrip("vV")
-        expected_vers = ("2.3.7",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0", "2.0.1", "2.0.2", "2.0.3", "2.0.4", "2.0.5", "2.0.6", "2.0.7", "2.0.8", "2.0.9", "2.1.0", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.1.9", "2.2.0", "2.2.1", "2.2.2", "2.2.3", "2.2.4", "2.3.0", "2.3.1", "2.3.2", "2.3.3", "2.3.4", "2.3.5", "2.3.6", "2.3.7")
+        expected_vers = ("2.4.0",) if require_v18_siblings else ("1.7.0", "1.8.0", "1.8.1", "1.9.0", "1.9.1", "1.9.2", "1.9.3", "1.9.4", "1.9.5", "1.9.6", "1.9.7", "1.9.8", "1.9.9", "2.0.0", "2.0.1", "2.0.2", "2.0.3", "2.0.4", "2.0.5", "2.0.6", "2.0.7", "2.0.8", "2.0.9", "2.1.0", "2.1.1", "2.1.2", "2.1.3", "2.1.4", "2.1.5", "2.1.6", "2.1.7", "2.1.8", "2.1.9", "2.2.0", "2.2.1", "2.2.2", "2.2.3", "2.2.4", "2.3.0", "2.3.1", "2.3.2", "2.3.3", "2.3.4", "2.3.5", "2.3.6", "2.3.7", "2.4.0")
         if upd_ver not in expected_vers:
             raise RuntimeError(f"updater.APP_VERSION mismatch: {getattr(_upd_test, 'APP_VERSION', None)!r}")
         if is_frozen or (base_d / "typeset_registrar.py").is_file():
@@ -12453,6 +12457,12 @@ def _run_frozen_self_test() -> int:
             raise RuntimeError("docx_perf_optimizer.optimize_docx_performance missing in self-test")
         if getattr(_q_ui_test, "QualitySuiteTabPanel", None) is None:
             raise RuntimeError("quality_tab_ui.QualitySuiteTabPanel missing in self-test")
+        import foreign_mix_checker as _fmc_test
+        import foreign_mix_tab_ui as _fmc_ui_test
+
+        _fmc_test.self_test()
+        if getattr(_fmc_ui_test, "ForeignMixTabPanel", None) is None:
+            raise RuntimeError("foreign_mix_tab_ui.ForeignMixTabPanel missing in self-test")
         import lang_punct_rules as _lpr_test
 
         _fr_probe = _lpr_test.clean_punct_spaces_for_lang(
@@ -12694,7 +12704,12 @@ def main():
         app._instance_slot_owned = True
         app._apply_instance_title(slot_no)
         atexit.register(release_instance_slot, slot_no)
+    if _updater_mod is not None:
+        # 窗口稳定运行 5 秒后，才认定更新后的版本启动成功
+        root.after(5000, _updater_mod.code_patch.mark_healthy)
     root.mainloop()
+    if _updater_mod is not None:
+        _updater_mod.code_patch.mark_healthy()
 
 
 if __name__ == "__main__":

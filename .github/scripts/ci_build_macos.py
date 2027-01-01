@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import sys
 
-APP_VERSION = "2.3.7"
+APP_VERSION = "2.4.0"
 TOOL_DIR_NAME = "\u96f6\u6563\u6539\u70b9\u5de5\u5177"  # 零散改点工具
 APP_BUNDLE_FINAL_NAME = "\u96f6\u6563\u6539\u70b9\u6574\u7406\u5de5\u5177.app"  # 零散改点整理工具.app
 DOC_MANUAL_NAME = "\u4f7f\u7528\u8bf4\u660e.md"  # 使用说明.md
@@ -70,6 +70,17 @@ def main() -> None:
         raise FileNotFoundError(f"Tool directory not found: {tool_dir}")
     if not skill_scripts_dir.is_dir():
         raise FileNotFoundError(f"Skill scripts directory not found: {skill_scripts_dir}")
+
+    sys.path.insert(0, str(tool_dir))
+    import code_patch
+    import updater
+
+    if code_patch.BASE_VERSION != updater.APP_VERSION:
+        raise RuntimeError("Full installers must set code_patch.BASE_VERSION to updater.APP_VERSION")
+    if os.environ.get("GITHUB_REF", "").startswith("refs/tags/v") and not (
+        code_patch.UPDATE_PUBLIC_KEY_HEX and code_patch.UPDATE_DRIVE_FILE_ID
+    ):
+        raise RuntimeError("UPDATE_PUBLIC_KEY_HEX / UPDATE_DRIVE_FILE_ID must be set before releasing an installer")
 
     print("[1/5] Running static syntax, eager-annotation & secret-leak checks...", flush=True)
     py_files = sorted(list(tool_dir.rglob("*.py")) + list(skill_scripts_dir.rglob("*.py")))
@@ -260,6 +271,8 @@ def main() -> None:
         "hymn_revision_processor",
         "--hidden-import",
         "hymn_rev_tab_ui",
+        "foreign_mix_checker",
+        "foreign_mix_tab_ui",
         "--hidden-import",
         "hymn_base_ingester",
         "--hidden-import",
@@ -290,10 +303,14 @@ def main() -> None:
         "web_ui_bundle",
         "--hidden-import",
         "updater",
+        "--hidden-import",
+        "app_gui",
+        "--hidden-import",
+        "code_patch",
     ]
     if has_tkdnd:
         pyi_cmd.extend(["--collect-all", "tkinterdnd2"])
-    pyi_cmd.append(str(tool_dir / "app_gui.py"))
+    pyi_cmd.append(str(tool_dir / "launcher.py"))
 
     subprocess.check_call(pyi_cmd, env=env)
 

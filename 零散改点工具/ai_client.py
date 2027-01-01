@@ -1349,23 +1349,18 @@ def _http_get_json(url: str, headers: dict, timeout: int = 20) -> dict:
         return json.loads(raw_bytes.decode("utf-8"))
 
 
-class _GitHubProbeRedirectHandler(urllib.request.HTTPRedirectHandler):
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """连通性检测不跟随跳转：收到 3xx 就说明服务器可以访问。"""
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        parsed = urllib.parse.urlsplit(urllib.parse.urljoin(req.full_url, newurl))
-        host = (parsed.hostname or "").lower().rstrip(".")
-        if parsed.scheme != "https" or (
-            host not in ("github.com", "api.github.com", "githubusercontent.com")
-            and not host.endswith((".github.com", ".githubusercontent.com"))
-        ):
-            raise ValueError(f"非受信任的重定向域名：{host!r}")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        return None
 
 
 def check_network_health(timeout: float = 4.5) -> dict:
     """
     Zero-quota live network health check probing BOTH:
       1) Google Gemini AI endpoint (`generativelanguage.googleapis.com`)
-      2) GitHub release server (`api.github.com`)
+      2) Google Drive update server (`drive.google.com`)
     Returns structured status dict for the sidebar status indicator dot and diagnostic popup.
     """
     ai_ok = False
@@ -1413,8 +1408,8 @@ def check_network_health(timeout: float = 4.5) -> dict:
     def _probe_gh() -> None:
         nonlocal gh_ok, gh_ms, gh_err
         req = urllib.request.Request(
-            "https://api.github.com/rate_limit",
-            headers={"Accept": "application/vnd.github+json", "User-Agent": "ScatteredRevisionTool/2.1"},
+            "https://drive.google.com/",
+            headers={"User-Agent": "ScatteredRevisionTool/2.1"},
             method="GET",
         )
         t0 = time.perf_counter()
@@ -1422,7 +1417,7 @@ def check_network_health(timeout: float = 4.5) -> dict:
             with open_url_with_proxy_resilience(
                 req,
                 timeout=min(3.8, timeout),
-                redirect_handler=_GitHubProbeRedirectHandler(),
+                redirect_handler=_NoRedirectHandler(),
             ) as resp:
                 _ = resp.read(256)
                 gh_ms = max(1, int(round((time.perf_counter() - t0) * 1000)))
@@ -1433,7 +1428,7 @@ def check_network_health(timeout: float = 4.5) -> dict:
                 he.close()
             except Exception:
                 pass
-            if int(he.code) in (200, 301, 302, 304, 401, 403, 429):
+            if int(he.code) in (200, 301, 302, 303, 304, 307, 308, 401, 403, 429):
                 gh_ok = True
             else:
                 gh_err = f"HTTP {he.code}"
@@ -1461,7 +1456,7 @@ def check_network_health(timeout: float = 4.5) -> dict:
             "detail": (
                 f"🟢 网络与 AI 服务连接正常\n"
                 f"• Google Gemini AI 接口：已连通（延迟 {ai_ms} ms ｜ 通道：{transport}）\n"
-                f"• GitHub 在线更新服务：{gh_line}\n\n"
+                f"• 谷歌云端更新服务：{gh_line}\n\n"
                 f"当前网络环境可正常使用全部 AI 标色对齐功能与软件在线更新。"
             ),
         }
@@ -1476,7 +1471,7 @@ def check_network_health(timeout: float = 4.5) -> dict:
             "detail": (
                 f"🟡 基础网络已通，但无法连接 Google Gemini AI 服务器\n"
                 f"• Google Gemini AI 接口：连接失败（{ai_err or '连接超时'}）\n"
-                f"• GitHub 在线更新服务：已连通（{gh_ms} ms）\n\n"
+                f"• 谷歌云端更新服务：已连通（{gh_ms} ms）\n\n"
                 f"排查建议：\n"
                 f"1. 若您在中国大陆网络环境，请确认代理/VPN 已开启「系统代理」或 TUN 模式；\n"
                 f"2. 若代理软件仅监听本地端口而未开系统代理，可在左侧「系统设置」填入本地 HTTP 代理地址（如 http://127.0.0.1:7890 或 http://127.0.0.1:10809）。"
@@ -1492,7 +1487,7 @@ def check_network_health(timeout: float = 4.5) -> dict:
         "detail": (
             f"🔴 当前无法连接外网与 Google AI 服务\n"
             f"• Google Gemini AI 接口：{ai_err or '连接超时/无法访问'}\n"
-            f"• GitHub 在线更新服务：{gh_err or '连接超时/无法访问'}\n\n"
+            f"• 谷歌云端更新服务：{gh_err or '连接超时/无法访问'}\n\n"
             f"排查建议：\n"
             f"1. 请检查电脑网络连接及代理/VPN 软件是否正常运行；\n"
             f"2. 若使用 Clash / v2rayN 等工具，请开启「系统代理」，或在左侧「系统设置 → 网络代理」中填入本地 HTTP 代理端口（如 http://127.0.0.1:7890）。"

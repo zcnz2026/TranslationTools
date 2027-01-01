@@ -193,6 +193,12 @@ def load_config():
         candidates.insert(0, Path(sys.executable).resolve().parent / "config.json")
 
     cfg = None
+    # 在线更新包自带的 config.json 优先于安装包内置的，但不覆盖用户放在程序旁边的
+    patch_cfg = (getattr(sys, "_srt_patch_resources", None) or {}).get("config.json")
+    user_cfg = Path(sys.executable).resolve().parent / "config.json"
+    if patch_cfg and not user_cfg.exists():
+        cfg = json.loads(patch_cfg.decode("utf-8"))
+        candidates = []
     for cfg_path in candidates:
         if cfg_path.exists():
             with open(cfg_path, "r", encoding="utf-8") as f:

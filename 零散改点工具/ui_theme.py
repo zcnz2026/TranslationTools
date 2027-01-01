@@ -111,6 +111,7 @@ TAB_TO_GROUP: Dict[str, str] = {
     "hymn_ingest": "media",
     "movie_suite": "media",
     "quality_suite": "media",
+    "foreign_mix": "media",
     "settings": "config",
 }
 
