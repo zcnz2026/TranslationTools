@@ -23,9 +23,10 @@
 
       <div class="sidebar-footer">
         <div class="sidebar-hint">支持拖拽文件或文件夹至对应栏位</div>
-        <div class="footer-row">
+        <div class="footer-row" style="flex-wrap:wrap;">
           <button type="button" class="btn btn-sm" style="flex:1;" onclick="openUpdateModal()">检查更新</button>
-          <div id="netBadge" class="net-pill net-ok" onclick="sendAction('check_network')" title="点击立即重新检测网络连接">
+          <button type="button" class="btn btn-sm" style="flex:1;" onclick="openReleaseNotes()">更新说明</button>
+          <div id="netBadge" class="net-pill net-ok" style="flex:1 0 100%;justify-content:center;" onclick="sendAction('check_network')" title="点击立即重新检测网络连接">
             <span class="status-dot"></span>
             <span id="netText">网络正常</span>
           </div>

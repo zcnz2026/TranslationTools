@@ -2306,6 +2306,34 @@
     }
   }
 
+  // 更新说明：内容来自 更新说明.md，由 web_ui_bundle.assemble_html 填入，不联网也能看
+  const RELEASE_NOTES = "__RELEASE_NOTES__";
+
+  function releaseNotesHtml() {
+    const sections = RELEASE_NOTES.split(/^## /m).map((s) => s.trim()).filter(Boolean);
+    return sections.map((s) => {
+      const lines = s.split("\n").map((l) => l.trim()).filter(Boolean);
+      const ver = lines.shift();
+      const cur = ver === `v${S.version}` ? "（当前版本）" : "";
+      const items = lines.map((l) => `<li style="margin:4px 0;">${esc(l.replace(/^- /, ""))}</li>`).join("");
+      return `<div style="margin-bottom:14px;"><div style="font-weight:700;color:var(--primary);">${esc(ver)}${cur}</div>
+        <ul style="margin:4px 0 0;padding-left:20px;line-height:1.6;">${items}</ul></div>`;
+    }).join("") || "暂无更新说明。";
+  }
+
+  window.openReleaseNotes = function () {
+    showDialogHtml("release_notes", `
+      <div class="modal-hdr">
+        <h1 id="modalTitle" class="modal-title">更新说明</h1>
+        <button type="button" class="btn btn-sm" onclick="closeModal()">关闭</button>
+      </div>
+      <div class="modal-body selectable-log" style="max-height:60vh;overflow:auto;">${releaseNotesHtml()}</div>
+      <div class="modal-foot">
+        <button type="button" class="btn" autofocus onclick="closeModal()">关闭</button>
+      </div>
+    `, 640);
+  };
+
   // 4) Software Update & Ed25519 Signature Verification Modal
   window.openUpdateModal = function () {
     updateModalState = { phase: "checking", pct: 0, message: "正在连接谷歌云端检查最新版本...", error: "" };

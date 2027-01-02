@@ -86,11 +86,14 @@ def collect_imports(files: dict) -> list:
 
 def read_notes(version: str) -> str:
     text = NOTES_FILE.read_text(encoding="utf-8") if NOTES_FILE.is_file() else ""
-    m = re.search(rf"^## v{re.escape(version)}\s*\n(.*?)(?=^## v|\Z)", text, re.S | re.M)
-    notes = m.group(1).strip() if m else ""
-    if not notes:
+    sections = re.findall(r"^## v(\d+(?:\.\d+)+)[ \t]*\n(.*?)(?=^## v|\Z)", text, re.S | re.M)
+    if not any(v == version and body.strip() for v, body in sections):
         fail(f"请先在 {NOTES_FILE.name} 里写上「## v{version}」这一版的更新内容。")
-    return notes
+    # 带上完整安装包之后的每一版，跳级更新的人也能看到中间几版改了什么
+    base = code_patch.version_key(code_patch.BASE_VERSION)
+    return "\n\n".join(
+        f"【v{v}】\n{body.strip()}" for v, body in sections if code_patch.version_key(v) > base or v == version
+    )
 
 
 def make_package(files: dict, version: str, notes: str, seed: bytes, min_base: int) -> bytes:

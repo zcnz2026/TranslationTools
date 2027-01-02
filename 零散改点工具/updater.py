@@ -289,6 +289,20 @@ def _download_package(
     return code_patch.parse_package(raw)
 
 
+_NOTES_HEAD_RE = re.compile(r"^【v(\d+(?:\.\d+)+)】[ \t]*$", re.M)
+
+
+def notes_since(notes: str, current_version: str) -> str:
+    """更新包里带有每一版的说明（【v2.4.1】开头），只留下比当前版本新的几版，跳级更新也能看全。"""
+    heads = list(_NOTES_HEAD_RE.finditer(notes))
+    parts = [
+        notes[m.start() : (heads[i + 1].start() if i + 1 < len(heads) else len(notes))].strip()
+        for i, m in enumerate(heads)
+        if is_newer_version(m.group(1), current_version)
+    ]
+    return "\n\n".join(parts) or notes
+
+
 def check_for_updates(current_version: str = APP_VERSION, timeout: float = 20.0) -> dict:
     """下载云端更新包（约 3 MB）、验签，并与当前版本比较。"""
     global _last_package
@@ -296,7 +310,7 @@ def check_for_updates(current_version: str = APP_VERSION, timeout: float = 20.0)
     pkg = _download_package(timeout=timeout)
     has_upd = is_newer_version(pkg.version, cur_clean)
     _last_package = pkg if has_upd else None
-    notes = str(pkg.manifest.get("notes") or "").strip()
+    notes = notes_since(str(pkg.manifest.get("notes") or "").strip(), cur_clean)
     needs_full = False
     if has_upd:
         try:
